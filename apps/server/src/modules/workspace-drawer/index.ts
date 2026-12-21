@@ -520,11 +520,134 @@ export function createWorkspaceDrawerModule(
         if (query.path !== undefined && typeof query.path !== 'string') {
           throw badRequest('path must be a string');
         }
-        const homeDirectory = os.homedir();
-        const rawPath =
+        const listChildDirectories = (targetPath: string) => {
+          let entries: fs.Dirent[];
+          try {
+            entries = fs.readdirSync(targetPath, { withFileTypes: true });
+          } catch {
+            throw forbidden('Directory is not readable', 'directory_not_readable');
+          }
+          const directories: Array<{
+            name: string;
+            path: string;
+            gitBranch: string | null;
+            isGitRepo: boolean;
+          }> = [];
+          for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            if (entry.name.startsWith('.')) continue;
+            if (SKIPPED_DIRECTORY_NAMES.has(entry.name)) continue;
+            const fullPath = path.join(targetPath, entry.name);
+            const git = readGitMetadataSync(fullPath);
+            directories.push({
+              name: entry.name,
+              path: fullPath,
+              gitBranch: git.gitBranch,
+              isGitRepo: git.isGitRepo
+            });
+          }
+          directories.sort((a, b) => a.name.localeCompare(b.name));
+          return directories;
+        };
+        const isLocalLoopback = request.accessContext?.authMode === 'local_loopback';
+        const requestedPath =
           typeof query.path === 'string' && query.path.trim().length > 0
             ? query.path.trim()
-            : '~';
+            : null;
+        if (!isLocalLoopback) {
+          const registeredRoots = allowedRoots.listRoots();
+          const realRoots = registeredRoots.map((root) => {
+            try {
+              return fs.realpathSync(root);
+            } catch {
+              return path.resolve(root);
+            }
+          });
+          if (requestedPath === null) {
+            const seen = new Set<string>();
+            const directories: Array<{
+              name: string;
+              path: string;
+              gitBranch: string | null;
+              isGitRepo: boolean;
+            }> = [];
+            for (const root of registeredRoots) {
+              const resolved = path.resolve(root);
+              if (seen.has(resolved)) continue;
+              seen.add(resolved);
+              const git = readGitMetadataSync(resolved);
+              directories.push({
+                name: path.basename(resolved) || resolved,
+                path: resolved,
+                gitBranch: git.gitBranch,
+                isGitRepo: git.isGitRepo
+              });
+            }
+            directories.sort((a, b) => a.name.localeCompare(b.name));
+            return {
+              homeDirectory: null,
+              currentPath: null,
+              parentPath: null,
+              directories
+            };
+          }
+          if (requestedPath.includes('\0')) {
+            throw badRequest('path must not contain NUL bytes');
+          }
+          const candidate = path.resolve(expandHomeDirectory(requestedPath, os.homedir()));
+          const lexicalAllowed = allowedRoots.isAllowedRoot(candidate);
+          let realCandidate: string | null = null;
+          try {
+            realCandidate = fs.realpathSync(candidate);
+          } catch {
+            realCandidate = null;
+          }
+          const realAllowed =
+            realCandidate !== null &&
+            realRoots.some((rootReal) => isInside(realCandidate!, rootReal));
+          if (!lexicalAllowed && !realAllowed) {
+            throw forbidden('Directory is outside allowed workspace roots', 'root_not_allowed');
+          }
+          let stat: fs.Stats;
+          try {
+            stat = fs.statSync(candidate);
+          } catch {
+            throw notFound('Directory does not exist', 'directory_not_found');
+          }
+          if (!stat.isDirectory()) {
+            throw badRequest('path must point to a directory', 'not_a_directory');
+          }
+          let realCurrent: string;
+          try {
+            realCurrent = fs.realpathSync(candidate);
+          } catch {
+            throw notFound('Directory does not exist', 'directory_not_found');
+          }
+          if (!realRoots.some((rootReal) => isInside(realCurrent, rootReal))) {
+            throw forbidden('Directory resolves outside allowed workspace roots', 'root_not_allowed');
+          }
+          const parentRaw = path.dirname(candidate);
+          let parentPath: string | null = null;
+          if (parentRaw !== candidate && allowedRoots.isAllowedRoot(parentRaw)) {
+            try {
+              const realParent = fs.realpathSync(parentRaw);
+              if (realRoots.some((rootReal) => isInside(realParent, rootReal))) {
+                parentPath = parentRaw;
+              }
+            } catch {
+              parentPath = null;
+            }
+          }
+          return {
+            homeDirectory: null,
+            currentPath: candidate,
+            parentPath,
+            directories: listChildDirectories(candidate)
+          };
+        }
+
+        const homeDirectory = os.homedir();
+        const rawPath = requestedPath ?? '~';
         if (rawPath.includes('\0')) throw badRequest('path must not contain NUL bytes');
         const currentPath = path.resolve(expandHomeDirectory(rawPath, homeDirectory));
         let stat: fs.Stats;
@@ -536,32 +659,7 @@ export function createWorkspaceDrawerModule(
         if (!stat.isDirectory()) {
           throw badRequest('path must point to a directory', 'not_a_directory');
         }
-        let entries: fs.Dirent[];
-        try {
-          entries = fs.readdirSync(currentPath, { withFileTypes: true });
-        } catch {
-          throw forbidden('Directory is not readable', 'directory_not_readable');
-        }
-        const directories: Array<{
-          name: string;
-          path: string;
-          gitBranch: string | null;
-          isGitRepo: boolean;
-        }> = [];
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          if (entry.name.startsWith('.')) continue;
-          if (SKIPPED_DIRECTORY_NAMES.has(entry.name)) continue;
-          const fullPath = path.join(currentPath, entry.name);
-          const git = readGitMetadataSync(fullPath);
-          directories.push({
-            name: entry.name,
-            path: fullPath,
-            gitBranch: git.gitBranch,
-            isGitRepo: git.isGitRepo
-          });
-        }
-        directories.sort((a, b) => a.name.localeCompare(b.name));
+        const directories = listChildDirectories(currentPath);
         const parentRaw = path.dirname(currentPath);
         return {
           homeDirectory,

@@ -51,17 +51,28 @@ export async function createSideraServer(
 
     async listen(listenOptions: SideraListenOptions = {}): Promise<SideraListenResult> {
       const host = listenOptions.host ?? '127.0.0.1';
+      const bindHost =
+        host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
       const port = listenOptions.port ?? 4520;
-      await app.listen({ host, port });
+      await app.listen({ host: bindHost, port });
       const address = app.server.address();
       const actualPort =
         typeof address === 'object' && address !== null ? address.port : port;
-      const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      const urlHost = bindHost.includes(':') ? `[${bindHost}]` : bindHost;
       const url = `http://${urlHost}:${actualPort}`;
-      composition.runtimeHostEnv.SIDERA_API_URL = url;
+      const localHost =
+        bindHost === '0.0.0.0'
+          ? '127.0.0.1'
+          : bindHost === '::' || bindHost === '0:0:0:0:0:0:0:0'
+            ? '[::1]'
+            : bindHost.includes(':')
+              ? `[${bindHost}]`
+              : bindHost;
+      const localUrl = `http://${localHost}:${actualPort}`;
+      composition.runtimeHostEnv.SIDERA_API_URL = localUrl;
       composition.runtimeHostEnv.SIDERA_DATA_DIR = composition.dataDir;
       writeDaemonInfo(composition.dataDir, {
-        baseUrl: url,
+        baseUrl: localUrl,
         cliToken: composition.cliToken
       });
       return {

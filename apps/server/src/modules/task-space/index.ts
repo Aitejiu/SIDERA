@@ -1063,6 +1063,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         autonomyMode: space.autonomyMode,
         updatedAt: now
       });
+      await chatPort?.ensureAttached?.(chatId);
       space.updatedAt = now;
       saveIndex();
       let summary: Record<string, unknown> | null = null;
@@ -1720,11 +1721,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     };
   };
 
-  const openDemandGateInternal = (
+  const openDemandGateInternal = async (
     space: StoredTaskSpace,
     demandId: string,
     body: Record<string, unknown>
-  ): Record<string, unknown> => {
+  ): Promise<Record<string, unknown>> => {
     const demand = getDemandOrThrow(space, demandId);
     if (demand.status === 'archived') {
       throw conflict('Archived demand is read-only', 'demand_archived');
@@ -1756,6 +1757,63 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     } else if (body.planSummary !== undefined) {
       if (typeof body.planSummary !== 'string') throw badRequest('planSummary must be a string');
       demand.planSummary = body.planSummary;
+    }
+    if (normalizedKind === 'awaiting_merge') {
+      const subtopics = collectDemandSubtopics(space, demandId);
+      const autoTargets =
+        space.autonomyMode === 'full_local_auto' &&
+        space.conventions.branchPolicy !== 'isolated_no_merge'
+          ? subtopics.filter(
+              (subtopic) => subtopic.status !== 'merged' && subtopic.status !== 'archived'
+            )
+          : [];
+      if (autoTargets.length > 0) {
+        const mergedSubtopicIds: string[] = [];
+        let mergeError: string | null = null;
+        for (const target of autoTargets) {
+          const finalized = await finalizeSubtopic(space, target, 'merge');
+          if (!finalized.ok) {
+            mergeError = finalized.error ?? 'Merge failed';
+            break;
+          }
+          mergedSubtopicIds.push(target.subtopicId);
+        }
+        if (mergeError === null) {
+          demand.status = 'done';
+          demand.completedAt = now;
+          demand.archivedAt = null;
+          demand.updatedAt = now;
+          space.updatedAt = now;
+          archiveEphemeralForDemand(space, demand);
+          saveIndex();
+          return {
+            demand: enrichDemand(space, demandId, profiles),
+            demandId,
+            status: demand.status,
+            spaceId: space.spaceId,
+            autoMerged: true,
+            mergedSubtopicIds
+          };
+        }
+        demand.status = 'awaiting_merge';
+        demand.updatedAt = now;
+        for (const candidate of collectDemandSubtopics(space, demandId)) {
+          if (candidate.status === 'active' || candidate.status === 'done') {
+            candidate.status = 'awaiting_merge';
+            candidate.updatedAt = now;
+          }
+        }
+        space.updatedAt = now;
+        saveIndex();
+        return {
+          demand: enrichDemand(space, demandId, profiles),
+          demandId,
+          status: demand.status,
+          spaceId: space.spaceId,
+          autoMerged: false,
+          mergeError
+        };
+      }
     }
     demand.status = normalizedKind;
     demand.updatedAt = now;
@@ -2006,6 +2064,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         message: `Merge ${subtopic.branch} into ${space.conventions.baseBranch || subtopic.baseBranch}`
       });
       if (!mergeResult.ok) {
+        try {
+          await runGit(space.projectPath, ['merge', '--abort']);
+        } catch {
+          // Best-effort cleanup of conflicted merge state.
+        }
         await reattachWorktree(space.projectPath, subtopic.worktreePath, subtopic.branch);
         return { ok: false, error: mergeResult.error, merged: false };
       }
@@ -2245,7 +2308,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     }
     const profileId = input.profileId.trim();
     if (profileId.length === 0) throw badRequest('profileId must be a non-empty string');
-    const profile = profiles.getProfile(profileId);
+    let profile = profiles.getProfile(profileId);
     if (!profile) throw notFound(`Profile not found: ${profileId}`, 'profile_not_found');
     if (
       space.agentPool.mode === 'selected' &&
@@ -2255,6 +2318,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       throw forbidden(`Profile is not in the agent pool: ${profileId}`, 'profile_not_in_agent_pool');
     }
     const readOnly = isReadOnlyProfile(profileId, profile);
+    if (readOnly && profile.permissions?.mode !== 'read-only') {
+      profile = profiles.upsertProfile({
+        ...profile,
+        permissions: { ...(profile.permissions ?? {}), mode: 'read-only' }
+      });
+    }
     const roleKind = inferRoleKind(profileId, profile, readOnly);
     const existingPeer = subtopic.sessions[profileId];
     if (existingPeer?.status === 'running' && runtimeStatus.isRunning(existingPeer.chatId)) {
@@ -2353,6 +2422,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       roleKind,
       autonomyMode: space.autonomyMode
     });
+    await chatPort?.ensureAttached?.(chatId);
     const seq = (existingPeer?.dispatchSeq ?? 0) + 1;
     const defaultPrompt = [
       `你是项目总管派发的角色「${profile.name} (${profileId})」，当前子话题「${subtopic.title}」。`,
@@ -3560,7 +3630,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         const space = resolveSpaceForCli(caller, payload);
         const demandId = readCliString(payload, 'demandId', 'demand');
         if (!demandId) throw badRequest('demandId is required');
-        return openDemandGateInternal(space, demandId, payload);
+        return await openDemandGateInternal(space, demandId, payload);
       }
 
       case 'worktree/ensure': {

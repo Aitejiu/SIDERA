@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createFakeRuntime, type FakeRuntime } from '@sidera/agent';
 import { createFakeActorHost } from '@sidera/orchestration';
 import { createSideraServer, type SideraServerInstance } from '../src/index.js';
+import { createRuntimesModule } from '../src/modules/runtimes/index.js';
 import type {
   LocalAppLauncherPort,
   LocalAppsProviderPort,
@@ -1033,4 +1034,515 @@ describe('L4-V2-A Parallel Demand Space V2 core lifecycle', () => {
       return demand?.status === 'in_progress' && subtopic?.status === 'active';
     });
   }, 30000);
+});
+
+describe('L4-V2-A R2 regressions (L4V2A-CR-01..04)', () => {
+  async function pairRemoteDevice(
+    app: SideraServerInstance['app'],
+    remoteAddress = '192.168.9.44'
+  ): Promise<{ readonly headers: Record<string, string>; readonly remoteAddress: string }> {
+    const enable = await app.inject({
+      method: 'PATCH',
+      url: '/api/remote/settings',
+      payload: { remoteEnabled: true, machineLabel: 'R2 Remote Host' }
+    });
+    expect(enable.statusCode).toBe(200);
+    const pairing = await app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings',
+      payload: { label: 'R2 Phone' }
+    });
+    expect(pairing.statusCode).toBe(201);
+    const claim = await app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings/claim',
+      remoteAddress,
+      payload: { code: pairing.json().code, deviceLabel: 'R2 Phone' }
+    });
+    expect(claim.statusCode).toBe(200);
+    const rawSetCookie = claim.headers['set-cookie'];
+    const header = Array.isArray(rawSetCookie) ? rawSetCookie[0] : rawSetCookie;
+    expect(header).toBeTruthy();
+    const cookie = header!.split(';')[0]!;
+    return { headers: { cookie }, remoteAddress };
+  }
+
+  it('CR-01: normalizes wildcard listen hosts for local CLI daemon/env and keeps sidera shim during runtime sweep', async () => {
+    const { server, dataDir } = await startServer();
+    const exposed = await server.listen({ host: '0.0.0.0', port: 0 });
+    expect(exposed.port).toBeGreaterThan(0);
+    const daemonPath = path.join(dataDir, 'l4', 'daemon.json');
+    const daemon = JSON.parse(fs.readFileSync(daemonPath, 'utf8')) as Record<string, any>;
+    const expectedLocal = `http://127.0.0.1:${exposed.port}`;
+    expect(daemon.baseUrl).toBe(expectedLocal);
+    expect(server.composition.runtimeHostEnv.SIDERA_API_URL).toBe(expectedLocal);
+    expect(fs.statSync(daemonPath).mode & 0o777).toBe(0o600);
+
+    let v6: Awaited<ReturnType<typeof startServer>> | null = null;
+    let v6Info: { readonly port: number } | null = null;
+    let v6Supported = true;
+    try {
+      v6 = await startServer();
+      v6Info = await v6.server.listen({ host: '::', port: 0 });
+    } catch {
+      v6Supported = false;
+    }
+    if (v6Supported && v6 && v6Info) {
+      const v6Daemon = JSON.parse(
+        fs.readFileSync(path.join(v6.dataDir, 'l4', 'daemon.json'), 'utf8')
+      ) as Record<string, any>;
+      const expectedV6 = `http://[::1]:${v6Info.port}`;
+      expect(v6Daemon.baseUrl).toBe(expectedV6);
+      expect(v6.server.composition.runtimeHostEnv.SIDERA_API_URL).toBe(expectedV6);
+    }
+
+    const sweepDataDir = makeTempDir('sdr-v2-sweep-');
+    const shimsDir = path.join(sweepDataDir, 'l4', 'bin-shims');
+    const sideraShim = path.join(shimsDir, 'sidera');
+    const staleShim = path.join(shimsDir, 'stale-old-cli');
+    writeFile(sideraShim, '#!/bin/sh\nexit 0\n', 0o755);
+    writeFile(staleShim, '#!/bin/sh\nexit 0\n', 0o755);
+    createRuntimesModule({
+      runtimeEngine: createStubRuntimeEngine(),
+      dataDir: sweepDataDir,
+      runtimeHostEnv: {},
+      oarVersionChecker: {
+        check: async () => ({
+          packageName: '@botiverse/oar',
+          installedVersion: null,
+          latestVersion: null,
+          updateAvailable: false
+        })
+      }
+    });
+    expect(fs.existsSync(sideraShim)).toBe(true);
+    expect(fs.existsSync(staleShim)).toBe(false);
+  });
+
+  it('CR-02: restricts paired remote workspace directory enumeration to allowed roots', async () => {
+    const allowedRoot = makeTempDir('sdr-v2-remote-allowed-');
+    const childDir = path.join(allowedRoot, 'project-child');
+    fs.mkdirSync(childDir, { recursive: true });
+    const outsideDir = makeTempDir('sdr-v2-remote-outside-');
+    fs.mkdirSync(path.join(outsideDir, 'secret-dir'), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(allowedRoot, 'escape-link'));
+
+    const { app } = await startServer({ defaultWorkspaceCwd: allowedRoot });
+    const remote = await pairRemoteDevice(app);
+
+    const noPath = await app.inject({
+      method: 'GET',
+      url: '/api/workspace-directories',
+      ...remote
+    });
+    expect(noPath.statusCode).toBe(200);
+    const noPathBody = noPath.json() as Record<string, any>;
+    expect(noPathBody).toMatchObject({
+      homeDirectory: null,
+      currentPath: null,
+      parentPath: null
+    });
+    expect(noPathBody.directories).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: allowedRoot })
+      ])
+    );
+    expect(
+      (noPathBody.directories as Array<Record<string, any>>).every(
+        (entry) => typeof entry.path === 'string'
+      )
+    ).toBe(true);
+
+    const rootListing = await app.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent(allowedRoot)}`,
+      ...remote
+    });
+    expect(rootListing.statusCode).toBe(200);
+    expect(rootListing.json()).toMatchObject({
+      homeDirectory: null,
+      currentPath: allowedRoot,
+      parentPath: null
+    });
+    expect(rootListing.json().directories).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'project-child', path: childDir })
+      ])
+    );
+
+    const childListing = await app.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent(childDir)}`,
+      ...remote
+    });
+    expect(childListing.statusCode).toBe(200);
+    expect(childListing.json()).toMatchObject({
+      homeDirectory: null,
+      currentPath: childDir,
+      parentPath: allowedRoot
+    });
+
+    const outsideListing = await app.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent(outsideDir)}`,
+      ...remote
+    });
+    expect(outsideListing.statusCode).toBe(403);
+    expect(outsideListing.json().error).toBe('root_not_allowed');
+
+    const etcListing = await app.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent('/etc')}`,
+      ...remote
+    });
+    expect(etcListing.statusCode).toBe(403);
+    expect(etcListing.json().error).toBe('root_not_allowed');
+
+    const symlinkListing = await app.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent(path.join(allowedRoot, 'escape-link'))}`,
+      ...remote
+    });
+    expect(symlinkListing.statusCode).toBe(403);
+    expect(symlinkListing.json().error).toBe('root_not_allowed');
+
+    const localListing = await app.inject({
+      method: 'GET',
+      url: '/api/workspace-directories'
+    });
+    expect(localListing.statusCode).toBe(200);
+    expect(typeof localListing.json().homeDirectory).toBe('string');
+  });
+
+  it('CR-03: streams manager/peer SSE events via ensureAttached, enforces read-only reviewer mount, and auto-merges open-gate merge', async () => {
+    const { repoDir, initialBranch } = createTempGitRepo('sdr-v2-r2-cr03-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        {
+          matchText: '[stream-manager]',
+          deltas: ['manager-delta-1', 'manager-delta-2'],
+          barrierId: 'manager-stream-barrier'
+        },
+        {
+          matchText: '[stream-peer]',
+          deltas: ['peer-delta-1', 'peer-delta-2'],
+          toolCalls: [{ toolName: 'demo_tool', outputText: 'tool output' }],
+          barrierId: 'peer-stream-barrier'
+        },
+        { matchText: '[reviewer-ro]', replyText: 'reviewed read-only' }
+      ]
+    });
+    const { server, app } = await startServer({ fakeRuntime, wakeupQuietWindowMs: 60 });
+    const listenInfo = await server.listen({ host: '127.0.0.1', port: 0 });
+    const cliToken = server.composition.cliToken;
+
+    const spaceRes = await app.inject({
+      method: 'POST',
+      url: '/api/task-spaces',
+      payload: {
+        title: 'R2 Stream Space',
+        projectPath: repoDir,
+        autonomyMode: 'auto_until_merge_gate'
+      }
+    });
+    expect(spaceRes.statusCode).toBe(201);
+    const spaceId = spaceRes.json().spaceId as string;
+    const managerRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/open-manager`
+    });
+    expect(managerRes.statusCode).toBe(200);
+    const managerChatId = managerRes.json().chatId as string;
+
+    const demandRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/demands`,
+      payload: {
+        destination: 'manager',
+        title: '[stream-manager] 流式总管需求',
+        goal: '验证总管与同侪事件实时流式桥'
+      }
+    });
+    expect(demandRes.statusCode).toBe(200);
+    const demandId = demandRes.json().demandId as string;
+    await fakeRuntime.waitForBarrier('manager-stream-barrier', 6000);
+    fakeRuntime.releaseBarrier('manager-stream-barrier');
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+      return detail.statusCode === 200 && detail.json().running === false && detail.json().state.turnCount >= 1;
+    }, 8000);
+
+    const managerSse = await openSseClient(
+      `${listenInfo.url}/api/chats/${managerChatId}/events`
+    );
+    sseClients.push(managerSse);
+    const managerDelta = await managerSse.waitFor(
+      (event) => event.kind === 'text_delta' && event.text === 'manager-delta-1',
+      { timeoutMs: 4000 }
+    );
+    expect(managerDelta.event.sessionId).toBe(managerChatId);
+
+    const subtopicRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/subtopics`,
+      payload: { demandId, title: 'Stream Subtopic' }
+    });
+    expect(subtopicRes.statusCode).toBe(200);
+    const subtopicId = subtopicRes.json().subtopicId as string;
+    const worktreePath = subtopicRes.json().worktreePath as string;
+
+    const dispatchPeer = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/subtopics/${subtopicId}/dispatch`,
+      payload: { profileId: 'coder', prompt: '[stream-peer] stream events' }
+    });
+    expect(dispatchPeer.statusCode).toBe(202);
+    const peerChatId = dispatchPeer.json().chatId as string;
+    await fakeRuntime.waitForBarrier('peer-stream-barrier', 6000);
+    fakeRuntime.releaseBarrier('peer-stream-barrier');
+    await waitForCondition(async () => {
+      const snapshot = await app.inject({ method: 'GET', url: `/api/task-spaces/${spaceId}` });
+      const subtopic = (snapshot.json().subtopics as Array<Record<string, any>>).find(
+        (entry) => entry.subtopicId === subtopicId
+      );
+      return subtopic?.sessions?.coder?.status === 'completed';
+    }, 8000);
+
+    const peerSse = await openSseClient(`${listenInfo.url}/api/chats/${peerChatId}/events`);
+    sseClients.push(peerSse);
+    const peerDelta = await peerSse.waitFor(
+      (event) => event.kind === 'text_delta' && event.text === 'peer-delta-1',
+      { timeoutMs: 4000 }
+    );
+    expect(peerDelta.event.sessionId).toBe(peerChatId);
+    await peerSse.waitFor(
+      (event) => event.kind === 'tool_call' && event.toolName === 'demo_tool',
+      { timeoutMs: 4000 }
+    );
+
+    // Overwrite reviewer with full-access and assert dispatch still mounts a read-only profile.
+    const overwriteReviewer = await app.inject({
+      method: 'PUT',
+      url: '/api/roles/reviewer',
+      payload: {
+        id: 'reviewer',
+        name: '代码审查',
+        description: '被误改为全权限的审查角色',
+        avatar: 'pixel:reviewer',
+        skillSlugs: [],
+        mcpServerNames: [],
+        permissions: { mode: 'full-access' }
+      }
+    });
+    expect(overwriteReviewer.statusCode).toBe(200);
+    const dispatchReviewer = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/subtopics/${subtopicId}/dispatch`,
+      payload: { profileId: 'reviewer', prompt: '[reviewer-ro] inspect only' }
+    });
+    expect(dispatchReviewer.statusCode).toBe(202);
+    expect(dispatchReviewer.json().readOnly).toBe(true);
+    await waitForCondition(() => {
+      return fakeRuntime
+        .getOpenedSessions()
+        .some(
+          (record) =>
+            record.options.cwd === worktreePath &&
+            record.options.permissions?.mode === 'read-only'
+        );
+    }, 6000);
+    const rolesAfter = await app.inject({ method: 'GET', url: '/api/roles' });
+    const reviewerAfter = (rolesAfter.json().roles as Array<Record<string, any>>).find(
+      (role) => role.id === 'reviewer'
+    );
+    expect(reviewerAfter?.permissions?.mode).toBe('read-only');
+
+    // full_local_auto open-gate merge auto-merges active subtopics and archives ephemeral roles.
+    const autoSpaceRes = await app.inject({
+      method: 'POST',
+      url: '/api/task-spaces',
+      payload: {
+        title: 'Auto Gate Merge Space',
+        projectPath: repoDir,
+        autonomyMode: 'full_local_auto'
+      }
+    });
+    expect(autoSpaceRes.statusCode).toBe(201);
+    const autoSpaceId = autoSpaceRes.json().spaceId as string;
+    const autoManager = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${autoSpaceId}/open-manager`
+    });
+    const autoManagerChatId = autoManager.json().chatId as string;
+    const autoDemandRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${autoSpaceId}/demands`,
+      payload: {
+        destination: 'manager',
+        title: 'Auto Gate Demand',
+        goal: '验证 full_local_auto open-gate 自动合入'
+      }
+    });
+    expect(autoDemandRes.statusCode).toBe(200);
+    const autoDemandId = autoDemandRes.json().demandId as string;
+    expect(autoDemandRes.json().demand.status).toBe('in_progress');
+    const autoSubtopicRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${autoSpaceId}/subtopics`,
+      payload: { demandId: autoDemandId, title: 'Auto Merge Branch' }
+    });
+    expect(autoSubtopicRes.statusCode).toBe(200);
+    const autoSubtopicId = autoSubtopicRes.json().subtopicId as string;
+    const autoBranch = autoSubtopicRes.json().branch as string;
+    const autoWorktreePath = autoSubtopicRes.json().worktreePath as string;
+    writeFile(path.join(autoWorktreePath, 'auto-open-gate.txt'), 'Auto open-gate merged\n');
+
+    const ephemeralRes = await app.inject({
+      method: 'POST',
+      url: '/api/cli/studio/role-create',
+      headers: { 'x-sidera-cli-token': cliToken },
+      payload: {
+        asChatId: autoManagerChatId,
+        spaceId: autoSpaceId,
+        profileId: 'auto-ephemeral-role',
+        name: '临时自动角色',
+        description: '验证自动合入后归档临时角色',
+        ephemeralDemandId: autoDemandId
+      }
+    });
+    expect(ephemeralRes.statusCode).toBe(200);
+    expect(ephemeralRes.json().ephemeral).toBe(true);
+
+    const openGateRes = await app.inject({
+      method: 'POST',
+      url: '/api/cli/demand/open-gate',
+      headers: { 'x-sidera-cli-token': cliToken },
+      payload: {
+        asChatId: autoManagerChatId,
+        spaceId: autoSpaceId,
+        demandId: autoDemandId,
+        kind: 'awaiting_merge'
+      }
+    });
+    expect(openGateRes.statusCode).toBe(200);
+    expect(openGateRes.json()).toMatchObject({
+      status: 'done',
+      autoMerged: true,
+      demand: expect.objectContaining({ demandId: autoDemandId, status: 'done' })
+    });
+    expect(openGateRes.json().mergedSubtopicIds).toContain(autoSubtopicId);
+    expect(fs.existsSync(path.join(autoWorktreePath, '.git'))).toBe(false);
+    expect(fs.readFileSync(path.join(repoDir, 'auto-open-gate.txt'), 'utf8')).toContain(
+      'Auto open-gate merged'
+    );
+    expect(
+      execFileSync('git', ['rev-parse', '--verify', autoBranch], {
+        cwd: repoDir,
+        encoding: 'utf8'
+      }).trim().length
+    ).toBeGreaterThan(0);
+    expect(
+      server.composition.roleMetadataStore.get('auto-ephemeral-role').ephemeral?.archived
+    ).toBe(true);
+
+    // Conflict fallback: merge failure reverts to awaiting_merge and reattaches the worktree.
+    const conflictDemandRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${autoSpaceId}/demands`,
+      payload: {
+        destination: 'manager',
+        title: 'Auto Gate Conflict Demand',
+        goal: '验证合入冲突回退 awaiting_merge'
+      }
+    });
+    const conflictDemandId = conflictDemandRes.json().demandId as string;
+    const conflictSubtopicRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${autoSpaceId}/subtopics`,
+      payload: { demandId: conflictDemandId, title: 'Conflict Branch' }
+    });
+    expect(conflictSubtopicRes.statusCode).toBe(200);
+    const conflictSubtopicId = conflictSubtopicRes.json().subtopicId as string;
+    const conflictWorktreePath = conflictSubtopicRes.json().worktreePath as string;
+    writeFile(path.join(conflictWorktreePath, 'conflict.txt'), 'branch side\n');
+    writeFile(path.join(repoDir, 'conflict.txt'), 'base side\n');
+    execFileSync('git', ['add', 'conflict.txt'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-q', '-m', 'base side conflict'], { cwd: repoDir });
+
+    const conflictGateRes = await app.inject({
+      method: 'POST',
+      url: '/api/cli/demand/open-gate',
+      headers: { 'x-sidera-cli-token': cliToken },
+      payload: {
+        asChatId: autoManagerChatId,
+        spaceId: autoSpaceId,
+        demandId: conflictDemandId,
+        kind: 'awaiting_merge'
+      }
+    });
+    expect(conflictGateRes.statusCode).toBe(200);
+    expect(conflictGateRes.json()).toMatchObject({
+      status: 'awaiting_merge',
+      autoMerged: false,
+      demand: expect.objectContaining({
+        demandId: conflictDemandId,
+        status: 'awaiting_merge'
+      })
+    });
+    expect(conflictGateRes.json().mergeError).toBeTruthy();
+    expect(fs.existsSync(path.join(conflictWorktreePath, '.git'))).toBe(true);
+    expect(fs.readFileSync(path.join(repoDir, 'conflict.txt'), 'utf8')).toContain('base side');
+    expect(initialBranch.length).toBeGreaterThan(0);
+    expect(conflictSubtopicId.length).toBeGreaterThan(0);
+  }, 25000);
+
+  it('CR-04: kills the entire detached shell process group on timeout', async () => {
+    const { app } = await startServer();
+    const cwd = makeTempDir('sdr-v2-r2-shell-');
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { runtimeId: 'claude', cwd, title: 'Shell Timeout Group' }
+    });
+    expect(createRes.statusCode).toBe(200);
+    const chatId = createRes.json().chat.id as string;
+
+    const shellRes = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/shell`,
+      payload: {
+        command: "sleep 5 & echo $! > child.pid; wait",
+        timeoutMs: 300
+      }
+    });
+    expect(shellRes.statusCode).toBe(200);
+    expect(shellRes.json()).toMatchObject({
+      timedOut: true,
+      record: expect.objectContaining({ timedOut: true })
+    });
+    const pidFile = path.join(cwd, 'child.pid');
+    expect(fs.existsSync(pidFile)).toBe(true);
+    const childPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+
+    let alive = true;
+    const deadline = Date.now() + 1800;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(childPid, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    if (alive) {
+      try {
+        process.kill(childPid, 'SIGKILL');
+      } catch {
+        // Best-effort test cleanup.
+      }
+    }
+    expect(alive).toBe(false);
+  });
 });

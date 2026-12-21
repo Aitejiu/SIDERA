@@ -180,9 +180,8 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
   // Sweep stale shims for overrides that were removed outside the API.
   try {
     for (const entry of fs.readdirSync(shimsDir)) {
-      if (!activeShimNames.has(entry)) {
-        removePathIfExists(path.join(shimsDir, entry));
-      }
+      if (entry === 'sidera' || activeShimNames.has(entry)) continue;
+      removePathIfExists(path.join(shimsDir, entry));
     }
   } catch {
     // Best-effort stale shim cleanup.

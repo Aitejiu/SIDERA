@@ -255,12 +255,31 @@ function runShellCommand(
     let settled = false;
     let spawnError: string | undefined;
 
+    const detached = process.platform !== 'win32';
     const child = spawn('/bin/sh', ['-c', command], {
       cwd,
       env: buildShellEnv(),
       shell: false,
+      detached,
       stdio: ['ignore', 'pipe', 'pipe']
     });
+
+    const terminate = (signal: NodeJS.Signals): void => {
+      const pid = child.pid;
+      if (detached && typeof pid === 'number' && pid > 0) {
+        try {
+          process.kill(-pid, signal);
+          return;
+        } catch {
+          // Fall back to direct child termination when the process group is gone.
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Process already gone.
+      }
+    };
 
     const appendChunk = (chunks: Buffer[], chunk: Buffer, stream: 'stdout' | 'stderr'): void => {
       const current = stream === 'stdout' ? stdoutBytes : stderrBytes;
@@ -281,18 +300,11 @@ function runShellCommand(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Best-effort timeout termination.
-      }
-      setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Process already gone.
-        }
-      }, 400).unref();
+      terminate('SIGTERM');
+      const killTimer = setTimeout(() => {
+        terminate('SIGKILL');
+      }, 400);
+      killTimer.unref?.();
     }, timeoutMs);
 
     const finish = (exitCode: number | null): void => {
@@ -447,7 +459,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     if (!metadata.unbound && session.state.cwd) allowedRoots.registerRoot(session.state.cwd);
     const hub = ensureHub(session.id);
     const unsubscribe = session.events((event: AgentSessionEvent) => {
-      hub.append(event as unknown as Record<string, unknown>);
+      hub.append({ ...(event as unknown as Record<string, unknown>), sessionId: session.id });
     });
     unsubscribers.set(session.id, unsubscribe);
     return session;
@@ -642,6 +654,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     metadataStore,
     publishEvent(sessionId: string, payload: Record<string, unknown>): void {
       ensureHub(sessionId).append(payload);
+    },
+    async ensureAttached(chatId: string): Promise<void> {
+      await ensureSession(chatId);
     },
     readTranscript,
     sendMessage,

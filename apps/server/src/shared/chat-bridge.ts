@@ -38,6 +38,7 @@ export interface ChatSendResult {
 export interface ChatCoordinationPort {
   readonly metadataStore: ChatMetadataStore;
   publishEvent(sessionId: string, payload: Record<string, unknown>): void;
+  ensureAttached(chatId: string): Promise<void>;
   readTranscript(chatId: string): Promise<ChatTranscriptSnapshot | null>;
   sendMessage(
     chatId: string,
