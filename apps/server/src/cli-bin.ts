@@ -65,7 +65,25 @@ const FLAG_ALIASES: Readonly<Record<string, string>> = {
   'preferred-runtime-id': 'preferredRuntimeId',
   'commit-sha': 'commit',
   'target-chat-is': 'targetChatId',
-  'no-merge': 'archiveOnly'
+  'no-merge': 'archiveOnly',
+  spec: 'prompt',
+  'allow-paths': 'allowPaths',
+  'auto-review': 'autoReview',
+  'depends-on': 'dependsOnTaskIds',
+  verification: 'verificationStatus',
+  'verification-summary': 'verificationSummary',
+  'needs-me': 'needsMeReason',
+  'next-step': 'nextStepText',
+  'next-owner': 'nextStepOwner',
+  'propose-role': 'proposeRole',
+  'branch-policy': 'branchPolicy',
+  'base-branch': 'baseBranch',
+  'branch-prefix': 'branchPrefix',
+  docs: 'docPaths',
+  protected: 'protectedPaths',
+  'verify-cmd': 'verificationCommands',
+  'review-policy': 'reviewPolicy',
+  'autonomy-mode': 'autonomyMode'
 };
 
 function kebabToCamel(value: string): string {
@@ -140,7 +158,10 @@ function parseArgs(argv: readonly string[]): ParsedCli {
           'archive-only',
           'archive',
           'no-merge',
-          'promote'
+          'promote',
+          'fresh',
+          'demand-only',
+          'isolated'
         ].includes(name);
       if (needsValue) {
         if (next !== undefined && !next.startsWith('--')) {
@@ -204,10 +225,40 @@ function resolveRoute(parsed: ParsedCli): string | null {
   if (!parsed.command) return null;
   const command = parsed.command.trim().toLowerCase();
   if (command === 'agent-context') return 'agent-context';
-  const twoPart = new Set(['demand', 'worktree', 'dispatch', 'studio', 'skills', 'share']);
+  const action = parsed.action?.trim().toLowerCase() ?? '';
+  if (command === 'studio') {
+    const subAction = parsed.positionals[0]?.trim().toLowerCase() ?? '';
+    if (action === 'role' && subAction === 'list') return 'studio/role-list';
+    if (action === 'role' && subAction === 'create') return 'studio/role-create';
+    if (action === 'skill' && subAction === 'list') return 'skills/list';
+    if (action === 'mcp' && subAction === 'list') return 'studio/mcp-list';
+    if (action === 'runtimes' && subAction === 'list') return 'studio/runtimes-list';
+    if (action === 'runtimes' && subAction === 'models') return 'studio/runtimes-models';
+    if (!action) return null;
+    return `studio/${action}`;
+  }
+  if (command === 'dispatch') {
+    if (!action) return null;
+    if (action === 'start') return 'dispatch/create';
+    if (action === 'done') return 'dispatch/report';
+    if (action === 'read' || action === 'show') return 'dispatch/status';
+    return `dispatch/${action}`;
+  }
+  if (command === 'demand') {
+    if (!action) return null;
+    if (action === 'resolve-gate' || action === 'merge') return 'demand/resolve-gate';
+    return `demand/${action}`;
+  }
+  if (command === 'worktree') {
+    if (!action) return null;
+    if (action === 'archive-branch') return 'worktree/archive-branch';
+    if (action === 'recall') return 'worktree/recall';
+    return `worktree/${action}`;
+  }
+  const twoPart = new Set(['task', 'skills', 'share']);
   if (twoPart.has(command)) {
-    if (!parsed.action) return null;
-    return `${command}/${parsed.action.trim().toLowerCase()}`;
+    if (!action) return null;
+    return `${command}/${action}`;
   }
   return null;
 }
@@ -255,6 +306,21 @@ async function main(): Promise<void> {
     ...parsed.flags,
     cwd: process.cwd()
   };
+  if (route === 'dispatch/report' && payload.status === undefined) {
+    payload.status = 'completed';
+  }
+  if (
+    route === 'demand/resolve-gate' &&
+    parsed.command?.trim().toLowerCase() === 'demand' &&
+    parsed.action?.trim().toLowerCase() === 'merge' &&
+    payload.decision === undefined
+  ) {
+    payload.decision = 'approve';
+  }
+  if (route === 'studio/runtimes-models' && payload.runtimeId === undefined) {
+    const runtimeId = parsed.positionals[1]?.trim();
+    if (runtimeId) payload.runtimeId = runtimeId;
+  }
   const asChatId = parsed.asChatId ?? process.env.SIDERA_CHAT_ID?.trim();
   if (asChatId && asChatId.length > 0) payload.asChatId = asChatId;
 
@@ -267,8 +333,29 @@ async function main(): Promise<void> {
     payload.title = firstPositional;
   } else if (route === 'skills/get' && payload.slug === undefined && firstPositional) {
     payload.slug = firstPositional;
+  } else if (route === 'task/create' && payload.title === undefined && firstPositional) {
+    payload.title = firstPositional;
+  } else if (route === 'task/update' && payload.taskId === undefined && firstPositional) {
+    payload.taskId = firstPositional;
+  } else if (route === 'task/blackboard' && firstPositional) {
+    if (
+      payload.briefMarkdown === undefined &&
+      (payload.set !== undefined || payload.append !== undefined)
+    ) {
+      payload.briefMarkdown = firstPositional;
+    }
   } else if (route === 'dispatch/report' && payload.summary === undefined && firstPositional) {
     payload.summary = firstPositional;
+  } else if (route === 'dispatch/status' && payload.dispatchId === undefined && firstPositional) {
+    payload.dispatchId = firstPositional;
+  } else if (route === 'demand/resolve-gate' && payload.demandId === undefined && firstPositional) {
+    payload.demandId = firstPositional;
+  } else if (
+    (route === 'worktree/archive-branch' || route === 'worktree/recall') &&
+    payload.branch === undefined &&
+    firstPositional
+  ) {
+    payload.branch = firstPositional;
   }
 
   let response: Response;

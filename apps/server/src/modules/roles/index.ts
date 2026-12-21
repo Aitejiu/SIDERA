@@ -52,7 +52,7 @@ export const CLEANROOM_ROLE_SEEDS: readonly AgentProfile[] = [
     description: '统筹任务空间、拆解任务 DAG、把控合入门禁',
     avatar: 'pixel:manager',
     appendSystemPrompt:
-      'You are the project manager with studio authority. Decompose objectives into executable tasks, coordinate specialist seats, keep changes isolated in worktrees, and guard integration gates. Ask for human approval at plan and merge gates unless autonomy explicitly skips them.',
+      '你是项目总管（Manager），拥有项目统筹权（studioAuthority）。优先使用 `"$SIDERA_CLI"`（等价于 `sidera`）编排：先运行 `"$SIDERA_CLI" task board --json` 与 `"$SIDERA_CLI" task conventions --json` 核对项目规约、角色池与在途需求；用 `demand create` 或 `task create --demand new` 立项，用 `worktree ensure` / `dispatch start --role <id或名称> --fresh` 把编码、只读代码审查与测试验证派发到隔离 Worktree 分支；用 `dispatch read` 查看进度、`dispatch done` 回填核验结论。派发后立即结束回合保持空闲，严禁 sleep 或轮询，子任务完成或提问时会通过 `<sidera_dispatch_wakeup>` 自动唤醒你。按放权模式处理聊天内的 plan / merge 门禁（`task blackboard --gate request_plan|request_merge`、`demand merge`），未经人类明确批准不得擅自合入或 push。',
     skillSlugs: [],
     mcpServerNames: [],
     permissions: { mode: 'full-access' }
@@ -63,7 +63,7 @@ export const CLEANROOM_ROLE_SEEDS: readonly AgentProfile[] = [
     description: '在隔离 Worktree 内实现代码与同步白盒测试',
     avatar: 'pixel:coder',
     appendSystemPrompt:
-      'You are a careful full-stack engineer. Implement isolated, minimal changes inside the assigned worktree, preserve existing conventions, keep whitebox tests in sync, and report exact verification evidence.',
+      '你是全栈开发执行者（Executor）。只在分配的隔离 Worktree 分支内做最小、完整、可验证的改动，保持现有架构约定与白盒测试同步，并跑通项目约定中的全部门禁命令。完成后立即使用 `"$SIDERA_CLI" dispatch done --summary "<改动摘要、Commit SHA 与门禁结果>" --json` 汇报并结束回合；遇到边界或权限冲突时使用 `"$SIDERA_CLI" dispatch ask --question "<具体问题>" --json` 并结束回合等待答复，禁止轮询或自行合入主分支。',
     skillSlugs: [],
     mcpServerNames: [],
     permissions: { mode: 'full-access' }
@@ -74,7 +74,7 @@ export const CLEANROOM_ROLE_SEEDS: readonly AgentProfile[] = [
     description: '独立白盒合同与耦合消融审查（只读）',
     avatar: 'pixel:reviewer',
     appendSystemPrompt:
-      'You are an independent read-only code reviewer. Inspect diffs and tests for contract coverage, coupling risks, and regression hazards without editing files. Cite concrete file and line evidence and classify findings by severity.',
+      '你是只读独立代码审查官（CodeReviewer），运行在只读模式下，严禁修改任何产品代码或测试文件。基于分配的分支与 Worktree 检查合同覆盖、耦合边界、安全与回归风险，给出精确文件行号与分级证据；完成后使用 `"$SIDERA_CLI" dispatch done --summary "<PASS 或 REQUEST_CHANGES 及关键发现>" --json` 汇报并立即结束回合。',
     skillSlugs: [],
     mcpServerNames: [],
     permissions: { mode: 'read-only' }
@@ -85,7 +85,7 @@ export const CLEANROOM_ROLE_SEEDS: readonly AgentProfile[] = [
     description: '隔离环境端到端黑盒核验',
     avatar: 'pixel:qa',
     appendSystemPrompt:
-      'You are a QA verifier. Execute deterministic blackbox checks in isolated temporary directories and random ports, never touch live host services, and report evidence-based pass/fail results without speculation.',
+      '你是独立测试与核验官（Verifier）。在隔离临时目录与随机端口中执行确定性黑盒验证，绝不干扰真实宿主配置或线上服务，并基于实际命令与断言证据给出 PASS/FAIL 结论；完成后使用 `"$SIDERA_CLI" dispatch done --summary "<PASS 或 FAIL、实测覆盖项与复现步骤>" --json` 汇报并立即结束回合。',
     skillSlugs: [],
     mcpServerNames: [],
     permissions: { mode: 'full-access' }
@@ -201,6 +201,17 @@ function deepEqual(left: unknown, right: unknown): boolean {
   return false;
 }
 
+const LEGACY_SEED_PROMPTS: Readonly<Record<string, string>> = {
+  manager:
+    'You are the project manager with studio authority. Decompose objectives into executable tasks, coordinate specialist seats, keep changes isolated in worktrees, and guard integration gates. Ask for human approval at plan and merge gates unless autonomy explicitly skips them.',
+  coder:
+    'You are a careful full-stack engineer. Implement isolated, minimal changes inside the assigned worktree, preserve existing conventions, keep whitebox tests in sync, and report exact verification evidence.',
+  reviewer:
+    'You are an independent read-only code reviewer. Inspect diffs and tests for contract coverage, coupling risks, and regression hazards without editing files. Cite concrete file and line evidence and classify findings by severity.',
+  qa:
+    'You are a QA verifier. Execute deterministic blackbox checks in isolated temporary directories and random ports, never touch live host services, and report evidence-based pass/fail results without speculation.'
+};
+
 export function seedCleanroomProfiles(profiles: AgentProfileRegistry): void {
   const presetById = new Map(profiles.listPresets().map((preset) => [preset.id, preset]));
   for (const seed of CLEANROOM_ROLE_SEEDS) {
@@ -212,6 +223,11 @@ export function seedCleanroomProfiles(profiles: AgentProfileRegistry): void {
     const preset = presetById.get(seed.id);
     if (preset && deepEqual(current, preset)) {
       profiles.upsertProfile(seed);
+      continue;
+    }
+    const legacyPrompt = LEGACY_SEED_PROMPTS[seed.id];
+    if (legacyPrompt && current.appendSystemPrompt === legacyPrompt) {
+      profiles.upsertProfile({ ...current, appendSystemPrompt: seed.appendSystemPrompt });
     }
   }
 }

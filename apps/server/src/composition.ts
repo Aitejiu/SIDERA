@@ -37,7 +37,7 @@ import {
   createChatRuntimeStatusRegistry,
   type ChatRuntimeStatusRegistry
 } from './shared/chat-runtime-status.js';
-import { installCliShim, writeDaemonInfo } from './shared/cli-daemon.js';
+import { cliShimPath, installCliShim, writeDaemonInfo } from './shared/cli-daemon.js';
 import { HttpError } from './shared/http-errors.js';
 import { createOarVersionChecker, type OarVersionCheckerPort } from './shared/oar-version-checker.js';
 import { createRoleMetadataStore, type RoleMetadataStore } from './shared/role-metadata-store.js';
@@ -871,6 +871,7 @@ export async function createSideraComposition(
   });
 
   installCliShim(dataDir);
+  runtimeHostEnv.SIDERA_CLI = cliShimPath(dataDir);
   writeDaemonInfo(dataDir, {
     baseUrl: runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
     cliToken
