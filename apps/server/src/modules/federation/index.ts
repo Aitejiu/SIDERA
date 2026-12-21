@@ -48,6 +48,7 @@ import {
 import { requestBaseUrl, TunnelConnection } from './tunnel.js';
 import { isUiClientRequest, wrapUiData } from '../../shared/ui-events.js';
 import type { TransferChatLookupPort } from '../../shared/peer-transfer-ports.js';
+import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
 
 export interface FederationModuleOptions {
   readonly dataDir: string;
@@ -56,6 +57,7 @@ export interface FederationModuleOptions {
   readonly networkInterfacesProvider?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   readonly machineLabel?: string;
   readonly chatLookup?: TransferChatLookupPort;
+  readonly allowedRoots?: AllowedWorkspaceRootsPort;
 }
 
 export interface FederationModule extends FederationBridgePort {
@@ -414,7 +416,27 @@ function emptySnapshot(): FederationMachineSnapshot {
 }
 
 export function createFederationModule(options: FederationModuleOptions): FederationModule {
-  const statePath = path.join(path.resolve(options.dataDir), 'l4', 'federation.json');
+  const resolvedDataDir = path.resolve(options.dataDir);
+  const statePath = path.join(resolvedDataDir, 'l4', 'federation.json');
+  const realDataDir = (() => {
+    try {
+      return fs.realpathSync(resolvedDataDir);
+    } catch {
+      return resolvedDataDir;
+    }
+  })();
+  const protectedInternalRoots = [
+    path.join(resolvedDataDir, 'l4'),
+    path.join(resolvedDataDir, 'agent'),
+    path.join(realDataDir, 'l4'),
+    path.join(realDataDir, 'agent')
+  ];
+  const isProtectedInternalPath = (targetPath: string): boolean => {
+    const resolved = path.resolve(targetPath);
+    return protectedInternalRoots.some(
+      (root) => resolved === root || resolved.startsWith(`${root}${path.sep}`)
+    );
+  };
   const loadState = (): PersistedFederationFile => {
     const raw = readJsonFile<Partial<PersistedFederationFile> | null>(statePath, null);
     const rawSelf = raw?.self;
@@ -1252,18 +1274,20 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     });
     const generatedAt = base.generatedAt;
     const roleAssets = base.catalogMatrix.roles.map((entry) => {
-      const instances = Object.entries(entry.instances).map(([machineId, instance]) => ({
-        machineId,
-        roleId: entry.id,
-        name: entry.name ?? entry.id,
-        definitionFingerprint: instance.hash ?? entry.hash ?? '',
-        runtimeLabel: null,
-        missingSkillCount: 0,
-        activeSessionCount: 0,
-        archived: false,
-        isSnapshot: offlineMachineIds.has(machineId),
-        updatedAt: generatedAt
-      }));
+      const instances = Object.entries(entry.instances)
+        .filter(([, instance]) => instance.present)
+        .map(([machineId, instance]) => ({
+          machineId,
+          roleId: entry.id,
+          name: entry.name ?? entry.id,
+          definitionFingerprint: instance.hash ?? entry.hash ?? '',
+          runtimeLabel: null,
+          missingSkillCount: 0,
+          activeSessionCount: 0,
+          archived: false,
+          isSnapshot: offlineMachineIds.has(machineId),
+          updatedAt: generatedAt
+        }));
       const installedCount = instances.filter((instance) => instance.definitionFingerprint.length > 0).length;
       const hasVariantDiff = Object.values(entry.states).some((state) => state === 'diverged');
       return {
@@ -1281,19 +1305,21 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       };
     });
     const skillAssets = base.catalogMatrix.skills.map((entry) => {
-      const instances = Object.entries(entry.instances).map(([machineId, instance]) => ({
-        machineId,
-        resourceId: `skill:${entry.id}`,
-        name: entry.name ?? entry.id,
-        skillSlug: entry.id,
-        packageHash: instance.hash ?? entry.hash ?? null,
-        sourceKind: 'workspace',
-        enabled: instance.present,
-        distributable: true,
-        archived: false,
-        isSnapshot: offlineMachineIds.has(machineId),
-        updatedAt: generatedAt
-      }));
+      const instances = Object.entries(entry.instances)
+        .filter(([, instance]) => instance.present)
+        .map(([machineId, instance]) => ({
+          machineId,
+          resourceId: `skill:${entry.id}`,
+          name: entry.name ?? entry.id,
+          skillSlug: entry.id,
+          packageHash: instance.hash ?? entry.hash ?? null,
+          sourceKind: 'workspace',
+          enabled: true,
+          distributable: true,
+          archived: false,
+          isSnapshot: offlineMachineIds.has(machineId),
+          updatedAt: generatedAt
+        }));
       const installedCount = instances.filter((instance) => instance.packageHash !== null).length;
       const hasVariantDiff = Object.values(entry.states).some((state) => state === 'diverged');
       return {
@@ -1428,7 +1454,19 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       };
     }
     if (pathname === '/api/resources') {
-      return { statusCode: 200, headers, body: JSON.stringify({ ok: true, data: [] }) };
+      const resources = (peer.lastSnapshot.catalog?.skills ?? []).map((skillAsset) => ({
+        resourceId: 'skill:' + skillAsset.id,
+        kind: 'skill',
+        name: skillAsset.skill?.name ?? skillAsset.id,
+        slug: skillAsset.id,
+        description: '',
+        enabled: true
+      }));
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ ok: true, data: resources })
+      };
     }
     if (pathname === '/api/runtimes') {
       const runtimes = peer.lastSnapshot.runtimes.map((runtime) => ({
@@ -2669,8 +2707,12 @@ export function createFederationModule(options: FederationModuleOptions): Federa
           }
           return (raw as string[]).map((entry) => entry.trim()).filter((entry) => entry.length > 0);
         };
-        const skillIds = readIds(body.skillIds, 'skillIds');
-        const roleIds = readIds(body.roleIds, 'roleIds');
+        const skillIds = readIds(body.skillIds, 'skillIds').map((id) =>
+          id.startsWith('skill:') ? id.slice('skill:'.length) : id
+        );
+        const roleIds = readIds(body.roleIds, 'roleIds').map((id) =>
+          id.startsWith('role:') ? id.slice('role:'.length) : id
+        );
         let syncedSkills = 0;
         let syncedRoles = 0;
         if (skillIds.length > 0) {
@@ -2933,42 +2975,69 @@ export function createFederationModule(options: FederationModuleOptions): Federa
             typeof body.sourceChatId === 'string' && body.sourceChatId.trim().length > 0
               ? body.sourceChatId.trim()
               : undefined;
-          let resolvedSource: string;
-          if (sourceChatId && options.chatLookup) {
+          if (sourcePathRaw.includes('\0')) {
+            throw badRequest('sourcePath must not contain NUL bytes', 'invalid_path');
+          }
+          let candidate: string;
+          if (sourceChatId) {
+            if (!options.chatLookup) {
+              throw badRequest('Chat lookup is unavailable', 'workspace_unavailable');
+            }
             const chat = await options.chatLookup.lookupChat(sourceChatId);
             if (!chat.exists) throw notFound(`Chat not found: ${sourceChatId}`, 'chat_not_found');
             if (chat.unbound || !chat.cwd) {
               throw badRequest('Source chat has no bound workspace cwd', 'workspace_unavailable');
             }
-            if (path.isAbsolute(sourcePathRaw)) {
-              throw badRequest('sourcePath must be relative to the chat workspace', 'invalid_path');
-            }
-            const normalized = sourcePathRaw.replace(/\\/g, '/').replace(/^\.\/+/, '');
-            if (normalized.split('/').includes('..') || normalized.includes('\0')) {
-              throw badRequest('sourcePath escapes chat workspace', 'invalid_path');
-            }
-            const root = path.resolve(chat.cwd);
-            const candidate = path.resolve(root, normalized);
-            if (!candidate.startsWith(`${root}${path.sep}`)) {
-              throw badRequest('sourcePath escapes chat workspace', 'invalid_path');
-            }
-            resolvedSource = candidate;
+            candidate = path.resolve(chat.cwd, sourcePathRaw);
           } else {
-            resolvedSource = path.resolve(sourcePathRaw);
+            if (request.accessContext?.authMode !== 'local_loopback') {
+              throw forbidden(
+                'Only local loopback callers may transfer arbitrary host source paths',
+                'local_owner_required'
+              );
+            }
+            candidate = path.resolve(sourcePathRaw);
           }
-          let stat: fs.Stats;
+          let resolvedSource: string;
           try {
-            stat = fs.lstatSync(resolvedSource);
+            resolvedSource = fs.realpathSync(candidate);
           } catch {
             throw notFound('sourcePath was not found', 'source_not_found');
           }
-          if (stat.isSymbolicLink()) {
-            throw forbidden('Symlink transfer is forbidden', 'symlink_forbidden');
+          if (isProtectedInternalPath(resolvedSource)) {
+            throw forbidden('Source path points to protected internal data', 'forbidden_path');
+          }
+          if (sourceChatId) {
+            const chat = await options.chatLookup!.lookupChat(sourceChatId);
+            if (!chat.exists || chat.unbound || !chat.cwd) {
+              throw badRequest('Source chat has no bound workspace cwd', 'workspace_unavailable');
+            }
+            const realRoot = fs.realpathSync(path.resolve(chat.cwd));
+            if (resolvedSource === realRoot || !resolvedSource.startsWith(`${realRoot}${path.sep}`)) {
+              throw forbidden('sourcePath escapes chat workspace', 'path_outside_workspace');
+            }
+          } else {
+            const allowed = options.allowedRoots
+              ? typeof options.allowedRoots.isPathAllowed === 'function'
+                ? options.allowedRoots.isPathAllowed(resolvedSource)
+                : options.allowedRoots.isAllowedRoot(resolvedSource)
+              : false;
+            if (!allowed) {
+              throw forbidden(
+                'Source path is outside allowed workspace roots',
+                'path_outside_allowed_roots'
+              );
+            }
+          }
+          let stat: fs.Stats;
+          try {
+            stat = fs.statSync(resolvedSource);
+          } catch {
+            throw notFound('sourcePath was not found', 'source_not_found');
           }
           if (!stat.isFile()) {
             throw badRequest('sourcePath must be a regular file', 'invalid_source');
           }
-          resolvedSource = fs.realpathSync(resolvedSource);
           fileName = path.basename(resolvedSource);
           sizeBytes = stat.size;
           sha256 = createHash('sha256').update(fs.readFileSync(resolvedSource)).digest('hex');

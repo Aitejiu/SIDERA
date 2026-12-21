@@ -21,7 +21,7 @@
 //    - `apps/server/src/modules/<mod>` sibling modules never import each other
 //    - `@sidera/runtime` inside `apps/server/src/**` is ONLY allowed in `composition.ts` and `modules/runtimes/**`,
 //      and `modules/runtimes/**` is strictly forbidden from calling `.openSession(`
-//    - `modules/{chats,roles,skills,connections}/**` only touch `@sidera/agent` (never `@sidera/runtime` or `@sidera/orchestration`)
+//    - `modules/{chats,roles,skills,connections,resources}/**` only touch `@sidera/agent` (never `@sidera/runtime` or `@sidera/orchestration`)
 //    - `modules/task-space/**` only touches `@sidera/orchestration` / `@sidera/agent` (never `@sidera/runtime`)
 //    - `modules/{remote-access,workspace-drawer,workspace-terminal,federation,peer-transfer,shares}/**` are pure L4 peripheral modules (0 `@sidera/*` lower-layer imports)
 import { execFileSync } from 'node:child_process';
@@ -498,7 +498,7 @@ for (const ws of workspaces) {
         }
 
         if (
-          /^modules\/(?:chats|roles|skills|connections)\//.test(relServerSrc) &&
+          /^modules\/(?:chats|roles|skills|connections|resources)\//.test(relServerSrc) &&
           (spec === '@sidera/orchestration' || spec.startsWith('@sidera/orchestration/'))
         ) {
           violations.push(

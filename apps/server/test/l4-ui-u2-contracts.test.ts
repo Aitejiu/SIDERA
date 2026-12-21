@@ -1639,7 +1639,16 @@ describe('L4-UI-U2 federation & peer-transfer bridge', () => {
     expect(proxyRuntimes.json().data[0]).toMatchObject({ runtimeId: 'claude' });
     const proxyResources = await app.inject({ method: 'GET', url: '/api/m/mch_offline/api/resources', headers: UI });
     expect(proxyResources.statusCode).toBe(200);
-    expect(proxyResources.json().data).toEqual([]);
+    expect(proxyResources.json().data).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          resourceId: 'skill:offline-skill',
+          kind: 'skill',
+          slug: 'offline-skill',
+          enabled: true
+        })
+      ])
+    );
     const proxySummaries = await app.inject({
       method: 'GET',
       url: '/api/m/mch_offline/api/task-space/summaries',
@@ -1973,5 +1982,217 @@ describe('L4-UI-U2 federation & peer-transfer bridge', () => {
         expect.objectContaining({ machineId: host.server.composition.modules.federation.getSelfMachineId() })
       ])
     );
+  });
+
+  it('fixes U2-CR-01..03 transfer path guards, panorama instance presence, offline resources and catalog-sync prefixes', async () => {
+    const dataDir = makeTempDir('sdr-ui-u2-cr-fed-data-');
+    const cwd = makeTempDir('sdr-ui-u2-cr-fed-cwd-');
+    const { server } = await startServer(
+      {
+        dataDir,
+        defaultWorkspaceCwd: cwd,
+        runtimeEngine: createStubRuntimeEngine(),
+        hostHomeDir: makeTempDir('sdr-ui-u2-cr-fed-home-'),
+        networkInterfacesProvider: () => ({
+          lo0: [
+            { address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }
+          ]
+        })
+      },
+      true
+    );
+    const app = server.app;
+    const selfId = server.composition.modules.federation.getSelfMachineId();
+    const insideFile = path.join(cwd, 'inside.txt');
+    fs.writeFileSync(insideFile, 'allowed transfer payload', 'utf8');
+    const protectedDir = path.join(dataDir, 'l4');
+    fs.mkdirSync(protectedDir, { recursive: true });
+    const protectedFile = path.join(protectedDir, 'secret.txt');
+    fs.writeFileSync(protectedFile, 'secret payload', 'utf8');
+    const outsideDir = makeTempDir('sdr-ui-u2-cr-fed-outside-');
+    const outsideFile = path.join(outsideDir, 'outside.txt');
+    fs.writeFileSync(outsideFile, 'outside payload', 'utf8');
+    const chat = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      headers: UI,
+      payload: { roleId: 'coder', directory: cwd, title: 'CR Transfer Chat' }
+    });
+    const chatId = chat.json().data.chatId as string;
+
+    const protectedRes = await app.inject({
+      method: 'POST',
+      url: '/api/federation/transfers',
+      headers: UI,
+      payload: { toMachineId: selfId, sourcePath: protectedFile }
+    });
+    expect(protectedRes.statusCode).toBe(403);
+    expect(protectedRes.json().error).toBe('forbidden_path');
+
+    const outsideRes = await app.inject({
+      method: 'POST',
+      url: '/api/federation/transfers',
+      headers: UI,
+      payload: { toMachineId: selfId, sourcePath: outsideFile }
+    });
+    expect(outsideRes.statusCode).toBe(403);
+    expect(outsideRes.json().error).toBe('path_outside_allowed_roots');
+
+    const escapeRel = path.relative(cwd, outsideFile).split(path.sep).join('/');
+    const escapeRes = await app.inject({
+      method: 'POST',
+      url: '/api/federation/transfers',
+      headers: UI,
+      payload: { toMachineId: selfId, sourceChatId: chatId, sourcePath: escapeRel }
+    });
+    expect(escapeRes.statusCode).toBe(403);
+    expect(escapeRes.json().error).toBe('path_outside_workspace');
+
+    const missingRes = await app.inject({
+      method: 'POST',
+      url: '/api/federation/transfers',
+      headers: UI,
+      payload: { toMachineId: selfId, sourcePath: path.join(cwd, 'missing.txt') }
+    });
+    expect(missingRes.statusCode).toBe(404);
+    expect(missingRes.json().error).toBe('source_not_found');
+
+    // Paired remote device cannot pass arbitrary host sourcePath.
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/remote/settings',
+      headers: UI,
+      payload: { remoteEnabled: true, machineLabel: 'CR Fed Host' }
+    });
+    const pairing = await app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings',
+      headers: UI,
+      payload: { ttlSeconds: 300 }
+    });
+    const remoteAddress = '192.168.88.40';
+    const claim = await app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings/claim',
+      headers: UI,
+      remoteAddress,
+      payload: { pairingCode: pairing.json().data.pairingCode, deviceLabel: 'Phone' }
+    });
+    const rawCookie = Array.isArray(claim.headers['set-cookie'])
+      ? claim.headers['set-cookie'][0]!
+      : String(claim.headers['set-cookie']);
+    const cookie = rawCookie.split(';')[0]!;
+    const pairedRes = await app.inject({
+      method: 'POST',
+      url: '/api/federation/transfers',
+      headers: { cookie, ...UI },
+      remoteAddress,
+      payload: { toMachineId: selfId, sourcePath: insideFile }
+    });
+    expect(pairedRes.statusCode).toBe(403);
+    expect(pairedRes.json().error).toBe('local_owner_required');
+
+    // U2-CR-02: panorama instances only include present machines; offline resources projects skills.
+    await server.composition.modules.federation.registerPeer({
+      machineId: 'mch_cr_panorama',
+      label: 'Panorama Peer',
+      hostname: 'pano-peer',
+      platform: 'darwin',
+      endpoints: [{ kind: 'lan', url: 'http://127.0.0.1:1' }],
+      peerToken: 'cr-panorama-token-1234567890abcdef',
+      summary: {
+        chats: [],
+        runtimes: [{ id: 'claude', label: 'Claude Code', installed: true, version: '1.0.0' }],
+        catalog: {
+          roles: [
+            {
+              kind: 'role',
+              id: 'peer-only-role',
+              hash: 'peer-role-hash',
+              role: {
+                id: 'peer-only-role',
+                name: 'Peer Role',
+                description: 'Only on peer',
+                skillSlugs: [],
+                mcpServerNames: []
+              }
+            }
+          ],
+          skills: [
+            {
+              kind: 'skill',
+              id: 'peer-only-skill',
+              hash: 'peer-skill-hash',
+              skill: {
+                slug: 'peer-only-skill',
+                name: 'Peer Skill',
+                description: 'Only on peer',
+                content: '# Peer Skill'
+              }
+            }
+          ]
+        }
+      }
+    });
+    const panoramaRes = await app.inject({ method: 'GET', url: '/api/federation/panorama', headers: UI });
+    expect(panoramaRes.statusCode).toBe(200);
+    const panorama = panoramaRes.json().data as Record<string, any>;
+    const localCoderAsset = (panorama.roleAssets as Array<Record<string, any>>).find(
+      (asset) => asset.assetKey === 'role:coder'
+    );
+    expect(localCoderAsset).toBeDefined();
+    expect(localCoderAsset!.instances.map((entry: any) => entry.machineId)).toEqual([selfId]);
+    const peerRoleAsset = (panorama.roleAssets as Array<Record<string, any>>).find(
+      (asset) => asset.assetKey === 'role:peer-only-role'
+    );
+    expect(peerRoleAsset).toBeDefined();
+    expect(peerRoleAsset!.instances.map((entry: any) => entry.machineId)).toEqual([
+      'mch_cr_panorama'
+    ]);
+    const peerSkillAsset = (panorama.skillAssets as Array<Record<string, any>>).find(
+      (asset) => asset.assetKey === 'skill:peer-only-skill'
+    );
+    expect(peerSkillAsset).toBeDefined();
+    expect(peerSkillAsset!.instances.map((entry: any) => entry.machineId)).toEqual([
+      'mch_cr_panorama'
+    ]);
+    const offlineResources = await app.inject({
+      method: 'GET',
+      url: '/api/m/mch_cr_panorama/api/resources',
+      headers: UI
+    });
+    expect(offlineResources.statusCode).toBe(200);
+    expect(offlineResources.json().data).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          resourceId: 'skill:peer-only-skill',
+          kind: 'skill',
+          slug: 'peer-only-skill',
+          enabled: true
+        })
+      ])
+    );
+
+    // U2-CR-03: catalog-sync strips skill:/role: prefixes.
+    const skillCreate = await app.inject({
+      method: 'POST',
+      url: '/api/resources',
+      headers: UI,
+      payload: { kind: 'skill', name: 'sync-prefixed-skill', description: 'Prefix sync' }
+    });
+    expect(skillCreate.statusCode).toBe(200);
+    const sync = await app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog-sync',
+      headers: UI,
+      payload: {
+        fromMachineId: selfId,
+        toMachineId: selfId,
+        roleIds: ['role:coder'],
+        skillIds: ['skill:sync-prefixed-skill']
+      }
+    });
+    expect(sync.statusCode).toBe(200);
+    expect(sync.json().data).toMatchObject({ syncedRoles: 1, syncedSkills: 1 });
   });
 });

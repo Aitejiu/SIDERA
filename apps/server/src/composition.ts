@@ -856,7 +856,8 @@ export async function createSideraComposition(
       ? { networkInterfacesProvider: options.networkInterfacesProvider }
       : {}),
     ...(options.machineLabel !== undefined ? { machineLabel: options.machineLabel } : {}),
-    chatLookup: transferChatLookup
+    chatLookup: transferChatLookup,
+    allowedRoots
   });
   federationModuleRef = federationModule;
   const peerTransferModule = createPeerTransferModule({
