@@ -12,6 +12,10 @@ export interface WorkspaceTreeViewProps {
   readonly onLoadTree: (path: string) => void;
   readonly onPreviewFile: (path: string) => void;
   readonly onQuoteFile: (path: string) => void;
+  readonly onDownloadPath?: (path: string, kind: 'file' | 'dir', name: string) => void;
+  readonly onSendToMachine?: (path: string, kind: 'file' | 'dir', name: string) => void;
+  readonly onUploadToDir?: (path: string) => void;
+  readonly hasRemoteMachines?: boolean;
 }
 
 export function WorkspaceTreeView(props: WorkspaceTreeViewProps): React.ReactElement {
@@ -71,7 +75,51 @@ export function WorkspaceTreeView(props: WorkspaceTreeViewProps): React.ReactEle
                           id: 'quote',
                           label: '引用到对话',
                           onSelect: () => props.onQuoteFile(entry.path)
-                        }
+                        },
+                        ...(props.onDownloadPath
+                          ? [
+                              {
+                                id: 'download',
+                                label: '下载到当前设备',
+                                onSelect: () =>
+                                  props.onDownloadPath?.(
+                                    entry.path,
+                                    entry.kind === 'dir' ? 'dir' : 'file',
+                                    entry.name
+                                  )
+                              } satisfies Parameters<typeof openContextMenu>[0]['items'][number]
+                            ]
+                          : []),
+                        ...(props.onUploadToDir
+                          ? [
+                              {
+                                id: 'upload',
+                                label: '上传文件到此目录',
+                                onSelect: () =>
+                                  props.onUploadToDir?.(
+                                    entry.kind === 'dir'
+                                      ? entry.path
+                                      : entry.path.includes('/')
+                                        ? entry.path.slice(0, entry.path.lastIndexOf('/'))
+                                        : ''
+                                  )
+                              } satisfies Parameters<typeof openContextMenu>[0]['items'][number]
+                            ]
+                          : []),
+                        ...(props.hasRemoteMachines && props.onSendToMachine
+                          ? [
+                              {
+                                id: 'send-machine',
+                                label: '发送到其他机器…',
+                                onSelect: () =>
+                                  props.onSendToMachine?.(
+                                    entry.path,
+                                    entry.kind === 'dir' ? 'dir' : 'file',
+                                    entry.name
+                                  )
+                              } satisfies Parameters<typeof openContextMenu>[0]['items'][number]
+                            ]
+                          : [])
                       ]
                     });
                   }}

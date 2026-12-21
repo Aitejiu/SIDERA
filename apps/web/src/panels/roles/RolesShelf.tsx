@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Plus, ShieldCheck, Sparkles } from 'lucide-react';
 import type { AgentProfile } from '../../shared/types';
 import { Avatar, EmptyState, SearchBox, Spinner } from '../../shared/ui';
+import { AssetInstanceBar } from '../../shared/federation/AssetInstanceBar';
 
 export interface RolesShelfProps {
   readonly roles: readonly AgentProfile[];
@@ -92,6 +93,7 @@ export function RolesShelf(props: RolesShelfProps): React.ReactElement {
                         ) : null}
                         {ephemeral ? <span className="chip warn">临时补位</span> : null}
                       </span>
+                      <AssetInstanceBar kind="role" id={role.id} compact />
                       <span className="small muted truncate">{role.id}</span>
                       <span className="small muted truncate">{role.description}</span>
                     </span>

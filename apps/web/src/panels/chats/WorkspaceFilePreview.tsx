@@ -14,6 +14,9 @@ export interface WorkspaceFilePreviewProps {
   readonly highlightRange: { readonly start: number; readonly end: number } | null;
   readonly onClose: () => void;
   readonly onQuoteFile: (path: string, lines?: string) => void;
+  readonly onDownload?: (path: string) => void;
+  readonly onSendToMachine?: (path: string) => void;
+  readonly onUpload?: (path: string) => void;
 }
 
 export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps): React.ReactElement {
@@ -87,6 +90,33 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps): React.Re
                     {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
                     {copied ? '已复制' : '复制'}
                   </button>
+                  {props.onUpload ? (
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => props.onUpload?.(props.filePreview.path)}
+                    >
+                      上传文件到此目录
+                    </button>
+                  ) : null}
+                  {props.onDownload ? (
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => props.onDownload?.(props.filePreview.path)}
+                    >
+                      下载到当前设备
+                    </button>
+                  ) : null}
+                  {props.onSendToMachine ? (
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => props.onSendToMachine?.(props.filePreview.path)}
+                    >
+                      发送到其他机器…
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="icon-btn"

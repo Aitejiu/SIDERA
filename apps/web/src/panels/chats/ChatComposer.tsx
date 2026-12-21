@@ -7,12 +7,14 @@ import type {
   AutonomyMode,
   ChatDetailResponse,
   QueuedInput,
-  RuntimeOverviewEntry
+  RuntimeOverviewEntry,
+  UploadedFileDto
 } from '../../shared/types';
 import { notice } from '../../shared/ui';
 import { ComposerBanners } from './ComposerBanners';
 import type { ComposerPermissionMode } from './ComposerBanners';
 import { ComposerPopovers } from './ComposerPopovers';
+import { ComposerUploads, type ComposerUploadsHandle } from './ComposerUploads';
 import type { LargePasteState } from './ComposerPopovers';
 import { ComposerToolbar } from './ComposerToolbar';
 import { PendingQueueBar } from './PendingQueueBar';
@@ -38,6 +40,8 @@ export interface ChatComposerProps {
   readonly onTextChange: (value: string) => void;
   readonly attachments: readonly AgentAttachment[];
   readonly onRemoveAttachment: (path: string) => void;
+  readonly uploadedFiles?: readonly UploadedFileDto[];
+  readonly onUploadedFilesChange?: (files: UploadedFileDto[]) => void;
   readonly onMentionFile: (path: string) => void;
   readonly cwd: string;
   readonly authMode: AuthMode;
@@ -106,6 +110,8 @@ export function ChatComposer(props: ChatComposerProps): React.ReactElement {
     return 'full-access';
   });
   const [historyIndex, setHistoryIndex] = React.useState<number | null>(null);
+  const [dragActive, setDragActive] = React.useState(false);
+  const uploadsRef = React.useRef<ComposerUploadsHandle | null>(null);
 
   React.useEffect(() => {
     if (controlledPermission !== null) setPermissionMode(controlledPermission);
@@ -188,7 +194,8 @@ export function ChatComposer(props: ChatComposerProps): React.ReactElement {
       ? `${props.text}${props.text.trim().length > 0 ? '\n\n' : ''}${largePaste.content}`
       : props.text;
     const trimmed = combined.trim();
-    if (trimmed.length === 0) return;
+    const uploadedFiles = props.uploadedFiles ?? [];
+    if (trimmed.length === 0 && uploadedFiles.length === 0) return;
     if (trimmed === '/compact') {
       props.onTextChange('');
       setLargePaste(null);
@@ -224,10 +231,33 @@ export function ChatComposer(props: ChatComposerProps): React.ReactElement {
 
   const contextPercent = deriveContextPercent(props.detail);
   const isShellMode = props.text.trim().startsWith('!');
-  const hasSendableContent = props.text.trim().length > 0 || Boolean(largePaste?.content);
+  const uploadedFiles = props.uploadedFiles ?? [];
+  const hasSendableContent =
+    props.text.trim().length > 0 ||
+    Boolean(largePaste?.content) ||
+    uploadedFiles.length > 0;
 
   return (
-    <div className="composer chat-composer">
+    <div
+      className={`composer chat-composer ${dragActive ? 'drag-over' : ''}`}
+      onDragOver={(event) => {
+        const types = Array.from(event.dataTransfer?.types ?? []);
+        if (!types.includes('Files')) return;
+        event.preventDefault();
+        setDragActive(true);
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setDragActive(false);
+      }}
+      onDrop={(event) => {
+        const files = event.dataTransfer?.files;
+        if (!files || files.length === 0) return;
+        event.preventDefault();
+        setDragActive(false);
+        void uploadsRef.current?.uploadFiles(Array.from(files));
+      }}
+    >
       <PendingQueueBar
         queuedInputs={props.queuedInputs}
         busy={props.queueBusy}
@@ -263,6 +293,13 @@ export function ChatComposer(props: ChatComposerProps): React.ReactElement {
           ))}
         </div>
       ) : null}
+      <ComposerUploads
+        ref={uploadsRef}
+        chatId={props.chatId}
+        uploadedFiles={uploadedFiles}
+        onUploadedFilesChange={(files) => props.onUploadedFilesChange?.(files)}
+      />
+      {dragActive ? <span className="small muted">松开即可流式上传到当前对话</span> : null}
       <ComposerPopovers
         largePaste={largePaste}
         onTogglePaste={() =>
@@ -296,6 +333,22 @@ export function ChatComposer(props: ChatComposerProps): React.ReactElement {
             setHistoryIndex(null);
           }}
           onPaste={(event) => {
+            const files = event.clipboardData?.files;
+            const pastedFiles: File[] = [];
+            if (files && files.length > 0) {
+              pastedFiles.push(...Array.from(files));
+            } else {
+              for (const item of Array.from(event.clipboardData?.items ?? [])) {
+                if (item.kind !== 'file') continue;
+                const file = item.getAsFile();
+                if (file) pastedFiles.push(file);
+              }
+            }
+            if (pastedFiles.length > 0) {
+              event.preventDefault();
+              void uploadsRef.current?.uploadFiles(pastedFiles);
+              return;
+            }
             const pasted = event.clipboardData?.getData('text/plain') ?? '';
             if (pasted.length === 0) return;
             const lines = pasted.split(/\r?\n/).length;

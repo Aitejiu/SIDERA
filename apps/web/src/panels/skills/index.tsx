@@ -12,6 +12,8 @@ import type {
   SkillUpdatesResponse
 } from '../../shared/types';
 import { askConfirm, notice } from '../../shared/ui';
+import { AssetInstanceBar } from '../../shared/federation/AssetInstanceBar';
+import { AssetDistributePopover } from '../../shared/federation/AssetDistributePopover';
 import { SkillBatchAssignModal } from './SkillBatchAssignModal';
 import { SkillBatchUpdateModal } from './SkillBatchUpdateModal';
 import { SkillDetailPane } from './SkillDetailPane';
@@ -402,6 +404,18 @@ export function SkillsPanel(props: SkillsPanelProps): React.ReactElement {
           onDescriptionChange={(description) => applyFormFields({ description })}
           onEditorTabChange={setEditorTab}
           onToggleProfile={toggleProfile}
+          federationBar={
+            !isNew && selectedSlug ? (
+              <span className="row wrap">
+                <AssetInstanceBar kind="skill" id={selectedSlug} />
+                <AssetDistributePopover
+                  kind="skill"
+                  id={selectedSlug}
+                  label={skillMeta?.name ?? selectedSlug}
+                />
+              </span>
+            ) : null
+          }
         />
       </div>
 

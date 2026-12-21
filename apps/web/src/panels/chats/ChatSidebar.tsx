@@ -1,7 +1,5 @@
-import { ChatSidebarRow } from './ChatSidebarRow';
 import * as React from 'react';
 import {
-  Archive,
   GitBranch,
   Pin,
   PinOff,
@@ -14,10 +12,13 @@ import {
   useContextMenuTarget,
   type ContextMenuItem
 } from '../../shared/context-menu';
+import { MachineRangeFilter } from '../../shared/federation/MachineRangeFilter';
+import { useFederation } from '../../shared/federation/FederationContext';
 import { matchPinyin } from '../../shared/pinyin-match';
 import { shortPath } from '../../shared/format';
 import type { ChatSummary } from '../../shared/types';
 import { EmptyState, RuntimeBadge, SearchBox, Spinner } from '../../shared/ui';
+import { ChatSidebarRow } from './ChatSidebarRow';
 
 export interface ChatSidebarProps {
   readonly chats: readonly ChatSummary[];
@@ -49,8 +50,9 @@ function projectLabel(projectPath: string): string {
   return base && base.length > 0 ? base : cleaned;
 }
 
-
 export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
+  const federation = useFederation();
+  const [machineFilter, setMachineFilter] = React.useState<string | null>(null);
   const [renamingId, setRenamingId] = React.useState<string | null>(null);
   const [renameDraft, setRenameDraft] = React.useState('');
   const [collapsedParents, setCollapsedParents] = React.useState<ReadonlySet<string>>(
@@ -65,33 +67,29 @@ export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
     }
   }, [renamingId, props.chats]);
 
+  const selfMachineId = federation.status?.selfMachineId ?? null;
+  const machineIdOf = (chat: ChatSummary): string =>
+    chat.machineId ?? selfMachineId ?? 'self';
   const keyword = props.query.trim();
+  const scopedChats = React.useMemo(
+    () =>
+      props.chats.filter(
+        (chat) => machineFilter === null || machineIdOf(chat) === machineFilter
+      ),
+    [props.chats, machineFilter, selfMachineId]
+  );
   const filteredChats = React.useMemo(
     () =>
-      props.chats.filter((chat) =>
+      scopedChats.filter((chat) =>
         matchPinyin(
           `${chat.title} ${chat.runtimeId} ${typeof chat.cwd === 'string' ? chat.cwd : ''} ${
             chat.branch ?? ''
-          } ${chat.model ?? ''}`,
+          } ${chat.model ?? ''} ${chat.machineLabel ?? ''}`,
           keyword
         )
       ),
-    [props.chats, keyword]
+    [scopedChats, keyword]
   );
-
-  const pinned = filteredChats.filter((chat) => chat.pinned && !chat.archived);
-  const active = filteredChats.filter((chat) => !chat.pinned && !chat.archived);
-  const archived = filteredChats.filter((chat) => chat.archived);
-  const dailyChats = active.filter((chat) => chatProjectKey(chat) === null);
-
-  const projectGroups = new Map<string, ChatSummary[]>();
-  for (const chat of active) {
-    const key = chatProjectKey(chat);
-    if (key === null) continue;
-    const list = projectGroups.get(key) ?? [];
-    list.push(chat);
-    projectGroups.set(key, list);
-  }
 
   const startRename = (chat: ChatSummary): void => {
     setRenamingId(chat.id);
@@ -165,6 +163,9 @@ export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
         <div className="sidebar-group-title" title={projectPath}>
           <span aria-hidden="true">📁</span>
           <span className="truncate">{projectLabel(projectPath)}</span>
+          {federation.isFederated && chats[0]?.machineLabel ? (
+            <span className="chip small">{chats[0].machineLabel}</span>
+          ) : null}
           <span className="small muted">{chats.length}</span>
         </div>
         {orderedRoots.map((root) => {
@@ -173,9 +174,7 @@ export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
           return (
             <React.Fragment key={root.id}>
               {renderRow(root, 0, children.length > 0)}
-              {!collapsed
-                ? children.map((child) => renderRow(child, 1, false))
-                : null}
+              {!collapsed ? children.map((child) => renderRow(child, 1, false)) : null}
             </React.Fragment>
           );
         })}
@@ -183,22 +182,107 @@ export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
     );
   };
 
-  const empty =
-    pinned.length === 0 &&
-    active.length === 0 &&
-    archived.length === 0 &&
-    keyword.length === 0;
+  const renderBody = (chatsForScope: readonly ChatSummary[]): React.ReactElement => {
+    const pinned = chatsForScope.filter((chat) => chat.pinned && !chat.archived);
+    const active = chatsForScope.filter((chat) => !chat.pinned && !chat.archived);
+    const archived = chatsForScope.filter((chat) => chat.archived);
+    const dailyChats = active.filter((chat) => chatProjectKey(chat) === null);
+    const projectGroups = new Map<string, ChatSummary[]>();
+    for (const chat of active) {
+      const key = chatProjectKey(chat);
+      if (key === null) continue;
+      const list = projectGroups.get(key) ?? [];
+      list.push(chat);
+      projectGroups.set(key, list);
+    }
+    return (
+      <>
+        {pinned.length > 0 ? (
+          <div className="chat-sidebar-group" data-group="pinned">
+            <div className="sidebar-group-title">
+              <span aria-hidden="true">📌</span>
+              <span>置顶</span>
+              <span className="small muted">{pinned.length}</span>
+            </div>
+            {pinned.map((chat) => renderRow(chat))}
+          </div>
+        ) : null}
+        {projectGroups.size > 0 ? (
+          <div data-group="projects">
+            {[...projectGroups.entries()].map(([projectPath, chats]) =>
+              renderProjectGroup(projectPath, chats)
+            )}
+          </div>
+        ) : null}
+        {dailyChats.length > 0 ? (
+          <div className="chat-sidebar-group" data-group="daily">
+            <div className="sidebar-group-title">
+              <span aria-hidden="true">📁</span>
+              <span>日常对话</span>
+              <span className="small muted">{dailyChats.length}</span>
+            </div>
+            {dailyChats.map((chat) => renderRow(chat))}
+          </div>
+        ) : null}
+        {archived.length > 0 ? (
+          <div className="chat-sidebar-archive" data-group="archived">
+            <button
+              type="button"
+              className="sidebar-archive-toggle"
+              aria-expanded={archivedOpen}
+              onClick={() => setArchivedOpen((previous) => !previous)}
+            >
+              <span aria-hidden="true">📥</span>
+              <span>已归档 · {archived.length}</span>
+              <span className="small muted">{archivedOpen ? '收起' : '展开'}</span>
+            </button>
+            {archivedOpen ? (
+              <div className="col" aria-label="已归档对话回收站">
+                {archived.map((chat) => renderRow(chat))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </>
+    );
+  };
+
+  const machineGroups = React.useMemo(() => {
+    const map = new Map<
+      string,
+      { readonly machineId: string; readonly label: string; readonly online: boolean; readonly chats: ChatSummary[] }
+    >();
+    for (const machine of federation.machines) {
+      map.set(machine.machineId, {
+        machineId: machine.machineId,
+        label: machine.alias ?? machine.label,
+        online: machine.online,
+        chats: []
+      });
+    }
+    for (const chat of filteredChats) {
+      const machineId = machineIdOf(chat);
+      const existing = map.get(machineId);
+      if (existing) existing.chats.push(chat);
+      else
+        map.set(machineId, {
+          machineId,
+          label: chat.machineLabel ?? machineId,
+          online: !chat.isSnapshot,
+          chats: [chat]
+        });
+    }
+    return [...map.values()];
+  }, [federation.machines, filteredChats, selfMachineId]);
+
+  const empty = filteredChats.length === 0 && !federation.isFederated;
 
   return (
     <aside className="panel-shelf chat-sidebar" aria-label="对话侧栏">
       <div className="shelf-head">
         <div className="shelf-title-row">
           <h1>对话</h1>
-          <button
-            type="button"
-            className="btn primary sm"
-            onClick={props.onNewChat}
-          >
+          <button type="button" className="btn primary sm" onClick={props.onNewChat}>
             <Plus size={13} aria-hidden="true" />
             新建对话
           </button>
@@ -209,6 +293,7 @@ export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
           placeholder="搜索会话 / 项目 / 分支（支持拼音）"
           ariaLabel="搜索对话"
         />
+        <MachineRangeFilter value={machineFilter} onChange={setMachineFilter} />
       </div>
       <div className="shelf-list">
         {props.loading ? (
@@ -218,57 +303,35 @@ export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
             title="暂无对话"
             hint="点击「新建对话」直接开始，冷启动不会预先创建空会话。"
           />
-        ) : filteredChats.length === 0 ? (
+        ) : filteredChats.length === 0 && keyword.length > 0 ? (
           <EmptyState title="没有匹配的会话" hint="试试汉字、全拼或首字母搜索。" />
-        ) : (
-          <>
-            {pinned.length > 0 ? (
-              <div className="chat-sidebar-group" data-group="pinned">
-                <div className="sidebar-group-title">
-                  <span aria-hidden="true">📌</span>
-                  <span>置顶</span>
-                  <span className="small muted">{pinned.length}</span>
+        ) : federation.isFederated && machineFilter === null ? (
+          <div className="chat-machine-groups">
+            {machineGroups.map((group) => (
+              <section
+                key={group.machineId}
+                className="chat-machine-group"
+                data-machine-group={group.machineId}
+                aria-label={`机器 ${group.label}`}
+              >
+                <div className="sidebar-group-title machine-group-title">
+                  <span aria-hidden="true">🖥️</span>
+                  <span className="truncate">{group.label}</span>
+                  <span className={`chip small ${group.online ? '' : 'warn'}`}>
+                    {group.online ? '在线' : '离线快照'}
+                  </span>
+                  <span className="small muted">{group.chats.length}</span>
                 </div>
-                {pinned.map((chat) => renderRow(chat))}
-              </div>
-            ) : null}
-            {projectGroups.size > 0 ? (
-              <div data-group="projects">
-                {[...projectGroups.entries()].map(([projectPath, chats]) =>
-                  renderProjectGroup(projectPath, chats)
+                {group.chats.length > 0 ? (
+                  renderBody(group.chats)
+                ) : (
+                  <span className="small muted">该机器暂无会话</span>
                 )}
-              </div>
-            ) : null}
-            {dailyChats.length > 0 ? (
-              <div className="chat-sidebar-group" data-group="daily">
-                <div className="sidebar-group-title">
-                  <span aria-hidden="true">📁</span>
-                  <span>日常对话</span>
-                  <span className="small muted">{dailyChats.length}</span>
-                </div>
-                {dailyChats.map((chat) => renderRow(chat))}
-              </div>
-            ) : null}
-            {archived.length > 0 ? (
-              <div className="chat-sidebar-archive" data-group="archived">
-                <button
-                  type="button"
-                  className="sidebar-archive-toggle"
-                  aria-expanded={archivedOpen}
-                  onClick={() => setArchivedOpen((previous) => !previous)}
-                >
-                  <span aria-hidden="true">📥</span>
-                  <span>已归档 · {archived.length}</span>
-                  <span className="small muted">{archivedOpen ? '收起' : '展开'}</span>
-                </button>
-                {archivedOpen ? (
-                  <div className="col" aria-label="已归档对话回收站">
-                    {archived.map((chat) => renderRow(chat))}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-          </>
+              </section>
+            ))}
+          </div>
+        ) : (
+          renderBody(filteredChats)
         )}
       </div>
     </aside>

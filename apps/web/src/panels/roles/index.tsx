@@ -15,6 +15,8 @@ import type {
   SkillListResponse
 } from '../../shared/types';
 import { askConfirm, notice, type PickOption } from '../../shared/ui';
+import { AssetInstanceBar } from '../../shared/federation/AssetInstanceBar';
+import { AssetDistributePopover } from '../../shared/federation/AssetDistributePopover';
 import { RoleDetailHeader } from './RoleDetailHeader';
 import { RoleEditorPane } from './RoleEditorPane';
 import { RolesShelf } from './RolesShelf';
@@ -411,6 +413,18 @@ export function RolesPanel(props: RolesPanelProps = {}): React.ReactElement {
           onMobileBack={() => setMobileDetailOpen(false)}
           onSave={() => void saveRole()}
           onDelete={() => void deleteRole()}
+          federationBar={
+            !isNew && selectedId ? (
+              <span className="row wrap">
+                <AssetInstanceBar kind="role" id={selectedId} />
+                <AssetDistributePopover
+                  kind="role"
+                  id={selectedId}
+                  label={draft.name || selectedId}
+                />
+              </span>
+            ) : null
+          }
         />
 
         <RoleEditorPane

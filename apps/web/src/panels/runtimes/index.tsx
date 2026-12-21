@@ -14,12 +14,13 @@ import type {
   RuntimesListResponse
 } from '../../shared/types';
 import { EmptyState, RuntimeBadge, Spinner, notice } from '../../shared/ui';
+import { MachineScopeSwitch } from '../../shared/federation/MachineScopeSwitch';
+import { useFederation } from '../../shared/federation/FederationContext';
 import { RuntimeDetail } from './RuntimeDetail';
 import { RuntimeUpdateCard, RuntimeUpdateJobsCard } from './RuntimeUpdateCard';
 import { RuntimesShelf } from './RuntimesShelf';
 import { UsageTrendView } from './UsageTrendView';
 import { CAPABILITY_ROWS, capabilityValue, isCapabilityOn, runtimeBrandLabel } from './runtimeHelpers';
-
 export interface RuntimesPanelProps {
   readonly authMode: AuthMode;
 }
@@ -35,8 +36,20 @@ function mergeJobs(
     .sort((a, b) => b.queuedAt.localeCompare(a.queuedAt))
     .slice(0, 30);
 }
-
 export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
+  const federation = useFederation();
+  const [scopeMachineId, setScopeMachineId] = React.useState<string | null>(null);
+  const activeScopeGeneration = React.useRef(0);
+  const selfMachineId = federation.status?.selfMachineId ?? null;
+  const remoteMachineId =
+    scopeMachineId && selfMachineId && scopeMachineId !== selfMachineId
+      ? scopeMachineId
+      : null;
+  const scopePath = React.useCallback(
+    (path: string): string =>
+      remoteMachineId ? `/api/m/${encodeURIComponent(remoteMachineId)}${path}` : path,
+    [remoteMachineId]
+  );
   const [runtimes, setRuntimes] = React.useState<RuntimeOverviewEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [selectedId, setSelectedId] = React.useState('overview');
@@ -56,32 +69,44 @@ export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
   const [upgradeBusy, setUpgradeBusy] = React.useState(false);
 
   const loadRuntimes = React.useCallback(async (): Promise<void> => {
+    const generation = activeScopeGeneration.current;
     setLoading(true);
     try {
-      const response = await apiFetch<RuntimesListResponse>('/api/runtimes');
+      const response = await apiFetch<RuntimesListResponse>(scopePath('/api/runtimes'));
+      if (generation !== activeScopeGeneration.current) return;
       setRuntimes(Array.isArray(response?.runtimes) ? response.runtimes : []);
     } catch (error) {
-      notice(errorMessage(error), 'bad');
+      if (generation === activeScopeGeneration.current) notice(errorMessage(error), 'bad');
     } finally {
-      setLoading(false);
+      if (generation === activeScopeGeneration.current) setLoading(false);
     }
-  }, []);
+  }, [scopePath]);
 
   const loadJobs = React.useCallback(async (): Promise<void> => {
+    const generation = activeScopeGeneration.current;
     try {
-      const response = await apiFetch<RuntimeUpdateJobsResponse>('/api/runtimes/update-jobs');
+      const response = await apiFetch<RuntimeUpdateJobsResponse>(
+        scopePath('/api/runtimes/update-jobs')
+      );
+      if (generation !== activeScopeGeneration.current) return;
       if (Array.isArray(response?.jobs)) {
         setJobs((previous) => mergeJobs(previous, response.jobs));
       }
     } catch {
       // Background receipt refresh is best-effort.
     }
-  }, []);
+  }, [scopePath]);
 
   React.useEffect(() => {
+    setRuntimes([]);
+    setSelectedId('overview');
+    setDetailLoading(false);
+    setAuth(null);
+    setModels([]);
+    setUsage(null);
     void loadRuntimes();
     void loadJobs();
-  }, [loadRuntimes, loadJobs]);
+  }, [loadRuntimes, loadJobs, remoteMachineId]);
 
   const activeJobSignature = jobs
     .filter((job) => job.status === 'queued' || job.status === 'running')
@@ -112,12 +137,14 @@ export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
     setDetailLoading(true);
     void (async () => {
       const [authRes, modelsRes, usageRes] = await Promise.allSettled([
-        apiFetch<RuntimeAuthStatus>(`/api/runtimes/${encodeURIComponent(selectedId)}/auth`),
+        apiFetch<RuntimeAuthStatus>(
+          scopePath(`/api/runtimes/${encodeURIComponent(selectedId)}/auth`)
+        ),
         apiFetch<{ readonly models: RuntimeModelEntry[] }>(
-          `/api/runtimes/${encodeURIComponent(selectedId)}/models`
+          scopePath(`/api/runtimes/${encodeURIComponent(selectedId)}/models`)
         ),
         apiFetch<RuntimeAccountUsage | null>(
-          `/api/runtimes/${encodeURIComponent(selectedId)}/usage`
+          scopePath(`/api/runtimes/${encodeURIComponent(selectedId)}/usage`)
         )
       ]);
       if (cancelled) return;
@@ -141,12 +168,12 @@ export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [selectedId, selectedRuntime?.binaryPath]);
+  }, [selectedId, selectedRuntime?.binaryPath, scopePath]);
 
   const probeAll = async (): Promise<void> => {
     setProbeBusy(true);
     try {
-      const response = await apiRequest<RuntimeProbeResponse>('POST', '/api/runtimes/probe', {});
+      const response = await apiRequest<RuntimeProbeResponse>('POST', scopePath('/api/runtimes/probe'), {});
       if (Array.isArray(response?.runtimes)) setRuntimes(response.runtimes);
       notice('已重新探测本机 CLI 运行时', 'ok');
     } catch (error) {
@@ -162,7 +189,7 @@ export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
     try {
       const response = await apiRequest<RuntimeCheckUpdatesResponse>(
         'POST',
-        '/api/runtimes/check-updates'
+        scopePath('/api/runtimes/check-updates')
       );
       setUpdateResult(response);
       notice('已完成 OAR 驱动与 CLI 更新检查（仅检查，不自动安装）', 'ok');
@@ -187,7 +214,7 @@ export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
     try {
       const updated = await apiRequest<RuntimeOverviewEntry>(
         'PUT',
-        `/api/runtimes/${encodeURIComponent(selectedRuntime.id)}/binary-path`,
+        scopePath(`/api/runtimes/${encodeURIComponent(selectedRuntime.id)}/binary-path`),
         { binaryPath: value }
       );
       updateEntry(updated);
@@ -206,7 +233,7 @@ export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
     try {
       const response = await apiRequest<RuntimeUpdateJobsResponse>(
         'POST',
-        '/api/runtimes/update-jobs',
+        scopePath('/api/runtimes/update-jobs'),
         { runtimeIds: [...runtimeIds] }
       );
       if (Array.isArray(response?.jobs) && response.jobs.length > 0) {
@@ -250,6 +277,15 @@ export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
   return (
     <div className={`panel-split ${mobileDetailOpen ? 'mobile-detail-open' : ''}`}>
       <RuntimesShelf
+        machineScope={
+          <MachineScopeSwitch
+            value={scopeMachineId}
+            onChange={(next) => {
+              activeScopeGeneration.current += 1;
+              setScopeMachineId(next);
+            }}
+          />
+        }
         runtimes={runtimes}
         loading={loading}
         selectedId={selectedId}
@@ -331,7 +367,7 @@ export function RuntimesPanel(props: RuntimesPanelProps): React.ReactElement {
             <div className="detail-body">
               {checkBusy ? <Spinner label="正在手动检查 OAR 与 CLI 更新…" /> : null}
               {updateSection}
-              <UsageTrendView kind="all" />
+              <UsageTrendView key={remoteMachineId ?? "self"} kind="all" machineId={remoteMachineId} />
               {loading ? (
                 <Spinner label="读取运行时列表…" />
               ) : runtimes.length === 0 ? (

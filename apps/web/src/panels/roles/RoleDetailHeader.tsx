@@ -9,6 +9,7 @@ export interface RoleDetailHeaderProps {
   readonly onMobileBack: () => void;
   readonly onSave: () => void;
   readonly onDelete: () => void;
+  readonly federationBar?: React.ReactNode;
 }
 
 export function RoleDetailHeader(props: RoleDetailHeaderProps): React.ReactElement {
@@ -33,6 +34,7 @@ export function RoleDetailHeader(props: RoleDetailHeaderProps): React.ReactEleme
           </div>
         </div>
         <div className="detail-actions">
+          {props.federationBar}
           <button
             type="button"
             className="btn primary"

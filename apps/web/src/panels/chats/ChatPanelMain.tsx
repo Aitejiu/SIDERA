@@ -57,6 +57,8 @@ export function ChatPanelMain(props: { readonly authMode: AuthMode }): React.Rea
           onSend={c.createDraftChat}
           permissionMode={c.draftPermissionMode}
           onPermissionModeChange={c.setDraftPermissionMode}
+          targetMachineId={c.draftTargetMachineId}
+          onTargetMachineChange={c.setDraftTargetMachineId}
         />
       </div>
     );
@@ -245,6 +247,8 @@ export function ChatPanelMain(props: { readonly authMode: AuthMode }): React.Rea
             previous.filter((attachment) => attachment.path !== path)
           )
         }
+        uploadedFiles={c.uploadedFiles}
+        onUploadedFilesChange={c.setUploadedFiles}
         onMentionFile={c.addAttachment}
         cwd={c.cwd}
         authMode={props.authMode}

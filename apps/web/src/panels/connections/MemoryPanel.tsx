@@ -23,6 +23,7 @@ import type { ConnectionsTab } from './ConnectionsShelf';
 export interface MemoryPanelProps {
   readonly tab: ConnectionsTab;
   readonly onTabChange: (tab: ConnectionsTab) => void;
+  readonly machineScope?: React.ReactNode;
 }
 
 interface MemoryDraft {
@@ -208,6 +209,7 @@ export function MemoryPanel(props: MemoryPanelProps): React.ReactElement {
   return (
     <div className="panel-split memory-studio">
       <aside className="panel-shelf">
+        {props.machineScope}
         <div className="shelf-head">
           <div className="shelf-title-row">
             <h1>连接与凭据</h1>

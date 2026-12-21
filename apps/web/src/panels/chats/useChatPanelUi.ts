@@ -1,5 +1,5 @@
 import * as React from 'react';
-import type { AgentAttachment, ShellRecordDto } from '../../shared/types';
+import type { AgentAttachment, ShellRecordDto, UploadedFileDto } from '../../shared/types';
 import { usePersistedPaneSize } from '../../shared/pane-resizer';
 import type { SideQuestionRecord } from './SideQuestionCard';
 import { TERMINAL_DRAWER_HEIGHT_KEY } from './WorkspaceTerminalDrawer';
@@ -9,6 +9,7 @@ export function useChatPanelUi() {
   const [chatQuery, setChatQuery] = React.useState('');
   const [text, setText] = React.useState('');
   const [attachments, setAttachments] = React.useState<AgentAttachment[]>([]);
+  const [uploadedFiles, setUploadedFiles] = React.useState<UploadedFileDto[]>([]);
   const [sendBusy, setSendBusy] = React.useState(false);
   const [askBusy, setAskBusy] = React.useState(false);
   const [queueBusy, setQueueBusy] = React.useState(false);
@@ -24,6 +25,7 @@ export function useChatPanelUi() {
   const [draftPermissionMode, setDraftPermissionMode] = React.useState<
     'inherit' | 'full-access' | 'read-only'
   >('inherit');
+  const [draftTargetMachineId, setDraftTargetMachineId] = React.useState<string | null>(null);
   const [draftSending, setDraftSending] = React.useState(false);
 
   const [switchOpen, setSwitchOpen] = React.useState(false);
@@ -66,6 +68,7 @@ export function useChatPanelUi() {
 
   const resetTransientForChat = (): void => {
     setAttachments([]);
+    setUploadedFiles([]);
     setSideQuestions([]);
     setShellRecords([]);
     setDrawerOpen(false);
@@ -85,6 +88,8 @@ export function useChatPanelUi() {
     setText,
     attachments,
     setAttachments,
+    uploadedFiles,
+    setUploadedFiles,
     sendBusy,
     setSendBusy,
     askBusy,
@@ -109,6 +114,8 @@ export function useChatPanelUi() {
     setDraftCwd,
     draftPermissionMode,
     setDraftPermissionMode,
+    draftTargetMachineId,
+    setDraftTargetMachineId,
     draftSending,
     setDraftSending,
     switchOpen,

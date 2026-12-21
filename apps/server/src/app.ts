@@ -3,6 +3,7 @@ import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { SideraComposition } from './composition.js';
+import { isFederationHostActionPath } from './shared/federation-ports.js';
 import { HttpError } from './shared/http-errors.js';
 
 export interface BuildSideraAppOptions {
@@ -17,7 +18,9 @@ export interface BuiltSideraApp {
 
 const UNAUTHENTICATED_REMOTE_ALLOWED = new Set<string>([
   'GET /api/remote/status',
-  'POST /api/remote/pairings/claim'
+  'POST /api/remote/pairings/claim',
+  'POST /api/peer-transfer/join/consume',
+  'GET /api/peer-transfer/join/probe'
 ]);
 
 function normalizeUrlPath(rawUrl: string | undefined): string {
@@ -65,6 +68,30 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   if (
     /^\/api\/chats\/[^/]+\/terminals(?:\/|$)/.test(pathname) ||
     /^\/api\/workspace-terminals(?:\/|$)/.test(pathname)
+  ) {
+    return true;
+  }
+  if (
+    upperMethod === 'PATCH' &&
+    /^\/api\/federation\/machines\/[^/]+\/?$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (
+    upperMethod === 'DELETE' &&
+    /^\/api\/federation\/machines\/[^/]+\/?$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (
+    upperMethod === 'POST' &&
+    /^\/api\/federation\/catalog\/distribute\/?$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (
+    upperMethod === 'POST' &&
+    /^\/api\/peer-transfer\/join\/(?:create-code|accept-code|ssh|ssh-offer)\/?$/.test(pathname)
   ) {
     return true;
   }
@@ -145,12 +172,35 @@ export async function buildSideraApp(
 ): Promise<BuiltSideraApp> {
   const { composition } = options;
   const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
+  app.addContentTypeParser('application/x-sidera-stream', (_request, payload, done) => {
+    done(null, payload);
+  });
 
   app.addHook('onRequest', async (request, reply) => {
     const context = composition.modules.remoteAccess.classifyRequest(request);
     request.accessContext = context;
     const pathname = normalizeUrlPath(request.raw.url);
     if (!isApiPath(pathname)) return;
+    const federationPeer = composition.modules.federation.authenticatePeerRequest(request);
+    if (
+      !federationPeer &&
+      (/^\/api\/federation\/peer\//.test(pathname) ||
+        /^\/api\/peer-transfer\/peer\//.test(pathname))
+    ) {
+      return reply.code(401).send({
+        error: 'peer_auth_required',
+        message: 'A valid federation peer token is required for peer protocol routes'
+      });
+    }
+    if (federationPeer) {
+      if (isFederationHostActionPath(pathname)) {
+        return reply.code(403).send({
+          error: 'federation_host_action_forbidden',
+          message: 'Host-management actions cannot be invoked across machines'
+        });
+      }
+      return;
+    }
     if (
       /^\/api\/chats\/[^/]+\/terminals(?:\/|$)/.test(pathname) ||
       /^\/api\/workspace-terminals(?:\/|$)/.test(pathname)
@@ -241,6 +291,9 @@ export async function buildSideraApp(
   composition.modules.shares.register(app);
   composition.modules.workspaceDrawer.register(app);
   composition.modules.workspaceTerminal.register(app);
+  composition.modules.federation.register(app);
+  composition.modules.peerTransfer.register(app);
+  composition.modules.federation.attachUpgrade(app.server);
 
   let staticEnabled = false;
   if (options.webDistDir !== undefined) {

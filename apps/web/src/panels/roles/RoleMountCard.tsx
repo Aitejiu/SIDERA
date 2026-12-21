@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Blocks, Cable, ScanLine } from 'lucide-react';
 import { apiFetch, apiRequest, errorMessage } from '../../shared/api';
-import type { HostSkill, McpServerRecord, SkillEntry, SkillsHostDiscoverResponse } from '../../shared/types';
+import type { HostSkill, SkillEntry, SkillsHostDiscoverResponse } from '../../shared/types';
 import { EmptyState, Modal, SearchBox, Spinner, notice } from '../../shared/ui';
 import type { ProfileDraft } from './roleTemplates';
 
@@ -14,7 +14,7 @@ export interface RoleMountSkillOption {
 export interface RoleMountCardProps {
   readonly draft: ProfileDraft;
   readonly skills: readonly RoleMountSkillOption[];
-  readonly mcps: readonly Pick<McpServerRecord, 'name' | 'transport'>[];
+  readonly mcps: readonly { readonly name: string; readonly transport: string }[];
   readonly onSkillSlugsChange: (slugs: string[]) => void;
   readonly onMcpNamesChange: (names: string[]) => void;
   readonly onSkillsRefresh: () => Promise<void>;

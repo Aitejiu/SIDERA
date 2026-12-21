@@ -261,6 +261,76 @@ function parseImages(value: unknown): RuntimePromptImage[] | undefined {
   });
 }
 
+interface UploadedFileInput {
+  readonly relativePath?: string;
+  readonly absolutePath: string;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+}
+
+function parseUploadedFiles(value: unknown): UploadedFileInput[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw badRequest('uploadedFiles must be an array');
+  return value.map((entry, index) => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw badRequest(`uploadedFiles[${index}] must be an object`);
+    }
+    const record = entry as Record<string, unknown>;
+    if (typeof record.absolutePath !== 'string' || record.absolutePath.trim().length === 0) {
+      throw badRequest(`uploadedFiles[${index}].absolutePath must be a non-empty string`);
+    }
+    if (typeof record.fileName !== 'string' || record.fileName.trim().length === 0) {
+      throw badRequest(`uploadedFiles[${index}].fileName must be a non-empty string`);
+    }
+    if (typeof record.mimeType !== 'string' || record.mimeType.trim().length === 0) {
+      throw badRequest(`uploadedFiles[${index}].mimeType must be a non-empty string`);
+    }
+    if (
+      typeof record.sizeBytes !== 'number' ||
+      !Number.isFinite(record.sizeBytes) ||
+      record.sizeBytes < 0
+    ) {
+      throw badRequest(`uploadedFiles[${index}].sizeBytes must be a non-negative number`);
+    }
+    if (
+      record.relativePath !== undefined &&
+      record.relativePath !== null &&
+      typeof record.relativePath !== 'string'
+    ) {
+      throw badRequest(`uploadedFiles[${index}].relativePath must be a string`);
+    }
+    return {
+      ...(typeof record.relativePath === 'string' && record.relativePath.trim().length > 0
+        ? { relativePath: record.relativePath.trim() }
+        : {}),
+      absolutePath: record.absolutePath.trim(),
+      fileName: record.fileName.trim(),
+      mimeType: record.mimeType.trim(),
+      sizeBytes: record.sizeBytes
+    };
+  });
+}
+
+const IMAGE_FILE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.svg',
+  '.avif',
+  '.ico'
+]);
+
+function isUploadedImage(file: UploadedFileInput): boolean {
+  if (file.mimeType.toLowerCase().startsWith('image/')) return true;
+  const dot = file.fileName.lastIndexOf('.');
+  const ext = dot === -1 ? '' : file.fileName.slice(dot).toLowerCase();
+  return IMAGE_FILE_EXTENSIONS.has(ext);
+}
+
 function buildShellEnv(): NodeJS.ProcessEnv {
   return {
     ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
@@ -402,6 +472,131 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
   let disposed = false;
 
   const isRunning = (sessionId: string): boolean => runtimeStatus.isRunning(sessionId);
+
+  const supportsNativeVision = async (
+    runtimeId: string,
+    model: string | null
+  ): Promise<boolean> => {
+    let runtimeImages = true;
+    try {
+      const probe = await workspace.runtime.probe(runtimeId);
+      if (probe?.capabilities && typeof probe.capabilities.images === 'boolean') {
+        runtimeImages = probe.capabilities.images;
+      }
+    } catch {
+      // Runtime probe failure keeps the conservative runtime default.
+    }
+    if (!runtimeImages) return false;
+    if (!model || model.trim().length === 0) return true;
+    try {
+      const models = await workspace.runtime.listModels(runtimeId);
+      const match = models.find((entry) => entry.id === model);
+      if (match && typeof match.supportsImages === 'boolean') {
+        return match.supportsImages;
+      }
+    } catch {
+      // Model lookup failure falls back to the runtime capability flag.
+    }
+    return true;
+  };
+
+  const prepareUploadedInput = async (params: {
+    readonly session: AgentSession;
+    readonly text: string;
+    readonly uploadedFiles?: readonly UploadedFileInput[];
+    readonly attachments?: readonly AgentAttachment[];
+    readonly images?: readonly RuntimePromptImage[];
+  }): Promise<{
+    readonly text: string;
+    readonly attachments?: readonly AgentAttachment[];
+    readonly images?: readonly RuntimePromptImage[];
+  }> => {
+    const uploaded = params.uploadedFiles ?? [];
+    const legacyAttachments = params.attachments ?? [];
+    if (uploaded.length === 0 && legacyAttachments.length === 0) {
+      return {
+        text: params.text,
+        ...(params.images !== undefined ? { images: params.images } : {})
+      };
+    }
+    const legacyIsImage = (attachment: AgentAttachment): boolean => {
+      if (attachment.kind === 'image') return true;
+      if (attachment.kind === 'text') return false;
+      const dot = attachment.path.lastIndexOf('.');
+      const ext = dot === -1 ? '' : attachment.path.slice(dot).toLowerCase();
+      return IMAGE_FILE_EXTENSIONS.has(ext);
+    };
+    const hasImage =
+      uploaded.some((file) => isUploadedImage(file)) ||
+      legacyAttachments.some((attachment) => legacyIsImage(attachment));
+    const nativeVision = hasImage
+      ? await supportsNativeVision(params.session.state.runtimeId, params.session.state.model ?? null)
+      : false;
+    const computedAttachments: AgentAttachment[] = [];
+    const promptLines: string[] = [];
+    for (const file of uploaded) {
+      const image = isUploadedImage(file);
+      const pathRef = file.relativePath && file.relativePath.length > 0 ? file.relativePath : file.absolutePath;
+      if (
+        image &&
+        nativeVision &&
+        file.sizeBytes <= 8 * 1024 * 1024 &&
+        fs.existsSync(file.absolutePath)
+      ) {
+        computedAttachments.push({
+          path: file.absolutePath,
+          mediaType: file.mimeType,
+          kind: 'image'
+        });
+        promptLines.push(
+          `[已上传图片: ${file.fileName} -> ${pathRef} (${file.sizeBytes} bytes)]`
+        );
+      } else {
+        promptLines.push(
+          `[已上传文件: ${file.fileName} -> ${pathRef} (${file.sizeBytes} bytes)]`
+        );
+      }
+    }
+    for (const attachment of legacyAttachments) {
+      if (attachment.lines !== undefined || attachment.kind === 'text') {
+        computedAttachments.push(attachment);
+        continue;
+      }
+      const image = legacyIsImage(attachment);
+      const absolutePath = path.isAbsolute(attachment.path)
+        ? attachment.path
+        : path.resolve(params.session.state.cwd, attachment.path);
+      let sizeBytes = 0;
+      try {
+        const stat = fs.statSync(absolutePath);
+        if (stat.isFile()) sizeBytes = stat.size;
+      } catch {
+        sizeBytes = 0;
+      }
+      const fileName = path.basename(attachment.path) || attachment.path;
+      if (image && nativeVision && sizeBytes > 0 && sizeBytes <= 8 * 1024 * 1024) {
+        computedAttachments.push({
+          ...attachment,
+          path: absolutePath,
+          kind: 'image'
+        });
+        promptLines.push(
+          `[已上传图片: ${fileName} -> ${attachment.path} (${sizeBytes} bytes)]`
+        );
+      } else {
+        promptLines.push(
+          `[已上传文件: ${fileName} -> ${attachment.path} (${sizeBytes} bytes)]`
+        );
+      }
+    }
+    const baseText = params.text.trim();
+    const combinedText = [baseText, ...promptLines].filter((line) => line.length > 0).join('\n');
+    return {
+      text: combinedText,
+      ...(computedAttachments.length > 0 ? { attachments: computedAttachments } : {}),
+      ...(params.images !== undefined ? { images: params.images } : {})
+    };
+  };
 
   const ensureHub = (sessionId: string): ChatEventHub => {
     const existing = hubs.get(sessionId);
@@ -943,6 +1138,28 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.isWorktree !== undefined && typeof body.isWorktree !== 'boolean') {
           throw badRequest('isWorktree must be a boolean');
         }
+        if (body.text !== undefined && typeof body.text !== 'string') {
+          throw badRequest('text must be a string');
+        }
+        const uploadedFiles = parseUploadedFiles(body.uploadedFiles);
+        const attachments = parseAttachments(body.attachments);
+        const images = parseImages(body.images);
+        const hasInitialFiles =
+          (uploadedFiles !== undefined && uploadedFiles.length > 0) ||
+          (attachments !== undefined && attachments.length > 0) ||
+          (images !== undefined && images.length > 0);
+        const shouldLaunchInitial =
+          body.text !== undefined ||
+          uploadedFiles !== undefined ||
+          attachments !== undefined ||
+          images !== undefined;
+        if (
+          shouldLaunchInitial &&
+          (typeof body.text !== 'string' || body.text.trim().length === 0) &&
+          !hasInitialFiles
+        ) {
+          throw badRequest('text must be a non-empty string');
+        }
 
         const profileId =
           typeof body.profileId === 'string' && body.profileId.trim().length > 0
@@ -1038,7 +1255,18 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         }
         attachSession(session);
         const state = session.state;
-        const title = typeof body.title === 'string' ? body.title.trim() : '';
+        const initialText = typeof body.text === 'string' ? body.text : '';
+        const titleRaw = typeof body.title === 'string' ? body.title.trim() : '';
+        const title =
+          titleRaw.length > 0
+            ? titleRaw
+            : shouldLaunchInitial
+              ? deriveChatTitle(
+                  initialText.trim().length > 0
+                    ? initialText
+                    : uploadedFiles?.[0]?.fileName ?? '附件'
+                )
+              : '';
         const metadata = metadataStore.upsert(sessionId, {
           ...(title.length > 0 ? { title } : {}),
           createdAt: state.createdAt,
@@ -1089,11 +1317,39 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
               ? parseAutonomyMode(body.autonomyMode)
               : null
         });
+        let initialInputId: string | undefined;
+        if (shouldLaunchInitial) {
+          const prepared = await prepareUploadedInput({
+            session,
+            text: initialText,
+            ...(uploadedFiles !== undefined ? { uploadedFiles } : {}),
+            ...(attachments !== undefined ? { attachments } : {}),
+            ...(images !== undefined ? { images } : {})
+          });
+          initialInputId = randomUUID();
+          launchBackgroundSend(
+            session,
+            ensureHub(session.id),
+            {
+              text: prepared.text,
+              ...(prepared.attachments !== undefined
+                ? { attachments: prepared.attachments }
+                : {})
+            },
+            {
+              inputId: initialInputId,
+              ...(prepared.images !== undefined ? { images: prepared.images } : {})
+            }
+          );
+        }
         return {
           chat: buildSummary(state, metadata, isRunning(session.id)),
           state: publicSessionState(state, metadata),
           id: session.id,
-          sessionId: session.id
+          sessionId: session.id,
+          ...(initialInputId !== undefined
+            ? { mode: 'started', inputId: initialInputId }
+            : {})
         };
       });
 
@@ -1455,7 +1711,19 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         const id = requireParam(request.params, 'id');
         const session = await ensureSession(id);
         const body = asRecord(request.body);
-        if (typeof body.text !== 'string' || body.text.trim().length === 0) {
+        const uploadedFiles = parseUploadedFiles(body.uploadedFiles);
+        const attachments = parseAttachments(body.attachments);
+        const images = parseImages(body.images);
+        const hasFiles =
+          (uploadedFiles !== undefined && uploadedFiles.length > 0) ||
+          (attachments !== undefined && attachments.length > 0);
+        if (body.text === undefined && hasFiles) {
+          body.text = '';
+        }
+        if (typeof body.text !== 'string') {
+          throw badRequest('text must be a string');
+        }
+        if (body.text.trim().length === 0 && !hasFiles) {
           throw badRequest('text must be a non-empty string');
         }
         const deliveryMode =
@@ -1463,12 +1731,17 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (deliveryMode !== 'send' && deliveryMode !== 'queue' && deliveryMode !== 'steer') {
           throw badRequest('deliveryMode must be send, queue, or steer');
         }
-        const attachments = parseAttachments(body.attachments);
-        const images = parseImages(body.images);
+        const prepared = await prepareUploadedInput({
+          session,
+          text: body.text,
+          ...(uploadedFiles !== undefined ? { uploadedFiles } : {}),
+          ...(attachments !== undefined ? { attachments } : {}),
+          ...(images !== undefined ? { images } : {})
+        });
 
         if (!isRunning(id) && deliveryMode === 'steer') {
-          const outcome = await session.steer(body.text, {
-            ...(images !== undefined ? { images } : {})
+          const outcome = await session.steer(prepared.text, {
+            ...(prepared.images !== undefined ? { images: prepared.images } : {})
           });
           return reply.code(200).send({ mode: 'steered', outcome });
         }
@@ -1476,7 +1749,13 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         const now = new Date().toISOString();
         const existingMeta = ensureMetadataForState(session.state);
         if (!existingMeta.title || existingMeta.title.trim().length === 0) {
-          metadataStore.upsert(id, { title: deriveChatTitle(body.text) });
+          metadataStore.upsert(id, {
+            title: deriveChatTitle(
+              body.text.trim().length > 0
+                ? body.text
+                : uploadedFiles?.[0]?.fileName ?? '附件'
+            )
+          });
         }
         metadataStore.upsert(id, { updatedAt: now });
 
@@ -1486,20 +1765,33 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           launchBackgroundSend(
             session,
             hub,
-            { text: body.text, ...(attachments !== undefined ? { attachments } : {}) },
-            { inputId, ...(images !== undefined ? { images } : {}) }
+            {
+              text: prepared.text,
+              ...(prepared.attachments !== undefined
+                ? { attachments: prepared.attachments }
+                : {})
+            },
+            {
+              inputId,
+              ...(prepared.images !== undefined ? { images: prepared.images } : {})
+            }
           );
           return reply.code(202).send({ mode: 'started', sessionId: id, inputId });
         }
         if (deliveryMode === 'steer') {
-          const outcome = await session.steer(body.text, {
-            ...(images !== undefined ? { images } : {})
+          const outcome = await session.steer(prepared.text, {
+            ...(prepared.images !== undefined ? { images: prepared.images } : {})
           });
           return reply.code(200).send({ mode: 'steered', outcome });
         }
         const queued = await session.enqueue(
-          { text: body.text, ...(attachments !== undefined ? { attachments } : {}) },
-          { ...(images !== undefined ? { images } : {}) }
+          {
+            text: prepared.text,
+            ...(prepared.attachments !== undefined
+              ? { attachments: prepared.attachments }
+              : {})
+          },
+          { ...(prepared.images !== undefined ? { images: prepared.images } : {}) }
         );
         return reply.code(202).send({ mode: 'queued', queued });
       });

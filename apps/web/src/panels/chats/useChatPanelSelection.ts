@@ -1,5 +1,7 @@
 import * as React from 'react';
 import { apiFetch, apiRequest, errorMessage, openSse } from '../../shared/api';
+import { useFederation } from '../../shared/federation/FederationContext';
+import type { FederationContextValue } from '../../shared/federation/FederationContext';
 import type {
   AgentProfile,
   ChatDetailResponse,
@@ -17,6 +19,12 @@ import type {
 import { notice } from '../../shared/ui';
 
 export function useChatSelection() {
+  const federation = useFederation();
+  const federationRef = React.useRef<FederationContextValue>(federation);
+  federationRef.current = federation;
+  const machineByChatIdRef = React.useRef(new Map<string, string>());
+  const selfMachineIdRef = React.useRef<string | null>(null);
+  selfMachineIdRef.current = federation.status?.selfMachineId ?? null;
   const [chats, setChats] = React.useState<ChatSummary[]>([]);
   const [loadingChats, setLoadingChats] = React.useState(true);
   const [profiles, setProfiles] = React.useState<AgentProfile[]>([]);
@@ -40,6 +48,70 @@ export function useChatSelection() {
   const selectedIdRef = React.useRef<string | null>(null);
   const detailRefreshTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRefreshTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const mergeFederatedChats = React.useCallback(
+    (localChats: readonly ChatSummary[], current: FederationContextValue): ChatSummary[] => {
+      const selfId = current.status?.selfMachineId ?? 'self';
+      const selfLabel = current.status?.selfLabel ?? '本机';
+      const merged: ChatSummary[] = [];
+      const seen = new Set<string>();
+      for (const chat of localChats) {
+        const mapped: ChatSummary = {
+          ...chat,
+          machineId: chat.machineId ?? selfId,
+          machineLabel: chat.machineLabel ?? selfLabel,
+          isSnapshot: chat.isSnapshot === true
+        };
+        merged.push(mapped);
+        seen.add(mapped.id);
+        machineByChatIdRef.current.set(mapped.id, mapped.machineId ?? selfId);
+      }
+      const panorama = current.panorama;
+      if (!panorama || typeof panorama.chatsByMachine !== 'object') return merged;
+      const machineMeta = new Map(panorama.machines.map((machine) => [machine.machineId, machine]));
+      for (const [machineId, list] of Object.entries(panorama.chatsByMachine)) {
+        if (!Array.isArray(list)) continue;
+        const isSelfMachine = machineId === selfId;
+        const meta = machineMeta.get(machineId);
+        for (const rawChat of list) {
+          const chat = rawChat as ChatSummary;
+          if (!chat?.id || seen.has(chat.id)) continue;
+          seen.add(chat.id);
+          const mapped: ChatSummary = {
+            ...chat,
+            machineId,
+            machineLabel: isSelfMachine
+              ? (current.status?.selfLabel ?? meta?.alias ?? meta?.label ?? selfLabel)
+              : (meta?.alias ?? meta?.label ?? machineId),
+            isSnapshot: isSelfMachine ? false : meta ? !meta.online || meta.isSnapshot : true
+          };
+          merged.push(mapped);
+          machineByChatIdRef.current.set(mapped.id, machineId);
+        }
+      }
+      return merged;
+    },
+    []
+  );
+
+  const apiPrefixForChat = React.useCallback((chatId: string): string => {
+    const machineId = machineByChatIdRef.current.get(chatId);
+    const selfId = selfMachineIdRef.current;
+    if (machineId && selfId && machineId !== selfId && machineId !== 'self') {
+      return `/api/m/${encodeURIComponent(machineId)}`;
+    }
+    return '';
+  }, []);
+
+  const chatApiPath = React.useCallback(
+    (chatId: string, suffix = ''): string =>
+      `${apiPrefixForChat(chatId)}/api/chats/${encodeURIComponent(chatId)}${suffix}`,
+    [apiPrefixForChat]
+  );
+
+  const rememberChatMachine = React.useCallback((chatId: string, machineId: string | null) => {
+    if (machineId) machineByChatIdRef.current.set(chatId, machineId);
+  }, []);
 
   const selectedSummary = selectedId
     ? chats.find((chat) => chat.id === selectedId) ?? null
@@ -66,21 +138,20 @@ export function useChatSelection() {
     setLoadingChats(true);
     try {
       const response = await apiFetch<ChatListResponse>('/api/chats');
-      setChats(Array.isArray(response.chats) ? response.chats : []);
+      const local = Array.isArray(response.chats) ? response.chats : [];
+      setChats(mergeFederatedChats(local, federationRef.current));
     } catch (error) {
       notice(errorMessage(error), 'bad');
     } finally {
       setLoadingChats(false);
     }
-  }, []);
+  }, [mergeFederatedChats]);
 
   const loadDetail = React.useCallback(
     async (id: string, options?: { readonly establishStream?: boolean }): Promise<void> => {
       setDetailLoading(true);
       try {
-        const response = await apiFetch<ChatDetailResponse>(
-          `/api/chats/${encodeURIComponent(id)}`
-        );
+        const response = await apiFetch<ChatDetailResponse>(chatApiPath(id));
         if (selectedIdRef.current !== id) return;
         setDetail(response);
         setTitleDraft(response.chat.title);
@@ -89,7 +160,16 @@ export function useChatSelection() {
           setStreamReadyChatId(id);
         }
         setChats((previous) =>
-          previous.map((chat) => (chat.id === response.chat.id ? response.chat : chat))
+          previous.map((chat) =>
+            chat.id === response.chat.id
+              ? {
+                  ...response.chat,
+                  ...(chat.machineId ? { machineId: chat.machineId } : {}),
+                  ...(chat.machineLabel ? { machineLabel: chat.machineLabel } : {}),
+                  ...(chat.isSnapshot !== undefined ? { isSnapshot: chat.isSnapshot } : {})
+                }
+              : chat
+          )
         );
       } catch (error) {
         notice(errorMessage(error), 'bad');
@@ -97,7 +177,7 @@ export function useChatSelection() {
         setDetailLoading(false);
       }
     },
-    []
+    [chatApiPath]
   );
 
   const scheduleDetailRefresh = React.useCallback(
@@ -148,9 +228,14 @@ export function useChatSelection() {
   }, [loadChats]);
 
   React.useEffect(() => {
+    if (!federation.isFederated && !federation.panorama) return;
+    void loadChats();
+  }, [federation.isFederated, federation.panorama, loadChats]);
+
+  React.useEffect(() => {
     if (!selectedId || streamReadyChatId !== selectedId || streamAfterSeq === null) return;
     const handle = openSse<ChatSseEvent>(
-      `/api/chats/${encodeURIComponent(selectedId)}/events?afterSeq=${streamAfterSeq}`,
+      `${chatApiPath(selectedId, `/events?afterSeq=${streamAfterSeq}`)}`,
       (event) => {
         if (event.kind === 'turn_started') {
           setStreaming(true);
@@ -201,7 +286,14 @@ export function useChatSelection() {
         listRefreshTimer.current = null;
       }
     };
-  }, [selectedId, streamReadyChatId, streamAfterSeq, scheduleDetailRefresh, scheduleListRefresh]);
+  }, [
+    selectedId,
+    streamReadyChatId,
+    streamAfterSeq,
+    scheduleDetailRefresh,
+    scheduleListRefresh,
+    chatApiPath
+  ]);
 
   React.useEffect(() => {
     if (!selectedId || !cwd) {
@@ -281,15 +373,21 @@ export function useChatSelection() {
       const response = await apiRequest<{
         readonly chat: ChatSummary;
         readonly state?: ChatDetailResponse['state'];
-      }>('PATCH', `/api/chats/${encodeURIComponent(id)}`, payload);
+      }>('PATCH', chatApiPath(id), payload);
       if (response?.chat) {
-        updateChatInList(response.chat);
+        const existing = chats.find((chat) => chat.id === id);
+        const mergedChat: ChatSummary = {
+          ...response.chat,
+          ...(existing?.machineId ? { machineId: existing.machineId } : {}),
+          ...(existing?.machineLabel ? { machineLabel: existing.machineLabel } : {})
+        };
+        updateChatInList(mergedChat);
         if (selectedId === id) {
           setDetail((previous) =>
             previous
               ? {
                   ...previous,
-                  chat: response.chat,
+                  chat: mergedChat,
                   ...(response.state ? { state: response.state } : {})
                 }
               : previous
@@ -402,6 +500,10 @@ export function useChatSelection() {
     patchChat,
     selectChat,
     openChatById,
+    apiPrefixForChat,
+    chatApiPath,
+    rememberChatMachine,
+    federation,
     historyTexts: React.useMemo(
       () =>
         (detail?.ledger ?? [])

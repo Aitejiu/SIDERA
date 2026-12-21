@@ -628,6 +628,9 @@ export interface ChatSummary {
   readonly stagedShares?: readonly unknown[];
   readonly deliveredShares?: readonly unknown[];
   readonly forkContext?: string | null;
+  readonly machineId?: string;
+  readonly machineLabel?: string;
+  readonly isSnapshot?: boolean;
 }
 
 export interface ChatState {
@@ -1367,4 +1370,171 @@ export interface OrchestrationSseEvent {
   readonly type?: string;
   readonly payload?: Readonly<Record<string, unknown>>;
   readonly timestamp?: string;
+}
+
+export type FederationEndpointKind = 'lan' | 'overlay_ip' | 'public' | 'loopback';
+
+export interface FederationEndpointDto {
+  readonly kind: FederationEndpointKind;
+  readonly url: string;
+  readonly label?: string;
+}
+
+export interface FederationMachineStatusDto {
+  readonly machineId: string;
+  readonly label: string;
+  readonly alias?: string;
+  readonly isSelf: boolean;
+  readonly online: boolean;
+  readonly isSnapshot: boolean;
+  readonly hostname: string;
+  readonly platform: string;
+  readonly endpoints: readonly FederationEndpointDto[];
+  readonly latencyMs: number | null;
+  readonly lastSeenAt: string | null;
+  readonly connectionKind: 'self' | 'direct' | 'tunnel' | 'snapshot' | 'offline';
+}
+
+export interface FederationStatusResponse {
+  readonly selfMachineId: string;
+  readonly selfLabel: string;
+  readonly isFederated: boolean;
+  readonly machines: readonly FederationMachineStatusDto[];
+}
+
+export interface FederationPanoramaMachine {
+  readonly machineId: string;
+  readonly label: string;
+  readonly alias?: string;
+  readonly isSelf: boolean;
+  readonly online: boolean;
+  readonly isSnapshot: boolean;
+  readonly hostname: string;
+  readonly platform: string;
+  readonly endpoints: readonly FederationEndpointDto[];
+  readonly latencyMs: number | null;
+  readonly lastSeenAt: string | null;
+  readonly chatsCount: number;
+  readonly chatCount: number;
+  readonly activeRunningCount: number;
+  readonly runningCount: number;
+  readonly runtimes: readonly string[];
+  readonly runtimeDetails?: readonly {
+    readonly id: string;
+    readonly label?: string;
+    readonly installed: boolean;
+    readonly version?: string;
+  }[];
+  readonly connectionKind: 'self' | 'direct' | 'tunnel' | 'snapshot' | 'offline';
+}
+
+export interface FederationCatalogMatrixEntry {
+  readonly kind: 'role' | 'skill';
+  readonly id: string;
+  readonly slug: string;
+  readonly name?: string;
+  readonly hash?: string;
+  readonly hashes: Readonly<Record<string, string | null>>;
+  readonly states: Readonly<Record<string, 'present' | 'missing' | 'diverged'>>;
+  readonly machines: Readonly<Record<string, 'present' | 'missing' | 'diverged'>>;
+}
+
+export interface FederationCatalogMatrix {
+  readonly roles: readonly FederationCatalogMatrixEntry[];
+  readonly skills: readonly FederationCatalogMatrixEntry[];
+}
+
+export interface FederationPanoramaResponse {
+  readonly generatedAt: string;
+  readonly selfMachineId: string;
+  readonly isFederated: boolean;
+  readonly machines: readonly FederationPanoramaMachine[];
+  readonly chatsByMachine: Readonly<Record<string, readonly ChatSummary[]>>;
+  readonly catalogMatrix: FederationCatalogMatrix;
+}
+
+export interface FederationDistributeItemResult {
+  readonly kind: 'role' | 'skill';
+  readonly id: string;
+  readonly status:
+    | 'created'
+    | 'updated'
+    | 'already_synced'
+    | 'conflict'
+    | 'unreachable'
+    | 'missing_source';
+  readonly message?: string;
+  readonly dependency?: boolean;
+}
+
+export interface FederationDistributeTargetResult {
+  readonly machineId: string;
+  readonly machineLabel: string;
+  readonly ok: boolean;
+  readonly items: readonly FederationDistributeItemResult[];
+}
+
+export interface FederationDistributeResponse {
+  readonly mode: 'create_only' | 'overwrite_confirmed';
+  readonly kind: 'role' | 'skill';
+  readonly results: readonly FederationDistributeTargetResult[];
+}
+
+export interface PeerJoinCreateResponse {
+  readonly joinCode: string;
+  readonly code?: string;
+  readonly expiresAt: string;
+  readonly machineId: string;
+  readonly label: string;
+  readonly endpoints: readonly FederationEndpointDto[];
+}
+
+export interface PeerTransferJobDto {
+  readonly id: string;
+  readonly kind: string;
+  readonly status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  readonly targetMachineId: string;
+  readonly targetLabel?: string;
+  readonly sourceChatId?: string;
+  readonly sourcePath: string;
+  readonly targetScope: 'workspace_relative' | 'downloads';
+  readonly targetDir: string;
+  readonly fileName: string;
+  readonly direction: 'send' | 'receive';
+  readonly isDirectory: boolean;
+  readonly relay: boolean;
+  readonly bytesTotal: number;
+  readonly bytesTransferred: number;
+  readonly speedBps: number;
+  readonly progress: number;
+  readonly queuedAt: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  readonly error?: string;
+}
+
+export interface PeerTransferListResponse {
+  readonly transfers: readonly PeerTransferJobDto[];
+}
+
+export interface UploadedFileDto {
+  readonly relativePath?: string;
+  readonly absolutePath: string;
+  readonly sizeBytes: number;
+  readonly mimeType: string;
+  readonly isImage: boolean;
+  readonly fileName?: string;
+  readonly chatId?: string;
+}
+
+export interface WorkspaceUploadResponse {
+  readonly uploaded: boolean;
+  readonly archive: boolean;
+  readonly relativePath?: string;
+  readonly absolutePath?: string;
+  readonly targetDir?: string;
+  readonly fileName?: string;
+  readonly sizeBytes?: number;
+  readonly mimeType?: string;
+  readonly isImage?: boolean;
 }

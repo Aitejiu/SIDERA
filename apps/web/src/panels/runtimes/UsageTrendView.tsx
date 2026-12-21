@@ -21,6 +21,7 @@ import {
 
 export interface UsageTrendViewProps {
   readonly kind?: string;
+  readonly machineId?: string | null;
 }
 
 const DAY_OPTIONS = [
@@ -59,9 +60,10 @@ export function UsageTrendView(props: UsageTrendViewProps): React.ReactElement {
         params.set('scope', scope);
         if (provider) params.set('provider', provider);
         params.set('refresh', refresh ? '1' : '0');
-        const response = await apiFetch<RuntimeUsageAnalyticsResponse>(
-          `/api/runtimes/usage?${params.toString()}`
-        );
+        const usagePath = `${
+          props.machineId ? `/api/m/${encodeURIComponent(props.machineId)}` : ''
+        }/api/runtimes/usage?${params.toString()}`;
+        const response = await apiFetch<RuntimeUsageAnalyticsResponse>(usagePath);
         if (requestIdRef.current !== requestId) return;
         if (response && typeof response === 'object' && response.totals) {
           setData(response);
@@ -76,7 +78,7 @@ export function UsageTrendView(props: UsageTrendViewProps): React.ReactElement {
         if (requestIdRef.current === requestId) setLoading(false);
       }
     },
-    [days, kind, provider, scope]
+    [days, kind, provider, scope, props.machineId]
   );
 
   React.useEffect(() => {
@@ -84,6 +86,15 @@ export function UsageTrendView(props: UsageTrendViewProps): React.ReactElement {
   }, [load]);
 
   const totals = data?.totals;
+  const cacheReadTokens = totals?.cacheReadTokens ?? 0;
+  const inputTokens = totals?.inputTokens ?? 0;
+  const rawCacheHitRate =
+    cacheReadTokens > inputTokens
+      ? inputTokens + cacheReadTokens > 0
+        ? cacheReadTokens / (inputTokens + cacheReadTokens)
+        : 0
+      : (totals?.cacheHitRate ?? 0);
+  const cacheHitPercent = Math.max(0, Math.min(100, rawCacheHitRate * 100));
   const providers = React.useMemo(() => {
     const list =
       Array.isArray(data?.availableProviders) && data.availableProviders.length > 0
@@ -214,7 +225,7 @@ export function UsageTrendView(props: UsageTrendViewProps): React.ReactElement {
             <span className="chip ok">cache read</span>
           </div>
           <strong className="usage-metric-value">
-            {((totals?.cacheHitRate ?? 0) * 100).toFixed(1)}%
+            {cacheHitPercent.toFixed(1)}%
           </strong>
           <span className="small muted">
             缓存读取 {formatTokenCount(totals?.cacheReadTokens)} / 写入{' '}

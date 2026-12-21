@@ -12,6 +12,8 @@ import type {
   SecretKeysResponse
 } from '../../shared/types';
 import { askConfirm, notice } from '../../shared/ui';
+import { MachineScopeSwitch } from '../../shared/federation/MachineScopeSwitch';
+import { useFederation } from '../../shared/federation/FederationContext';
 import { ConnectionsShelf, type ConnectionsTab } from './ConnectionsShelf';
 import { McpDetail } from './McpDetail';
 import { McpDiscoverModal } from './McpDiscoverModal';
@@ -32,6 +34,19 @@ export interface ConnectionsPanelProps {
 }
 
 export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactElement {
+  const federation = useFederation();
+  const [scopeMachineId, setScopeMachineId] = React.useState<string | null>(null);
+  const activeScopeGeneration = React.useRef(0);
+  const selfMachineId = federation.status?.selfMachineId ?? null;
+  const remoteMachineId =
+    scopeMachineId && selfMachineId && scopeMachineId !== selfMachineId
+      ? scopeMachineId
+      : null;
+  const scopePath = React.useCallback(
+    (path: string): string =>
+      remoteMachineId ? `/api/m/${encodeURIComponent(remoteMachineId)}${path}` : path,
+    [remoteMachineId]
+  );
   const [tab, setTab] = React.useState<ConnectionsTab>('mcps');
   const [mcps, setMcps] = React.useState<McpServerRecord[]>([]);
   const [secretKeys, setSecretKeys] = React.useState<string[]>([]);
@@ -55,14 +70,16 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
   const [selectedProfileIds, setSelectedProfileIds] = React.useState<string[]>([]);
 
   const loadAll = React.useCallback(async (): Promise<void> => {
+    const generation = activeScopeGeneration.current;
     setLoading(true);
     try {
       const [mcpsResult, keysResult, templatesResult, rolesResult] = await Promise.allSettled([
-        apiFetch<McpListResponse>('/api/connections/mcps'),
-        apiFetch<SecretKeysResponse>('/api/connections/secrets'),
-        apiFetch<McpTemplatesResponse>('/api/connections/mcp-templates'),
-        apiFetch<RolesResponse>('/api/roles')
+        apiFetch<McpListResponse>(scopePath('/api/connections/mcps')),
+        apiFetch<SecretKeysResponse>(scopePath('/api/connections/secrets')),
+        apiFetch<McpTemplatesResponse>(scopePath('/api/connections/mcp-templates')),
+        apiFetch<RolesResponse>(scopePath('/api/roles'))
       ]);
+      if (generation !== activeScopeGeneration.current) return;
       if (mcpsResult.status === 'fulfilled' && Array.isArray(mcpsResult.value?.mcps)) {
         setMcps(mcpsResult.value.mcps);
       } else if (mcpsResult.status === 'rejected') {
@@ -78,13 +95,18 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
         setProfiles(rolesResult.value.roles);
       }
     } finally {
-      setLoading(false);
+      if (generation === activeScopeGeneration.current) setLoading(false);
     }
-  }, []);
+  }, [scopePath]);
 
   React.useEffect(() => {
+    setSelectedName(null);
+    setIsNew(false);
+    setMcps([]);
+    setSecretKeys([]);
+    setProbe(null);
     void loadAll();
-  }, [loadAll]);
+  }, [loadAll, remoteMachineId]);
 
   const filteredMcps = React.useMemo(() => {
     const keyword = mcpQuery.trim().toLowerCase();
@@ -115,7 +137,7 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
   };
 
   const refreshSecrets = async (): Promise<void> => {
-    const keysRes = await apiFetch<SecretKeysResponse>('/api/connections/secrets');
+    const keysRes = await apiFetch<SecretKeysResponse>(scopePath('/api/connections/secrets'));
     if (Array.isArray(keysRes?.keys)) setSecretKeys(keysRes.keys);
   };
 
@@ -158,12 +180,12 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
       const response = isNew
         ? await apiRequest<{ readonly server: McpServerRecord }>(
             'POST',
-            '/api/connections/mcps',
+            scopePath('/api/connections/mcps'),
             payload
           )
         : await apiRequest<{ readonly server: McpServerRecord }>(
             'PUT',
-            `/api/connections/mcps/${encodeURIComponent(selectedName ?? record.name)}`,
+            scopePath(`/api/connections/mcps/${encodeURIComponent(selectedName ?? record.name)}`),
             payload
           );
       setMcps((previous) => {
@@ -197,7 +219,7 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
     });
     if (!confirmed) return;
     try {
-      await apiRequest('DELETE', `/api/connections/mcps/${encodeURIComponent(selectedName)}`);
+      await apiRequest('DELETE', scopePath(`/api/connections/mcps/${encodeURIComponent(selectedName)}`));
       const remaining = mcps.filter((server) => server.name !== selectedName);
       setMcps(remaining);
       setSelectedName(null);
@@ -219,7 +241,7 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
           : { name: selectedName, timeoutMs: 8000 };
       const result = await apiRequest<McpProbeResult>(
         'POST',
-        '/api/connections/mcps/probe',
+        scopePath('/api/connections/mcps/probe'),
         targetPayload
       );
       setProbe(result);
@@ -267,7 +289,7 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
     }
     setSecretBusy(true);
     try {
-      await apiRequest('PUT', `/api/connections/secrets/${encodeURIComponent(key)}`, {
+      await apiRequest('PUT', scopePath(`/api/connections/secrets/${encodeURIComponent(key)}`), {
         value: newSecretValue
       });
       setNewSecretValue('');
@@ -289,7 +311,7 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
     });
     if (!confirmed) return;
     try {
-      await apiRequest('DELETE', `/api/connections/secrets/${encodeURIComponent(key)}`);
+      await apiRequest('DELETE', scopePath(`/api/connections/secrets/${encodeURIComponent(key)}`));
       await refreshSecrets();
       notice(`密钥「${key}」已删除`, 'ok');
     } catch (error) {
@@ -298,7 +320,21 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
   };
 
   if (tab === 'memories') {
-    return <MemoryPanel tab={tab} onTabChange={setTab} />;
+    return (
+      <MemoryPanel
+        tab={tab}
+        onTabChange={setTab}
+        machineScope={
+          <MachineScopeSwitch
+            value={scopeMachineId}
+            onChange={(next) => {
+              activeScopeGeneration.current += 1;
+              setScopeMachineId(next);
+            }}
+          />
+        }
+      />
+    );
   }
 
   const listTab = tab === 'secrets' ? 'secrets' : 'mcps';
@@ -306,6 +342,15 @@ export function ConnectionsPanel(props: ConnectionsPanelProps): React.ReactEleme
     <>
       <div className={`panel-split ${mobileDetailOpen ? 'mobile-detail-open' : ''}`}>
         <ConnectionsShelf
+          machineScope={
+            <MachineScopeSwitch
+              value={scopeMachineId}
+              onChange={(next) => {
+                activeScopeGeneration.current += 1;
+                setScopeMachineId(next);
+              }}
+            />
+          }
           tab={listTab}
           onTabChange={(next) => {
             setTab(next);

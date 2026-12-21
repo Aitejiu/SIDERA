@@ -100,6 +100,7 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
                 />
                 <WorkspaceDrawer
                   open={ui.drawerOpen}
+                  chatId={selection.selectedId}
                   authMode={props.authMode}
                   cwd={selection.cwd || null}
                   focusRequest={ui.focusRequest}

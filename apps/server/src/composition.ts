@@ -7,6 +7,7 @@ import {
   createAttachmentsPlugin,
   createCompactionPlugin,
   createSideraRuntimeAdapter,
+  type AgentProfile,
   type AgentWorkspace,
   type RuntimePort
 } from '@sidera/agent';
@@ -20,6 +21,18 @@ import { createRuntime, type RuntimeEngine } from '@sidera/runtime';
 import { createAllowedWorkspaceRoots, type AllowedWorkspaceRootsPort } from './shared/allowed-roots.js';
 import { createAskUserBroker, type AskUserBroker } from './shared/ask-user-broker.js';
 import { createChatMetadataStore, type ChatMetadataStore } from './shared/chat-metadata-store.js';
+import {
+  computeFederationAssetHash,
+  type FederationCatalogAsset,
+  type FederationCatalogPort,
+  type FederationCatalogSnapshot,
+  type FederationChatSummary,
+  type FederationMachineSnapshot,
+  type FederationRoleAsset,
+  type FederationRuntimeInfo,
+  type FederationSkillAsset
+} from './shared/federation-ports.js';
+import type { SshRunnerPort, TransferChatLookupPort } from './shared/peer-transfer-ports.js';
 import {
   createChatRuntimeStatusRegistry,
   type ChatRuntimeStatusRegistry
@@ -58,6 +71,14 @@ import {
   createConnectionsModule,
   type ConnectionsModule
 } from './modules/connections/index.js';
+import {
+  createFederationModule,
+  type FederationModule
+} from './modules/federation/index.js';
+import {
+  createPeerTransferModule,
+  type PeerTransferModule
+} from './modules/peer-transfer/index.js';
 import {
   createRemoteAccessModule,
   type RemoteAccessModule
@@ -117,6 +138,9 @@ export interface SideraServerOptions {
   readonly sideraUsageReader?: SideraUsageReaderPort;
   readonly hostUsageScanner?: HostUsageScannerPort;
   readonly usageCacheTtlMs?: number;
+  readonly sshRunner?: SshRunnerPort;
+  readonly sshRunnerPort?: SshRunnerPort;
+  readonly machineLabel?: string;
 }
 
 export interface SideraCompositionModules {
@@ -130,6 +154,8 @@ export interface SideraCompositionModules {
   readonly shares: SharesModule;
   readonly workspaceDrawer: WorkspaceDrawerModule;
   readonly workspaceTerminal: WorkspaceTerminalModule;
+  readonly federation: FederationModule;
+  readonly peerTransfer: PeerTransferModule;
 }
 
 export interface SideraComposition {
@@ -536,6 +562,219 @@ export async function createSideraComposition(
       : {})
   });
 
+  const buildRoleCatalogAsset = (profile: AgentProfile): FederationCatalogAsset => {
+    const role: FederationRoleAsset = {
+      id: profile.id,
+      name: profile.name,
+      description: profile.description,
+      skillSlugs: Array.isArray(profile.skillSlugs) ? [...profile.skillSlugs] : [],
+      mcpServerNames: Array.isArray(profile.mcpServerNames) ? [...profile.mcpServerNames] : [],
+      ...(profile.avatar !== undefined ? { avatar: profile.avatar } : {}),
+      ...(profile.systemPrompt !== undefined ? { systemPrompt: profile.systemPrompt } : {}),
+      ...(profile.appendSystemPrompt !== undefined
+        ? { appendSystemPrompt: profile.appendSystemPrompt }
+        : {}),
+      ...(profile.permissions !== undefined
+        ? { permissions: { ...profile.permissions } as unknown as Readonly<Record<string, unknown>> }
+        : {}),
+      ...(profile.preferredRuntimeId !== undefined
+        ? { preferredRuntimeId: profile.preferredRuntimeId }
+        : {}),
+      ...(profile.preferredModel !== undefined ? { preferredModel: profile.preferredModel } : {}),
+      ...(profile.compaction !== undefined
+        ? { compaction: { ...profile.compaction } as unknown as Readonly<Record<string, unknown>> }
+        : {}),
+      ...(profile.nativeAutoMemory !== undefined
+        ? { nativeAutoMemory: profile.nativeAutoMemory }
+        : {}),
+      ...(profile.pluginIds !== undefined ? { pluginIds: [...profile.pluginIds] } : {})
+    };
+    const hash = computeFederationAssetHash('role', role);
+    return { kind: 'role', id: role.id, hash, role };
+  };
+
+  const buildSkillCatalogAsset = (skill: {
+    readonly slug: string;
+    readonly name: string;
+    readonly description: string;
+    readonly sourceDir: string;
+  }): FederationCatalogAsset => {
+    let content = '';
+    try {
+      content = fs.readFileSync(path.join(skill.sourceDir, 'SKILL.md'), 'utf8');
+    } catch {
+      content = '';
+    }
+    const skillAsset: FederationSkillAsset = {
+      slug: skill.slug,
+      ...(skill.name ? { name: skill.name } : {}),
+      ...(skill.description ? { description: skill.description } : {}),
+      content
+    };
+    const hash = computeFederationAssetHash('skill', skillAsset);
+    return { kind: 'skill', id: skill.slug, hash, skill: skillAsset };
+  };
+
+  const buildFederationLocalSnapshot = async (): Promise<FederationMachineSnapshot> => {
+    const sessions = await workspace.sessionStore.listSessions();
+    const chats: FederationChatSummary[] = [];
+    for (const state of sessions) {
+      const metadata = chatMetadataStore.get(state.sessionId);
+      const hasLineage = Boolean(metadata?.parentChatId || metadata?.demandId);
+      if (state.sessionId.startsWith('l2-') && !hasLineage) continue;
+      const unbound = metadata?.unbound === true;
+      const running = runtimeStatus.isRunning(state.sessionId);
+      const profileId =
+        metadata?.baseProfileId ??
+        (state.profileId && !state.profileId.startsWith('__chat_perm__')
+          ? state.profileId
+          : undefined);
+      chats.push({
+        id: state.sessionId,
+        sessionId: state.sessionId,
+        title: metadata?.title?.trim() ? metadata.title : '未命名对话',
+        pinned: metadata?.pinned === true,
+        archived: metadata?.archived === true,
+        createdAt: metadata?.createdAt ?? state.createdAt,
+        updatedAt: metadata?.updatedAt ?? state.updatedAt,
+        runtimeId: state.runtimeId,
+        cwd: unbound ? null : (metadata?.workspaceCwd ?? state.cwd ?? null),
+        workspaceCwd: unbound ? null : (metadata?.workspaceCwd ?? state.cwd ?? null),
+        ...(profileId ? { profileId } : {}),
+        baseProfileId: metadata?.baseProfileId ?? null,
+        permissionMode: metadata?.permissionMode ?? null,
+        model: state.model ?? null,
+        effort: state.effort ?? null,
+        turnCount: state.turnCount ?? 0,
+        running,
+        status: running ? 'running' : 'idle',
+        parentChatId: metadata?.parentChatId ?? null,
+        spaceId: metadata?.spaceId ?? null,
+        demandId: metadata?.demandId ?? null,
+        subtopicId: metadata?.subtopicId ?? null,
+        subtopic: metadata?.subtopic ?? null,
+        branch: metadata?.branch ?? null,
+        worktreePath: metadata?.worktreePath ?? null,
+        repoRoot: metadata?.repoRoot ?? null,
+        isWorktree: metadata?.isWorktree === true,
+        roleKind: metadata?.roleKind ?? null,
+        unbound
+      });
+    }
+    chats.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    const descriptors = workspace.runtime.listDescriptors();
+    const runtimes: FederationRuntimeInfo[] = await Promise.all(
+      descriptors.map(async (descriptor) => {
+        try {
+          const probe = await workspace.runtime.probe(descriptor.id);
+          return {
+            id: descriptor.id,
+            label: descriptor.brand?.name ?? descriptor.id,
+            installed: probe.installed === true,
+            ...(probe.version ? { version: probe.version } : {})
+          };
+        } catch {
+          return {
+            id: descriptor.id,
+            label: descriptor.brand?.name ?? descriptor.id,
+            installed: false
+          };
+        }
+      })
+    );
+    const catalog: FederationCatalogSnapshot = {
+      roles: workspace.profiles.listProfiles().map(buildRoleCatalogAsset),
+      skills: workspace.skills.listSkills().map(buildSkillCatalogAsset)
+    };
+    return { chats, runtimes, catalog };
+  };
+
+  const federationCatalogPort: FederationCatalogPort = {
+    buildLocalSnapshot: buildFederationLocalSnapshot,
+    async getAsset(kind, id) {
+      if (kind === 'role') {
+        const profile = workspace.profiles.getProfile(id);
+        return profile ? buildRoleCatalogAsset(profile) : null;
+      }
+      const skill = workspace.skills.getSkill(id);
+      return skill ? buildSkillCatalogAsset(skill) : null;
+    },
+    async importAsset(asset, mode) {
+      if (asset.kind === 'role' && asset.role) {
+        const existing = workspace.profiles.getProfile(asset.role.id);
+        const role = asset.role;
+        const profile: AgentProfile = {
+          id: role.id,
+          name: role.name,
+          description: role.description,
+          skillSlugs: [...role.skillSlugs],
+          mcpServerNames: [...role.mcpServerNames],
+          ...(role.avatar !== undefined ? { avatar: role.avatar } : {}),
+          ...(role.systemPrompt !== undefined ? { systemPrompt: role.systemPrompt } : {}),
+          ...(role.appendSystemPrompt !== undefined
+            ? { appendSystemPrompt: role.appendSystemPrompt }
+            : {}),
+          ...(role.permissions !== undefined
+            ? { permissions: { ...role.permissions } as AgentProfile['permissions'] }
+            : {}),
+          ...(role.preferredRuntimeId !== undefined
+            ? { preferredRuntimeId: role.preferredRuntimeId }
+            : {}),
+          ...(role.preferredModel !== undefined ? { preferredModel: role.preferredModel } : {}),
+          ...(role.compaction !== undefined
+            ? { compaction: { ...role.compaction } as AgentProfile['compaction'] }
+            : {}),
+          ...(role.nativeAutoMemory === 'inherit' || role.nativeAutoMemory === 'off'
+            ? { nativeAutoMemory: role.nativeAutoMemory }
+            : {}),
+          ...(role.pluginIds !== undefined ? { pluginIds: [...role.pluginIds] } : {})
+        };
+        workspace.profiles.upsertProfile(profile);
+        return existing ? 'updated' : 'created';
+      }
+      if (asset.kind === 'skill' && asset.skill) {
+        const slug = asset.skill.slug || asset.id;
+        const existing = workspace.skills.getSkill(slug);
+        const files: Record<string, string> = {
+          'SKILL.md': asset.skill.content,
+          ...(asset.skill.extraFiles ?? {})
+        };
+        workspace.skills.upsertSkill({ slug, files });
+        return existing ? 'updated' : 'created';
+      }
+      throw new HttpError(400, 'invalid_catalog_asset', 'Catalog asset is invalid');
+    }
+  };
+
+  const federationModule = createFederationModule({
+    dataDir,
+    catalogPort: federationCatalogPort,
+    getBaseUrl: () => runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
+    ...(options.networkInterfacesProvider !== undefined
+      ? { networkInterfacesProvider: options.networkInterfacesProvider }
+      : {}),
+    ...(options.machineLabel !== undefined ? { machineLabel: options.machineLabel } : {})
+  });
+  const transferChatLookup: TransferChatLookupPort = {
+    async lookupChat(chatId: string) {
+      const state = await workspace.sessionStore.loadSessionState(chatId);
+      if (!state) return { exists: false, unbound: false, cwd: null };
+      const metadata = chatMetadataStore.get(chatId);
+      const unbound = metadata?.unbound === true;
+      const cwd = unbound ? null : (metadata?.workspaceCwd ?? state.cwd);
+      return { exists: true, unbound, cwd };
+    },
+    getDefaultWorkspaceCwd: () => defaultWorkspaceCwd
+  };
+  const peerTransferModule = createPeerTransferModule({
+    dataDir,
+    federation: federationModule,
+    chatLookup: transferChatLookup,
+    ...(options.sshRunner !== undefined || options.sshRunnerPort !== undefined
+      ? { sshRunner: options.sshRunner ?? options.sshRunnerPort }
+      : {})
+  });
+
   installCliShim(dataDir);
   writeDaemonInfo(dataDir, {
     baseUrl: runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
@@ -552,7 +791,9 @@ export async function createSideraComposition(
     taskSpace: taskSpaceModule,
     shares: sharesModule,
     workspaceDrawer: workspaceDrawerModule,
-    workspaceTerminal: workspaceTerminalModule
+    workspaceTerminal: workspaceTerminalModule,
+    federation: federationModule,
+    peerTransfer: peerTransferModule
   };
 
   let disposePromise: Promise<void> | null = null;
@@ -576,6 +817,16 @@ export async function createSideraComposition(
     dispose(): Promise<void> {
       if (disposePromise !== null) return disposePromise;
       disposePromise = (async () => {
+        try {
+          modules.peerTransfer.dispose();
+        } catch {
+          // Best-effort transfer job cleanup.
+        }
+        try {
+          modules.federation.dispose();
+        } catch {
+          // Best-effort federation tunnel cleanup.
+        }
         try {
           modules.runtimes.dispose();
         } catch {

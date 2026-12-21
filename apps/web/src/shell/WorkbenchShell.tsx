@@ -10,12 +10,15 @@ import {
   MessagesSquare,
   Monitor,
   Moon,
+  Network,
   Palette,
   Smartphone,
   Sun,
   X
 } from 'lucide-react';
 import { apiFetch, apiRequest, errorMessage } from '../shared/api';
+import { FederationProvider } from '../shared/federation/FederationContext';
+import { TransferDock } from '../shared/peer-transfer/TransferDock';
 import { ContextMenuHost } from '../shared/context-menu';
 import {
   clampPaneSize,
@@ -39,6 +42,7 @@ import {
 } from '../shared/ui';
 import { ChatsPanel } from '../panels/chats';
 import { ConnectionsPanel } from '../panels/connections';
+import { PeerMachineModal } from '../panels/federation';
 import { RemoteAccessModal, RemoteClaimScreen } from '../panels/remote-access';
 import { RolesPanel } from '../panels/roles';
 import { RuntimesPanel } from '../panels/runtimes';
@@ -124,6 +128,7 @@ export function WorkbenchShell(): React.ReactElement {
     readStored<ReadingWidth>('sidera.reading-width', 'standard', ['standard', 'wide', 'full'])
   );
   const [remoteModalOpen, setRemoteModalOpen] = React.useState(false);
+  const [federationModalOpen, setFederationModalOpen] = React.useState(false);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [commandQuery, setCommandQuery] = React.useState('');
   const [commandIndex, setCommandIndex] = React.useState(0);
@@ -608,6 +613,7 @@ export function WorkbenchShell(): React.ReactElement {
   };
 
   return (
+    <FederationProvider>
     <WorkbenchContext.Provider value={contextValue}>
       <div
         className={`workbench width-${readingWidth} ${
@@ -640,6 +646,16 @@ export function WorkbenchShell(): React.ReactElement {
             ))}
           </div>
           <div className="rail-bottom">
+            <button
+              type="button"
+              className={`rail-btn ${federationModalOpen ? 'active' : ''}`}
+              aria-label="多机互联"
+              title="多机互联 · 添加另一台机器"
+              onClick={() => setFederationModalOpen(true)}
+            >
+              <Network size={18} aria-hidden="true" />
+              <span className="rail-label">多机互联</span>
+            </button>
             <button
               type="button"
               className="rail-btn"
@@ -776,6 +792,12 @@ export function WorkbenchShell(): React.ReactElement {
           />
         ) : null}
 
+        <PeerMachineModal
+          open={federationModalOpen}
+          authMode={status.authMode}
+          onClose={() => setFederationModalOpen(false)}
+        />
+
         <Modal
           open={commandOpen}
           title="命令面板"
@@ -850,11 +872,13 @@ export function WorkbenchShell(): React.ReactElement {
           </div>
         </Modal>
 
+        <TransferDock />
         <NoticeHost />
         <ConfirmHost />
         <ContextMenuHost />
       </div>
     </WorkbenchContext.Provider>
+    </FederationProvider>
   );
 }
 

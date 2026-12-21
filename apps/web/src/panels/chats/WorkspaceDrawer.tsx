@@ -12,8 +12,10 @@ import {
   WrapText,
   X
 } from 'lucide-react';
-import { apiFetch, apiRequest, errorMessage } from '../../shared/api';
+import { ApiError, apiFetch, apiRequest, errorMessage } from '../../shared/api';
 import { openContextMenu } from '../../shared/context-menu';
+import { useFederation } from '../../shared/federation/FederationContext';
+import { downloadWorkspacePath, uploadWorkspaceFile } from '../../shared/peer-transfer/uploads';
 import {
   detectLanguage,
   highlightCode,
@@ -30,7 +32,7 @@ import type {
   WorkspaceTreeEntry,
   WorkspaceTreeResponse
 } from '../../shared/types';
-import { Spinner, Tabs, notice } from '../../shared/ui';
+import { Modal, Spinner, Tabs, askConfirm, notice } from '../../shared/ui';
 import { DiffBlock, SplitDiffBlock, parseDiffCounts } from './WorkspaceDiffViews';
 import { WorkspaceFilePreview } from './WorkspaceFilePreview';
 import { WorkspaceTreeView } from './WorkspaceTreeView';
@@ -48,6 +50,7 @@ export interface WorkspaceDrawerProps {
   readonly authMode: AuthMode;
   readonly cwd: string | null;
   readonly focusRequest?: WorkspaceFileFocusRequest | null;
+  readonly chatId?: string | null;
   readonly onClose: () => void;
   readonly onQuoteFile: (path: string, lines?: string) => void;
   readonly onGitStats?: (
@@ -59,7 +62,17 @@ export interface WorkspaceDrawerProps {
 
 
 export function WorkspaceDrawer(props: WorkspaceDrawerProps): React.ReactElement | null {
+  const federation = useFederation();
   const [tab, setTab] = React.useState<'tree' | 'file' | 'git'>('tree');
+  const uploadInputRef = React.useRef<HTMLInputElement | null>(null);
+  const pendingUploadDirRef = React.useRef('');
+  const [uploadingFiles, setUploadingFiles] = React.useState<number>(0);
+  const [transferTarget, setTransferTarget] = React.useState<{
+    readonly path: string;
+    readonly kind: 'file' | 'dir';
+    readonly name: string;
+  } | null>(null);
+  const [transferBusy, setTransferBusy] = React.useState<string | null>(null);
   const [treePath, setTreePath] = React.useState('');
   const [treeEntries, setTreeEntries] = React.useState<WorkspaceTreeEntry[]>([]);
   const [treeLoading, setTreeLoading] = React.useState(false);
@@ -209,6 +222,85 @@ export function WorkspaceDrawer(props: WorkspaceDrawerProps): React.ReactElement
 
   if (!props.open) return null;
 
+  const remoteMachines = federation.machines.filter((machine) => !machine.isSelf);
+  const hasRemoteMachines = federation.isFederated && remoteMachines.length > 0;
+
+  const requestUploadToDir = (dirPath: string): void => {
+    if (!props.chatId) {
+      notice('请先打开一个已绑定工作区的对话再上传文件', 'warn');
+      return;
+    }
+    pendingUploadDirRef.current = dirPath;
+    uploadInputRef.current?.click();
+  };
+
+  const handleWorkspaceFiles = async (files: readonly File[]): Promise<void> => {
+    if (!props.chatId || files.length === 0) return;
+    const targetDir = pendingUploadDirRef.current;
+    setUploadingFiles((count) => count + files.length);
+    try {
+      for (const file of files) {
+        await uploadWorkspaceFile({ chatId: props.chatId, file, targetDir });
+        notice(`已上传 ${file.name} 到 ${targetDir || '工作区根目录'}`, 'ok');
+      }
+      await loadTree(targetDir || treePath);
+    } catch (err) {
+      notice(errorMessage(err), 'bad');
+    } finally {
+      setUploadingFiles((count) => Math.max(0, count - files.length));
+      pendingUploadDirRef.current = '';
+    }
+  };
+
+  const downloadPath = (relativePath: string): void => {
+    if (!props.chatId) {
+      notice('请先打开一个已绑定工作区的对话再下载', 'warn');
+      return;
+    }
+    const name = relativePath.split('/').pop() || 'download';
+    downloadWorkspacePath(props.chatId, relativePath, name);
+  };
+
+  const sendToMachine = async (
+    machineId: string,
+    confirmRelayOver20Mb: boolean
+  ): Promise<void> => {
+    if (!props.chatId || !transferTarget) return;
+    setTransferBusy(machineId);
+    const parentDir = transferTarget.path.includes('/')
+      ? transferTarget.path.slice(0, transferTarget.path.lastIndexOf('/'))
+      : '';
+    try {
+      await apiRequest('POST', '/api/peer-transfer/transfers', {
+        targetMachineId: machineId,
+        sourceChatId: props.chatId,
+        sourcePath: transferTarget.path,
+        targetScope: 'workspace_relative',
+        targetDir: parentDir,
+        ...(confirmRelayOver20Mb ? { confirmRelayOver20Mb: true } : {})
+      });
+      notice('已提交跨机发送任务，可在右下角传输坞查看进度', 'ok');
+      setTransferTarget(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'relay_traffic_confirmation_required') {
+        const confirmed = await askConfirm({
+          title: '跨机中继流量确认',
+          message: `「${transferTarget.name}」超过 20 MiB 且当前无直连通道，将经中继发送；确认继续吗？`,
+          confirmLabel: '确认发送'
+        });
+        if (confirmed) {
+          await sendToMachine(machineId, true);
+          return;
+        }
+        notice('已保留在本地，未发送', 'info');
+        return;
+      }
+      notice(errorMessage(err), 'bad');
+    } finally {
+      setTransferBusy(null);
+    }
+  };
+
   const preferredApp =
     localApps.find((app) => app.id === preferredAppId) ??
     localApps.find((app) => app.kind === 'editor') ??
@@ -256,6 +348,15 @@ export function WorkspaceDrawer(props: WorkspaceDrawerProps): React.ReactElement
           ) : null}
           <button
             type="button"
+            className="btn ghost sm"
+            title="上传任意格式文件到当前目录"
+            disabled={!props.chatId || uploadingFiles > 0}
+            onClick={() => requestUploadToDir(treePath)}
+          >
+            {uploadingFiles > 0 ? '上传中…' : '上传文件'}
+          </button>
+          <button
+            type="button"
             className="icon-btn"
             aria-label="关闭文件抽屉"
             onClick={props.onClose}
@@ -264,6 +365,18 @@ export function WorkspaceDrawer(props: WorkspaceDrawerProps): React.ReactElement
           </button>
         </div>
       </div>
+      <input
+        ref={uploadInputRef}
+        type="file"
+        multiple
+        aria-label="上传工作区文件"
+        style={{ display: 'none' }}
+        onChange={(event) => {
+          const files = event.target.files ? Array.from(event.target.files) : [];
+          event.target.value = '';
+          void handleWorkspaceFiles(files);
+        }}
+      />
       <div className="drawer-body">
         <Tabs
           ariaLabel="工作区抽屉标签"
@@ -293,6 +406,12 @@ export function WorkspaceDrawer(props: WorkspaceDrawerProps): React.ReactElement
             onLoadTree={loadTree}
             onPreviewFile={(pathValue) => void previewFile(pathValue, null)}
             onQuoteFile={props.onQuoteFile}
+            onDownloadPath={(pathValue) => downloadPath(pathValue)}
+            onSendToMachine={(pathValue, kind, name) =>
+              setTransferTarget({ path: pathValue, kind, name })
+            }
+            onUploadToDir={(pathValue) => requestUploadToDir(pathValue)}
+            hasRemoteMachines={hasRemoteMachines}
           />
         ) : null}
         {tab === 'file' ? (
@@ -302,6 +421,24 @@ export function WorkspaceDrawer(props: WorkspaceDrawerProps): React.ReactElement
               highlightRange={highlightRange}
               onClose={() => setFilePreview(null)}
               onQuoteFile={props.onQuoteFile}
+              onUpload={(pathValue) =>
+                requestUploadToDir(
+                  pathValue.includes('/')
+                    ? pathValue.slice(0, pathValue.lastIndexOf('/'))
+                    : ''
+                )
+              }
+              onDownload={(pathValue) => downloadPath(pathValue)}
+              {...(hasRemoteMachines
+                ? {
+                    onSendToMachine: (pathValue: string) =>
+                      setTransferTarget({
+                        path: pathValue,
+                        kind: 'file',
+                        name: pathValue.split('/').pop() ?? pathValue
+                      })
+                  }
+                : {})}
             />
           ) : (
             <span className="small muted">在文件树中选择文件以高亮预览。</span>
@@ -387,6 +524,39 @@ export function WorkspaceDrawer(props: WorkspaceDrawerProps): React.ReactElement
           </>
         ) : null}
       </div>
+      <Modal
+        open={transferTarget !== null}
+        title="发送到其他机器"
+        width={520}
+        onClose={() => setTransferTarget(null)}
+        footer={
+          <button type="button" className="btn ghost" onClick={() => setTransferTarget(null)}>
+            取消
+          </button>
+        }
+      >
+        <div className="col">
+          <span className="small muted">
+            将「{transferTarget?.name}」单遍流式发送到目标机器；若无直连且超过 20 MiB 会先确认中继流量。
+          </span>
+          {remoteMachines.length === 0 ? (
+            <span className="small muted">尚未连接其他机器，请先在左下角「多机互联」中添加机器。</span>
+          ) : (
+            remoteMachines.map((machine) => (
+              <button
+                key={machine.machineId}
+                type="button"
+                className="btn subtle"
+                disabled={!machine.online || transferBusy !== null}
+                onClick={() => void sendToMachine(machine.machineId, false)}
+              >
+                {transferBusy === machine.machineId ? '正在提交…' : `发送到 ${machine.alias ?? machine.label}`}
+                {machine.online ? '' : '（离线）'}
+              </button>
+            ))
+          )}
+        </div>
+      </Modal>
     </aside>
   );
 }

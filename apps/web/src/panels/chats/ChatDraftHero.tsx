@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Folder, Plus, Send, Sparkles } from 'lucide-react';
 import { shortPath } from '../../shared/format';
 import { DirectoryPicker } from '../../shared/directory-picker';
+import { TargetMachinePicker } from '../../shared/federation/TargetMachinePicker';
 import type {
   AgentProfile,
   AuthMode,
@@ -30,6 +31,8 @@ export interface ChatDraftHeroProps {
   readonly onSend: () => Promise<void> | void;
   readonly permissionMode: ComposerPermissionMode;
   readonly onPermissionModeChange: (mode: ComposerPermissionMode) => void;
+  readonly targetMachineId?: string | null;
+  readonly onTargetMachineChange?: (machineId: string | null) => void;
 }
 
 function deriveDraftRuntimeOptions(
@@ -156,6 +159,12 @@ export function ChatDraftHero(props: ChatDraftHeroProps): React.ReactElement {
             onChange={props.onPermissionModeChange}
           />
         </div>
+        {props.onTargetMachineChange ? (
+          <TargetMachinePicker
+            value={props.targetMachineId ?? null}
+            onChange={props.onTargetMachineChange}
+          />
+        ) : null}
 
         <div className="chat-draft-composer">
           <textarea

@@ -15,11 +15,13 @@ export interface RuntimesShelfProps {
   readonly updateResult: RuntimeCheckUpdatesResponse | null;
   readonly onSelect: (runtimeId: string) => void;
   readonly onProbeAll: () => void;
+  readonly machineScope?: React.ReactNode;
 }
 
 export function RuntimesShelf(props: RuntimesShelfProps): React.ReactElement {
   return (
     <aside className="panel-shelf">
+      {props.machineScope}
       <div className="shelf-head">
         <div className="shelf-title-row">
           <h1>运行时</h1>

@@ -21,11 +21,13 @@ export interface ConnectionsShelfProps {
   readonly onOpenDiscovery: () => void;
   readonly onComposeSecret: () => void;
   readonly onSelectSecret: (key: string) => void;
+  readonly machineScope?: React.ReactNode;
 }
 
 export function ConnectionsShelf(props: ConnectionsShelfProps): React.ReactElement {
   return (
     <aside className="panel-shelf">
+      {props.machineScope}
       <div className="shelf-head">
         <div className="shelf-title-row">
           <h1>连接与凭据</h1>

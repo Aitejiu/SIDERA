@@ -38,7 +38,7 @@ export function useChatPanelActions(
     });
     if (!confirmed) return;
     try {
-      await apiRequest('DELETE', `/api/chats/${encodeURIComponent(chat.id)}`);
+      await apiRequest('DELETE', selection.chatApiPath(chat.id));
       selection.setChats((previous) => previous.filter((entry) => entry.id !== chat.id));
       if (selection.selectedId === chat.id) {
         selection.selectedIdRef.current = null;
@@ -57,7 +57,7 @@ export function useChatPanelActions(
     try {
       const response = await apiRequest<{ readonly accepted: boolean; readonly reason?: string }>(
         'POST',
-        `/api/chats/${encodeURIComponent(chat.id)}/interrupt`,
+        selection.chatApiPath(chat.id, '/interrupt'),
         {}
       );
       notice(
@@ -89,12 +89,37 @@ export function useChatPanelActions(
       if (ui.draftModel.trim().length > 0) payload.model = ui.draftModel.trim();
       payload.permissionMode =
         ui.draftPermissionMode === 'inherit' ? null : ui.draftPermissionMode;
-      const created = await apiRequest<ChatCreateResponse>('POST', '/api/chats', payload);
+      const targetMachineId = ui.draftTargetMachineId;
+      const targetMachine = targetMachineId
+        ? selection.federation.machines.find((machine) => machine.machineId === targetMachineId) ??
+          null
+        : null;
+      const remoteMachineId =
+        targetMachine && !targetMachine.isSelf ? targetMachine.machineId : null;
+      const createPrefix = remoteMachineId
+        ? `/api/m/${encodeURIComponent(remoteMachineId)}`
+        : '';
+      const created = await apiRequest<ChatCreateResponse>('POST', `${createPrefix}/api/chats`, payload);
       const chatId = created.chat.id;
-      await apiRequest('POST', `/api/chats/${encodeURIComponent(chatId)}/messages`, {
+      const chatWithMachine: ChatSummary = {
+        ...created.chat,
+        ...(remoteMachineId
+          ? {
+              machineId: remoteMachineId,
+              machineLabel: targetMachine?.alias ?? targetMachine?.label ?? remoteMachineId
+            }
+          : selection.federation.status
+            ? {
+                machineId: selection.federation.status.selfMachineId,
+                machineLabel: selection.federation.status.selfLabel
+              }
+            : {})
+      };
+      selection.rememberChatMachine(chatId, chatWithMachine.machineId ?? null);
+      await apiRequest('POST', selection.chatApiPath(chatId, '/messages'), {
         text: firstMessage
       });
-      selection.setChats((previous) => [...previous, created.chat]);
+      selection.setChats((previous) => [...previous.filter((chat) => chat.id !== chatId), chatWithMachine]);
       ui.setDraftText('');
       ui.setDraftMode(false);
       ui.setAttachments([]);
@@ -135,7 +160,7 @@ export function useChatPanelActions(
       if (effort !== undefined && effort.trim().length > 0) payload.effort = effort.trim();
       const response = await apiRequest<SwitchRuntimeResponse>(
         'POST',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/switch-runtime`,
+        selection.chatApiPath(selection.selectedId, '/switch-runtime'),
         payload
       );
       selection.setHandoffPill(response.handoffNotice.message);
@@ -169,7 +194,7 @@ export function useChatPanelActions(
     try {
       const response = await apiRequest<SwitchRuntimeResponse>(
         'POST',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/switch-runtime`,
+        selection.chatApiPath(selection.selectedId, '/switch-runtime'),
         { runtimeId, resetDefaults: true }
       );
       selection.setDetail((previous) =>
@@ -199,7 +224,7 @@ export function useChatPanelActions(
     try {
       const response = await apiRequest<CompactionResponse>(
         'POST',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/compact`,
+        selection.chatApiPath(selection.selectedId, '/compact'),
         {}
       );
       notice(
@@ -222,7 +247,7 @@ export function useChatPanelActions(
   ): Promise<void> => {
     if (!selection.selectedId) return;
     const outgoing = (effectiveText ?? ui.text).trim();
-    if (outgoing.length === 0 || ui.sendBusy) return;
+    if ((outgoing.length === 0 && ui.uploadedFiles.length === 0) || ui.sendBusy) return;
     ui.setSendBusy(true);
     try {
       if (outgoing.startsWith('!')) {
@@ -234,7 +259,7 @@ export function useChatPanelActions(
         const response = await apiRequest<{
           readonly record: ShellRecordDto;
           readonly chat?: ChatSummary;
-        }>('POST', `/api/chats/${encodeURIComponent(selection.selectedId)}/shell`, { command });
+        }>('POST', selection.chatApiPath(selection.selectedId, '/shell'), { command });
         if (response.record) {
           ui.setShellRecords((previous) => [...previous, response.record]);
         }
@@ -246,21 +271,24 @@ export function useChatPanelActions(
         }
         ui.setText('');
         ui.setAttachments([]);
+        ui.setUploadedFiles([]);
         notice(`本地 Shell 执行完成（退出码 ${response.record?.exitCode ?? '未知'}）`, 'ok');
         return;
       }
       const payload: Record<string, unknown> = { text: outgoing };
       if (ui.attachments.length > 0) payload.attachments = ui.attachments;
+      if (ui.uploadedFiles.length > 0) payload.uploadedFiles = ui.uploadedFiles;
       if (selection.detail?.running && deliveryMode !== 'send') {
         payload.deliveryMode = deliveryMode;
       }
       const response = await apiRequest<Record<string, unknown>>(
         'POST',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/messages`,
+        selection.chatApiPath(selection.selectedId, '/messages'),
         payload
       );
       ui.setText('');
       ui.setAttachments([]);
+      ui.setUploadedFiles([]);
       if (response.mode === 'started' || response.mode === 'queued') {
         selection.setDetail((previous) => (previous ? { ...previous, running: true } : previous));
       }
@@ -280,7 +308,7 @@ export function useChatPanelActions(
     try {
       await apiRequest(
         'PATCH',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/queue/${encodeURIComponent(queueId)}`,
+        selection.chatApiPath(selection.selectedId, `/queue/${encodeURIComponent(queueId)}`),
         { text: nextText }
       );
       notice('已更新排队消息', 'ok');
@@ -298,7 +326,7 @@ export function useChatPanelActions(
     try {
       const response = await apiRequest<Record<string, unknown>>(
         'POST',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/queue/${encodeURIComponent(queueId)}/steer`,
+        selection.chatApiPath(selection.selectedId, `/queue/${encodeURIComponent(queueId)}/steer`),
         {}
       );
       notice(
@@ -321,7 +349,7 @@ export function useChatPanelActions(
     try {
       await apiRequest(
         'DELETE',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/queue/${encodeURIComponent(queueId)}`
+        selection.chatApiPath(selection.selectedId, `/queue/${encodeURIComponent(queueId)}`)
       );
       notice('已撤回排队消息', 'ok');
       await selection.loadDetail(selection.selectedId);
@@ -337,7 +365,7 @@ export function useChatPanelActions(
     try {
       const result = await apiRequest<ChatSideQuestionResponse>(
         'POST',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/side-question`,
+        selection.chatApiPath(selection.selectedId, '/side-question'),
         { question }
       );
       ui.setSideQuestions((previous) => [
@@ -361,7 +389,7 @@ export function useChatPanelActions(
     try {
       await apiRequest(
         'POST',
-        `/api/chats/${encodeURIComponent(selection.selectedId)}/ask-user/${encodeURIComponent(request.requestId)}`,
+        selection.chatApiPath(selection.selectedId, `/ask-user/${encodeURIComponent(request.requestId)}`),
         { answers }
       );
       notice('已提交回答，继续执行回合', 'ok');

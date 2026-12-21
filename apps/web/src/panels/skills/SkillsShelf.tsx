@@ -2,6 +2,7 @@ import * as React from 'react';
 import { ArrowUpCircle, Blocks, Plus, RefreshCw, ScanLine, Users } from 'lucide-react';
 import type { SkillEntry, SkillUpdateItem } from '../../shared/types';
 import { EmptyState, SearchBox, Spinner } from '../../shared/ui';
+import { AssetInstanceBar } from '../../shared/federation/AssetInstanceBar';
 import { sourceLabel } from './skillHelpers';
 
 export interface SkillsShelfProps {
@@ -128,6 +129,7 @@ export function SkillsShelf(props: SkillsShelfProps): React.ReactElement {
                       <span className="chip">{sourceLabel(skill.source)}</span>
                       {update?.updateAvailable ? <span className="chip accent">有更新</span> : null}
                     </span>
+                    <AssetInstanceBar kind="skill" id={skill.slug} compact />
                     <span className="small muted mono truncate">{skill.slug}</span>
                     <span className="small muted truncate">{skill.description}</span>
                   </span>

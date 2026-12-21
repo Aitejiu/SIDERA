@@ -37,6 +37,7 @@ export interface SkillDetailPaneProps {
   readonly onDescriptionChange: (value: string) => void;
   readonly onEditorTabChange: (tab: 'edit' | 'preview') => void;
   readonly onToggleProfile: (profileId: string) => void;
+  readonly federationBar?: React.ReactNode;
 }
 
 export function SkillDetailPane(props: SkillDetailPaneProps): React.ReactElement {
@@ -68,6 +69,7 @@ export function SkillDetailPane(props: SkillDetailPaneProps): React.ReactElement
             </div>
           </div>
           <div className="detail-actions">
+            {props.federationBar}
             {props.hasSelection ? (
               <button type="button" className="btn danger" onClick={props.onDelete}>
                 <Trash2 size={14} aria-hidden="true" />
