@@ -86,6 +86,7 @@ export function createRuntimeUpdateJobManager(options: {
   readonly runtimeEngine: RuntimeEngine;
   readonly dataDir: string;
   readonly refreshProbe: (runtimeId: string) => Promise<unknown>;
+  readonly onJobChanged?: (job: RuntimeUpdateJob) => void;
 }): RuntimeUpdateJobManager {
   const filePath = path.join(path.resolve(options.dataDir), 'l4', 'runtime-update-jobs.json');
   const jobs = loadJobs(filePath);
@@ -102,6 +103,11 @@ export function createRuntimeUpdateJobManager(options: {
     else jobs.push(next);
     if (jobs.length > 200) jobs.splice(0, jobs.length - 200);
     save();
+    try {
+      options.onJobChanged?.({ ...next });
+    } catch {
+      // Observer failures must not affect job persistence.
+    }
   };
 
   const processJob = async (jobId: string): Promise<void> => {

@@ -379,10 +379,33 @@ export function isFederationHostActionPath(apiPath: string, method?: string): bo
   if (/^\/api\/federation\/machines(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/federation\/catalog\/distribute(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/peer-transfer\/join(?:\/|$)/.test(pathname)) return true;
+  if (/^\/api\/runtimes\/?$/.test(pathname) && matches('POST')) return true;
   if (
     /^\/api\/runtimes\/[^/]+\/binary-path\/?$/.test(pathname) &&
     matches('PUT')
   ) {
+    return true;
+  }
+  if (/^\/api\/runtimes\/[^/]+\/update\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/runtimes\/updates\/batch\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/skills\/import-host\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/skills\/import-directory\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/mcp\/import-host\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/credentials\/?$/.test(pathname) && matches('POST')) return true;
+  if (/^\/api\/credentials\/[^/]+\/secret\/?$/.test(pathname) && matches('PUT')) {
+    return true;
+  }
+  if (/^\/api\/credentials\/[^/]+\/revoke\/?$/.test(pathname) && matches('POST')) {
     return true;
   }
   if (/^\/api\/runtimes\/update-jobs\/?$/.test(pathname) && matches('POST')) {

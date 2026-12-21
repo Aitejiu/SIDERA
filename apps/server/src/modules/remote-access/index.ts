@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
+import { isUiClientRequest, wrapUiData } from '../../shared/ui-events.js';
 import {
   badRequest,
   forbidden,
@@ -56,6 +57,9 @@ export interface RemoteAccessModule {
 export interface RemoteAccessModuleOptions {
   readonly dataDir: string;
   readonly networkInterfacesProvider?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  readonly getMachineId?: () => string;
+  readonly getListenPort?: () => number;
+  readonly getListenHost?: () => string;
 }
 
 interface PersistedPairing {
@@ -391,6 +395,33 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
 
   const contextOf = (request: FastifyRequest): RequestAccessContext =>
     request.accessContext ?? classifyRequest(request);
+  const buildUiStatus = (context: RequestAccessContext): Record<string, unknown> => {
+    const now = Date.now();
+    const activeDevices = state.devices.filter((device) => isDeviceActive(device, now));
+    const listenPort = options.getListenPort?.() ?? 4520;
+    const listenHost = options.getListenHost?.() ?? '127.0.0.1';
+    return wrapUiData({
+      authenticated: context.authMode !== 'unauthenticated',
+      authMode: context.authMode === 'remote_device' ? 'paired_device' : context.authMode,
+      remoteEnabled: state.settings.remoteEnabled,
+      machineId: options.getMachineId?.() ?? '',
+      machineLabel: state.settings.machineLabel,
+      keepAwakeEnabled: false,
+      keepAwakeActive: false,
+      keepAwakeSupported: false,
+      currentDeviceId: context.deviceId ?? null,
+      listenHost,
+      listenPort,
+      addresses: discoverAddresses().map((address) => ({
+        kind: address.kind,
+        interface: address.label,
+        address: address.host,
+        url: `http://${address.host}:${listenPort}`,
+        recommended: address.kind === 'tailscale'
+      })),
+      pairedDevicesCount: activeDevices.length
+    });
+  };
 
   const requireRateLimit = (ip: string): void => {
     const now = Date.now();
@@ -425,7 +456,7 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
     register(app: FastifyInstance): void {
       app.get('/api/remote/status', async (request) => {
         const context = contextOf(request);
-        return buildStatus(context);
+        return isUiClientRequest(request) ? buildUiStatus(context) : buildStatus(context);
       });
 
       app.patch('/api/remote/settings', async (request) => {
@@ -452,7 +483,8 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
               : state.settings.machineLabel
         };
         persist();
-        return buildStatus(classifyRequest(request));
+        const context = classifyRequest(request);
+        return isUiClientRequest(request) ? buildUiStatus(context) : buildStatus(context);
       });
 
       app.post('/api/remote/pairings', async (request, reply) => {
@@ -495,6 +527,19 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
           failedAttempts: 0
         });
         persist();
+        if (isUiClientRequest(request)) {
+          reply.code(201).send(
+            wrapUiData({
+              pairingId,
+              pairingToken: token,
+              pairingCode: code,
+              expiresAt,
+              ttlSeconds,
+              remoteEnabled: state.settings.remoteEnabled
+            })
+          );
+          return;
+        }
         reply.code(201).send({ pairingId, token, code, expiresAt });
       });
 
@@ -507,14 +552,23 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
           throw forbidden('Remote access is disabled', 'remote_access_disabled');
         }
 
+        const rawToken =
+          typeof body.pairingToken === 'string'
+            ? body.pairingToken
+            : typeof body.token === 'string'
+              ? body.token
+              : undefined;
         const token =
-          typeof body.token === 'string' && body.token.trim().length > 0
-            ? body.token.trim()
-            : undefined;
-        const code =
-          typeof body.code === 'string' && body.code.trim().length > 0
-            ? body.code.trim().toUpperCase()
-            : undefined;
+          rawToken !== undefined && rawToken.trim().length > 0 ? rawToken.trim() : undefined;
+        const rawCode =
+          typeof body.pairingCode === 'string'
+            ? body.pairingCode
+            : typeof body.code === 'string'
+              ? body.code
+              : undefined;
+        const normalizedCode =
+          rawCode !== undefined ? rawCode.replace(/[\s-]+/g, '').toUpperCase() : '';
+        const code = normalizedCode.length > 0 ? normalizedCode : undefined;
         if (!token && !code) {
           throw badRequest('Provide a pairing token or 6-character code');
         }
@@ -607,11 +661,41 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
           'Set-Cookie',
           `${SESSION_COOKIE}=${rawSessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure}`
         );
+        const expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
+        if (isUiClientRequest(request)) {
+          reply.code(200).send(
+            wrapUiData({
+              deviceId,
+              label,
+              expiresAt,
+              machineId: options.getMachineId?.() ?? '',
+              machineLabel: state.settings.machineLabel
+            })
+          );
+          return;
+        }
         reply.code(200).send({
           deviceId,
           label,
-          expiresAt: new Date(now + SESSION_TTL_MS).toISOString()
+          expiresAt
         });
+      });
+
+      app.get('/api/remote/devices', async (request) => {
+        const context = contextOf(request);
+        const now = Date.now();
+        const items = state.devices
+          .filter((device) => isDeviceActive(device, now))
+          .map((device) => ({
+            deviceId: device.deviceId,
+            label: device.label,
+            userAgentSummary: device.userAgentSummary,
+            createdAt: device.createdAt,
+            lastSeenAt: device.lastSeenAt,
+            expiresAt: new Date(Date.parse(device.createdAt) + SESSION_TTL_MS).toISOString(),
+            current: device.deviceId === context.deviceId
+          }));
+        return wrapUiData({ items });
       });
 
       app.delete('/api/remote/devices/:deviceId', async (request) => {
@@ -624,7 +708,9 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
           device.revokedAt = new Date().toISOString();
           persist();
         }
-        return { revoked: true, deviceId };
+        return isUiClientRequest(request)
+          ? wrapUiData({ revoked: true, deviceId })
+          : { revoked: true, deviceId };
       });
 
       app.post('/api/remote/logout', async (request, reply) => {
@@ -641,7 +727,7 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
           'Set-Cookie',
           `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${secure}`
         );
-        return { ok: true };
+        return isUiClientRequest(request) ? wrapUiData({ ok: true }) : { ok: true };
       });
     },
 

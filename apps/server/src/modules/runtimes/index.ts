@@ -16,6 +16,8 @@ import type {
   HostUsageScannerPort,
   SideraUsageReaderPort
 } from '../../shared/usage-ports.js';
+import { getRuntimeBrand, listRuntimeBrands } from '../../shared/runtime-brands.js';
+import { isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import {
   createRuntimeUpdateJobManager,
   type RuntimeUpdateJob
@@ -35,6 +37,13 @@ export type {
 export interface RuntimeSettingsFile {
   readonly version: 1;
   readonly binaryPaths: Record<string, string>;
+  readonly preferences?: Record<string, string>;
+}
+
+interface RuntimeSettingsState {
+  readonly version: 1;
+  readonly binaryPaths: Record<string, string>;
+  readonly preferences: Record<string, string>;
 }
 
 export interface RuntimeOverviewEntry {
@@ -54,6 +63,7 @@ export interface RuntimesModuleOptions {
   readonly hostUsageScanner?: HostUsageScannerPort;
   readonly hostHomeDir?: string;
   readonly usageCacheTtlMs?: number;
+  readonly uiEvents?: UiEventBus;
 }
 
 export interface RuntimesModule {
@@ -66,6 +76,162 @@ const ANTIGRAVITY_FALLBACK_MODEL: RuntimeModelEntry = {
   id: 'gemini-4-neon',
   label: 'Gemini 4 Neon'
 };
+
+export interface UiRuntimeInstall {
+  readonly runtimeId: string;
+  readonly kind: string;
+  readonly version: string;
+  readonly executablePath: string;
+  readonly installed: boolean;
+  readonly brand: ReturnType<typeof getRuntimeBrand>;
+  readonly capabilities: {
+    readonly version: { readonly status: 'supported' | 'unsupported' };
+    readonly session: { readonly status: 'supported' };
+    readonly execution: { readonly status: 'supported' };
+    readonly resources: { readonly status: 'supported' | 'unsupported' };
+    readonly permissionModes: {
+      readonly status: 'supported';
+      readonly constraints: {
+        readonly defaultMode: 'full-access';
+        readonly supportedModes: readonly string[];
+      };
+    };
+    readonly manualCompaction: { readonly status: 'supported' | 'unsupported' };
+  };
+}
+
+export interface UiUpdateItem {
+  readonly runtimeId: string;
+  readonly kind: string;
+  readonly status:
+    | 'up_to_date'
+    | 'update_available'
+    | 'self_managed'
+    | 'unsupported'
+    | 'check_failed';
+  readonly installedVersion: string;
+  readonly latestVersion: string;
+  readonly updateAvailable: boolean;
+  readonly canOneClickUpdate: boolean;
+  readonly strategyLabel: string;
+  readonly displayCommand: string;
+  readonly checkedAt: string;
+  readonly reason: string;
+}
+
+export interface UiUpdateJob {
+  readonly jobId: string;
+  readonly runtimeId: string;
+  readonly kind: string;
+  readonly status: RuntimeUpdateJob['status'];
+  readonly previousVersion: string;
+  readonly currentVersion: string;
+  readonly targetVersion: string;
+  readonly strategyLabel: string;
+  readonly displayCommand: string;
+  readonly outputSummary: string;
+  readonly errorMessage: string;
+  readonly queuedAt: string;
+  readonly migratedRuntimeConfigIds: readonly string[];
+  readonly preferenceMigrated: boolean;
+}
+
+export function buildUiRuntimeInstall(entry: RuntimeOverviewEntry): UiRuntimeInstall {
+  const descriptor = entry.descriptor as unknown as RuntimeDescriptor & {
+    readonly label?: string;
+    readonly supportsSkillMount?: boolean;
+    readonly supportsMcpMount?: boolean;
+    readonly supportsReadOnlyMode?: boolean;
+    readonly supportsOsSandboxReadOnlyFallback?: boolean;
+    readonly supportsManualCompaction?: boolean;
+  };
+  const capabilities = entry.probe?.capabilities;
+  const hasResourceFlags =
+    typeof descriptor.supportsSkillMount === 'boolean' ||
+    typeof descriptor.supportsMcpMount === 'boolean';
+  const supportsResources = hasResourceFlags
+    ? descriptor.supportsSkillMount === true || descriptor.supportsMcpMount === true
+    : capabilities !== undefined;
+  const hasPermissionFlags =
+    typeof descriptor.supportsReadOnlyMode === 'boolean' ||
+    typeof descriptor.supportsOsSandboxReadOnlyFallback === 'boolean';
+  const supportsPlan = hasPermissionFlags
+    ? descriptor.supportsReadOnlyMode === true ||
+      descriptor.supportsOsSandboxReadOnlyFallback === true
+    : capabilities?.supportsNativeReadOnly === true ||
+      capabilities?.supportsSandboxReadOnlyFallback === true;
+  const supportsManualCompaction =
+    typeof descriptor.supportsManualCompaction === 'boolean'
+      ? descriptor.supportsManualCompaction
+      : capabilities?.manualCompaction === true;
+  return {
+    runtimeId: entry.id,
+    kind: entry.id,
+    version: entry.probe?.version || '0.0.0',
+    executablePath:
+      entry.binaryPath ||
+      entry.probe?.binaryPath ||
+      entry.descriptor.binaryNames?.[0] ||
+      entry.id,
+    installed: Boolean(entry.probe?.installed || entry.binaryPath),
+    brand: getRuntimeBrand(entry.id, descriptor.brand?.name || descriptor.label || entry.id),
+    capabilities: {
+      version: { status: entry.probe?.version ? 'supported' : 'unsupported' },
+      session: { status: 'supported' },
+      execution: { status: 'supported' },
+      resources: { status: supportsResources ? 'supported' : 'unsupported' },
+      permissionModes: {
+        status: 'supported',
+        constraints: {
+          defaultMode: 'full-access',
+          supportedModes: supportsPlan
+            ? ['full-access', 'plan', 'inherit']
+            : ['full-access', 'inherit']
+        }
+      },
+      manualCompaction: {
+        status: supportsManualCompaction ? 'supported' : 'unsupported'
+      }
+    }
+  };
+}
+
+function buildUiUpdateJob(job: RuntimeUpdateJob): UiUpdateJob {
+  const raw = job as unknown as Record<string, unknown>;
+  return {
+    jobId: job.id,
+    runtimeId: job.runtimeId,
+    kind: job.runtimeId,
+    status: job.status,
+    previousVersion: job.previousVersion || '',
+    currentVersion: job.installedVersion || '',
+    targetVersion: '',
+    strategyLabel: 'CLI Upgrade',
+    displayCommand: typeof raw.manualCommand === 'string' ? raw.manualCommand : '',
+    outputSummary: job.output || '',
+    errorMessage: job.error || '',
+    queuedAt: job.queuedAt,
+    migratedRuntimeConfigIds: [],
+    preferenceMigrated: false
+  };
+}
+
+function inferProviderId(runtimeId: string): string {
+  switch (runtimeId) {
+    case 'claude':
+      return 'anthropic';
+    case 'codex':
+      return 'openai';
+    case 'antigravity':
+      return 'google';
+    case 'dsh':
+      return 'deepseek';
+    case 'muse':
+      return 'meta';
+    default:
+      return runtimeId;
+  }
+}
 
 function parseUsageAnalyticsQuery(rawQuery: unknown): UsageAnalyticsQuery {
   const query = optionalRecord(rawQuery, 'Query parameters');
@@ -141,7 +307,7 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
   const settingsPath = path.join(l4Dir, 'runtime-settings.json');
   const shimsDir = path.join(l4Dir, 'bin-shims');
 
-  const loadSettings = (): RuntimeSettingsFile => {
+  const loadSettings = (): RuntimeSettingsState => {
     const raw = readJsonFile<Partial<RuntimeSettingsFile> | null>(settingsPath, null);
     const binaryPaths: Record<string, string> = {};
     if (raw && typeof raw === 'object' && raw.binaryPaths && typeof raw.binaryPaths === 'object') {
@@ -151,7 +317,15 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
         }
       }
     }
-    return { version: 1, binaryPaths };
+    const preferences: Record<string, string> = {};
+    if (raw && typeof raw === 'object' && raw.preferences && typeof raw.preferences === 'object') {
+      for (const [kind, value] of Object.entries(raw.preferences)) {
+        if (typeof value === 'string' && value.trim().length > 0) {
+          preferences[kind] = value.trim();
+        }
+      }
+    }
+    return { version: 1, binaryPaths, preferences };
   };
 
   let settings = loadSettings();
@@ -250,7 +424,8 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
   const saveSettings = (): void => {
     writeJsonAtomic0600(settingsPath, {
       version: 1,
-      binaryPaths: settings.binaryPaths
+      binaryPaths: settings.binaryPaths,
+      preferences: settings.preferences
     });
   };
 
@@ -335,6 +510,133 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
   const overviewEntries = (): readonly RuntimeOverviewEntry[] =>
     runtimeEngine.listDescriptors().map(overviewEntry);
 
+  const effectivePreferences = (): Record<string, string> => {
+    const preferences: Record<string, string> = {};
+    for (const descriptor of runtimeEngine.listDescriptors()) {
+      preferences[descriptor.id] = settings.preferences[descriptor.id] ?? descriptor.id;
+    }
+    for (const [kind, runtimeId] of Object.entries(settings.preferences)) {
+      if (!Object.hasOwn(preferences, kind)) preferences[kind] = runtimeId;
+    }
+    return preferences;
+  };
+
+  const buildUiInstalls = (): readonly UiRuntimeInstall[] => {
+    const entries = overviewEntries();
+    const configured = entries.filter(
+      (entry) => entry.probe?.installed === true || entry.binaryPath !== null
+    );
+    return (configured.length > 0 ? configured : entries).map(buildUiRuntimeInstall);
+  };
+
+  const validateExecutablePath = (raw: string): string => {
+    if (raw.includes('\0')) throw badRequest('binaryPath must not contain NUL bytes');
+    const target = path.resolve(raw.trim());
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(target);
+    } catch {
+      throw badRequest(`Binary path does not exist: ${target}`, 'binary_not_found');
+    }
+    if (!stat.isFile()) {
+      throw badRequest('Binary path must point to a regular file', 'binary_not_file');
+    }
+    try {
+      fs.accessSync(target, fs.constants.X_OK);
+    } catch {
+      throw badRequest('Binary path is not executable', 'binary_not_executable');
+    }
+    return target;
+  };
+
+  const checkRuntimeUpdate = async (
+    runtimeId: string
+  ): Promise<{ readonly info: RuntimeUpdateInfo | null; readonly failed: boolean; readonly error?: string }> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const timeoutPromise = new Promise<{ readonly timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), checkUpdateTimeoutMs);
+      });
+      const result = await Promise.race([
+        Promise.resolve()
+          .then(() => runtimeEngine.checkUpdate(runtimeId))
+          .then((info) => ({ timedOut: false as const, info })),
+        timeoutPromise
+      ]);
+      if (result.timedOut) return { info: null, failed: false };
+      return { info: result.info ?? null, failed: false };
+    } catch (error) {
+      return {
+        info: null,
+        failed: true,
+        error: error instanceof Error ? error.message : String(error)
+      };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
+  const buildUiUpdateItem = async (entry: RuntimeOverviewEntry): Promise<UiUpdateItem> => {
+    const checkedAt = new Date().toISOString();
+    const probeVersion = entry.probe?.version;
+    const checked = await checkRuntimeUpdate(entry.id);
+    if (checked.failed) {
+      return {
+        runtimeId: entry.id,
+        kind: entry.id,
+        status: 'check_failed',
+        installedVersion: probeVersion || '0.0.0',
+        latestVersion: '',
+        updateAvailable: false,
+        canOneClickUpdate: false,
+        strategyLabel: 'CLI Upgrade',
+        displayCommand: '',
+        checkedAt,
+        reason: checked.error || 'check_failed'
+      };
+    }
+    const info = checked.info;
+    if (!info) {
+      return {
+        runtimeId: entry.id,
+        kind: entry.id,
+        status: 'unsupported',
+        installedVersion: probeVersion || '0.0.0',
+        latestVersion: probeVersion || '0.0.0',
+        updateAvailable: false,
+        canOneClickUpdate: false,
+        strategyLabel: 'CLI Upgrade',
+        displayCommand: '',
+        checkedAt,
+        reason: ''
+      };
+    }
+    const installedVersion = info.currentVersion || probeVersion || '0.0.0';
+    const latestVersion = info.latestVersion || installedVersion;
+    const updateAvailable = info.updateAvailable === true;
+    const status = info.managedExternally
+      ? 'self_managed'
+      : updateAvailable
+        ? 'update_available'
+        : 'up_to_date';
+    return {
+      runtimeId: entry.id,
+      kind: entry.id,
+      status,
+      installedVersion,
+      latestVersion,
+      updateAvailable,
+      canOneClickUpdate: status === 'update_available',
+      strategyLabel: 'CLI Upgrade',
+      displayCommand: '',
+      checkedAt,
+      reason: info.unavailableReason || ''
+    };
+  };
+
+  let cachedUpdates: { fetchedAtMs: number; items: Record<string, UiUpdateItem> } | null = null;
+  const UPDATE_CACHE_TTL_MS = 60_000;
+
   const hostUsageScanner =
     options.hostUsageScanner ??
     createHostUsageScanner(
@@ -352,7 +654,11 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
   const updateJobs = createRuntimeUpdateJobManager({
     runtimeEngine,
     dataDir,
-    refreshProbe
+    refreshProbe,
+    onJobChanged: () => {
+      cachedUpdates = null;
+      options.uiEvents?.publish('runtimes.updates_changed', {});
+    }
   });
 
   return {
@@ -363,14 +669,209 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
     },
 
     register(app: FastifyInstance): void {
-      app.get('/api/runtimes', async () => {
+      app.get('/api/runtime-brands', async () => wrapUiData(listRuntimeBrands()));
+
+      app.get('/api/runtimes', async (request) => {
         await ensureProbes();
+        if (isUiClientRequest(request)) {
+          return {
+            ok: true,
+            data: buildUiInstalls(),
+            preferences: effectivePreferences(),
+            runtimes: overviewEntries()
+          };
+        }
         return { runtimes: overviewEntries() };
+      });
+
+      app.post('/api/runtimes', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.kind !== 'string' || body.kind.trim().length === 0) {
+          throw badRequest('kind must be a non-empty string');
+        }
+        const descriptor = getDescriptorOrThrow(body.kind.trim());
+        if (typeof body.executablePath !== 'string' || body.executablePath.trim().length === 0) {
+          throw badRequest('executablePath must be a non-empty string');
+        }
+        const target = validateExecutablePath(body.executablePath.trim());
+        applyOverride(descriptor, target);
+        settings = {
+          ...settings,
+          binaryPaths: { ...settings.binaryPaths, [descriptor.id]: target }
+        };
+        saveSettings();
+        await refreshProbe(descriptor.id);
+        options.uiEvents?.publish('catalog.changed', { resource: 'runtimes' });
+        return wrapUiData(buildUiRuntimeInstall(overviewEntry(descriptor)));
+      });
+
+      app.post('/api/runtimes/sync', async () => {
+        await refreshAllProbes();
+        cachedUpdates = null;
+        options.uiEvents?.publish('catalog.changed', { resource: 'runtimes' });
+        return wrapUiData({ synced: true, count: buildUiInstalls().length });
+      });
+
+      app.put('/api/runtimes/preferences/:kind', async (request) => {
+        const params = (request.params ?? {}) as { kind?: string };
+        const kind = typeof params.kind === 'string' ? params.kind.trim() : '';
+        if (kind.length === 0) throw badRequest('kind is required');
+        getDescriptorOrThrow(kind);
+        const body = asRecord(request.body);
+        if (typeof body.runtimeId !== 'string' || body.runtimeId.trim().length === 0) {
+          throw badRequest('runtimeId must be a non-empty string');
+        }
+        const runtimeId = body.runtimeId.trim();
+        getDescriptorOrThrow(runtimeId);
+        settings = {
+          ...settings,
+          preferences: { ...settings.preferences, [kind]: runtimeId }
+        };
+        saveSettings();
+        options.uiEvents?.publish('catalog.changed', { resource: 'runtimes' });
+        return wrapUiData({ kind, runtimeId });
+      });
+
+      app.get('/api/runtimes/updates', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        let refresh = false;
+        if (query.refresh !== undefined && query.refresh !== null && query.refresh !== '') {
+          if (
+            query.refresh === '1' ||
+            query.refresh === 'true' ||
+            query.refresh === 1 ||
+            query.refresh === true
+          ) {
+            refresh = true;
+          } else if (
+            query.refresh === '0' ||
+            query.refresh === 'false' ||
+            query.refresh === 0 ||
+            query.refresh === false
+          ) {
+            refresh = false;
+          } else {
+            throw badRequest('refresh must be 0 or 1');
+          }
+        }
+        await ensureProbes();
+        if (
+          !refresh &&
+          cachedUpdates !== null &&
+          Date.now() - cachedUpdates.fetchedAtMs < UPDATE_CACHE_TTL_MS
+        ) {
+          const jobsRecord: Record<string, UiUpdateJob> = {};
+          for (const job of updateJobs.list()) jobsRecord[job.id] = buildUiUpdateJob(job);
+          return wrapUiData({ items: cachedUpdates.items, jobs: jobsRecord });
+        }
+        const entries = overviewEntries().filter(
+          (entry) => entry.probe?.installed === true || entry.binaryPath !== null
+        );
+        const items: Record<string, UiUpdateItem> = {};
+        for (const entry of entries) {
+          items[entry.id] = await buildUiUpdateItem(entry);
+        }
+        cachedUpdates = { fetchedAtMs: Date.now(), items };
+        const jobsRecord: Record<string, UiUpdateJob> = {};
+        for (const job of updateJobs.list()) jobsRecord[job.id] = buildUiUpdateJob(job);
+        return wrapUiData({ items, jobs: jobsRecord });
+      });
+
+      app.post('/api/runtimes/updates/batch', async (request) => {
+        const body = asRecord(request.body);
+        if (!Array.isArray(body.runtimeIds)) {
+          throw badRequest('runtimeIds must be an array of runtime IDs');
+        }
+        const seen = new Set<string>();
+        const requested: string[] = [];
+        for (const entry of body.runtimeIds) {
+          if (typeof entry !== 'string' || entry.trim().length === 0) {
+            throw badRequest('runtimeIds entries must be non-empty strings');
+          }
+          const id = entry.trim();
+          if (seen.has(id)) continue;
+          seen.add(id);
+          getDescriptorOrThrow(id);
+          requested.push(id);
+        }
+        const jobs = requested.length > 0 ? updateJobs.enqueue(requested) : [];
+        if (jobs.length > 0) {
+          cachedUpdates = null;
+          options.uiEvents?.publish('runtimes.updates_changed', {});
+        }
+        return wrapUiData({ jobs: jobs.map(buildUiUpdateJob) });
+      });
+
+      app.post('/api/runtimes/:runtimeId/update', async (request) => {
+        const params = (request.params ?? {}) as { runtimeId?: string };
+        const runtimeId = typeof params.runtimeId === 'string' ? params.runtimeId.trim() : '';
+        if (runtimeId.length === 0) throw badRequest('runtimeId is required');
+        getDescriptorOrThrow(runtimeId);
+        const jobs = updateJobs.enqueue([runtimeId]);
+        cachedUpdates = null;
+        options.uiEvents?.publish('runtimes.updates_changed', {});
+        return wrapUiData(buildUiUpdateJob(jobs[0]!));
       });
 
       app.get('/api/runtimes/usage', async (request) => {
         const query = parseUsageAnalyticsQuery(request.query);
-        return usageAnalytics.getAnalytics(query);
+        const analytics = await usageAnalytics.getAnalytics(query);
+        if (!isUiClientRequest(request)) return analytics;
+        return wrapUiData({
+          computedAt: analytics.computedAt,
+          refreshing: false,
+          availableProviders: analytics.availableProviders.map((providerId) => ({ providerId })),
+          totals: {
+            ...analytics.totals,
+            succeeded: analytics.totals.completedRequests,
+            failed: analytics.totals.failedRequests
+          },
+          series: analytics.series.map((day) => ({
+            date: day.date,
+            totalTokens: day.totals.totalTokens,
+            costUsd: day.totals.costUsd,
+            byModel: Object.entries(day.byModel).map(([modelKey, bucket]) => ({
+              modelKey,
+              totalTokens: bucket.totalTokens,
+              costUsd: bucket.costUsd
+            }))
+          })),
+          byModel: analytics.byModel.map((row) => ({
+            modelKey: `${row.provider || 'unknown'}/${row.key}`,
+            modelId: row.model || row.key,
+            providerId: row.provider || 'unknown',
+            sessions: row.sessions,
+            requests: row.requests,
+            totalTokens: row.totalTokens,
+            costUsd: row.costUsd,
+            priced: row.unpricedRequests < row.requests || row.costUsd > 0
+          })),
+          byProvider: analytics.byProvider.map((row) => ({
+            providerId: row.key,
+            sessions: row.sessions,
+            requests: row.requests,
+            totalTokens: row.totalTokens,
+            costUsd: row.costUsd,
+            priced: true
+          })),
+          byRuntimeKind: analytics.byRuntimeKind.map((row) => ({
+            kind: row.key,
+            sessions: row.sessions,
+            requests: row.requests,
+            totalTokens: row.totalTokens,
+            costUsd: row.costUsd,
+            priced: true
+          })),
+          byRole: analytics.byRole.map((row) => ({
+            roleId: row.roleId || row.key,
+            name: row.roleName || row.label,
+            sessions: row.sessions,
+            requests: row.requests,
+            totalTokens: row.totalTokens,
+            costUsd: row.costUsd,
+            priced: true
+          }))
+        });
       });
 
       app.get('/api/runtimes/update-jobs', async () => ({
@@ -468,15 +969,62 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
         } else {
           delete nextBinaryPaths[runtimeId];
         }
-        settings = { version: 1, binaryPaths: nextBinaryPaths };
+        settings = { ...settings, binaryPaths: nextBinaryPaths };
         saveSettings();
         const probe = await refreshProbe(runtimeId);
+        options.uiEvents?.publish('catalog.changed', { resource: 'runtimes' });
         return {
           id: descriptor.id,
           descriptor,
           probe,
           binaryPath: target
         };
+      });
+
+      app.get('/api/runtimes/:runtimeId/auth-status', async (request) => {
+        const params = (request.params ?? {}) as { runtimeId?: string };
+        const runtimeId = typeof params.runtimeId === 'string' ? params.runtimeId.trim() : '';
+        if (runtimeId.length === 0) throw badRequest('runtimeId is required');
+        getDescriptorOrThrow(runtimeId);
+        const [auth, rawModels] = await Promise.all([
+          runtimeEngine.authStatus(runtimeId),
+          runtimeEngine.listModels(runtimeId)
+        ]);
+        let models = [...rawModels];
+        if (runtimeId === 'antigravity' && models.length === 0) {
+          models = [{ ...ANTIGRAVITY_FALLBACK_MODEL }];
+        }
+        const providerId = inferProviderId(runtimeId);
+        return wrapUiData({
+          runtimeId,
+          checkedAt: new Date().toISOString(),
+          auth: {
+            providerId,
+            status: auth.authenticated ? 'present' : 'missing',
+            connectionCount: auth.authenticated ? 1 : 0,
+            ...(auth.method !== undefined ? { method: auth.method } : {}),
+            ...(auth.accountLabel !== undefined ? { accountLabel: auth.accountLabel } : {})
+          },
+          models: models.map((model, index) => {
+            const raw = model as unknown as Record<string, unknown>;
+            const supportedEfforts = Array.isArray(raw.supportedEfforts)
+              ? raw.supportedEfforts.filter((entry): entry is string => typeof entry === 'string')
+              : Array.isArray(model.effortLevels) && model.effortLevels.length > 0
+                ? [...model.effortLevels]
+                : ['low', 'medium', 'high'];
+            return {
+              providerId:
+                typeof raw.provider === 'string' && raw.provider.trim().length > 0
+                  ? raw.provider
+                  : providerId,
+              modelId: model.id,
+              displayName: model.label || model.id,
+              isDefault:
+                typeof raw.isDefault === 'boolean' ? raw.isDefault : index === 0,
+              efforts: supportedEfforts
+            };
+          })
+        });
       });
 
       app.get('/api/runtimes/:runtimeId/auth', async (request) => {

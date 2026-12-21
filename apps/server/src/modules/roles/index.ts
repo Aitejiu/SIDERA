@@ -9,8 +9,19 @@ import type {
   RuntimeStaticCapabilities
 } from '@sidera/agent';
 import { ensureDir0700 } from '../../shared/atomic-json.js';
-import { asRecord, badRequest, forbidden, notFound, optionalRecord } from '../../shared/http-errors.js';
-import { createRoleMetadataStore, type RoleMetadata, type RoleMetadataStore } from '../../shared/role-metadata-store.js';
+import { asRecord, badRequest, conflict, forbidden, notFound, optionalRecord } from '../../shared/http-errors.js';
+import {
+  createRoleMetadataStore,
+  type RoleMetadata,
+  type RoleMetadataPatch,
+  type RoleMetadataStore
+} from '../../shared/role-metadata-store.js';
+import {
+  createRuntimeConfigStore,
+  type RuntimeConfig,
+  type RuntimeConfigStore
+} from '../../shared/runtime-config-store.js';
+import { isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import type {
   RoleAiDraft,
   RoleAiDraftGeneratorPort,
@@ -145,6 +156,9 @@ export interface RolesModuleOptions {
   readonly aiDraftGenerator?:
     | RoleAiDraftGeneratorPort
     | ((request: RoleAiDraftRequest) => Promise<RoleAiDraft> | RoleAiDraft);
+  readonly runtimeConfigStore?: RuntimeConfigStore;
+  readonly uiEvents?: UiEventBus;
+  readonly defaultRuntimeId?: string;
 }
 
 type RoleRecentChatsListFn = (
@@ -204,21 +218,67 @@ export function seedCleanroomProfiles(profiles: AgentProfileRegistry): void {
 
 function createInMemoryRoleMetadataStore(): RoleMetadataStore {
   const roles = new Map<string, RoleMetadata>();
-  const clone = (entry: RoleMetadata): RoleMetadata => ({
-    ...entry,
-    ...(entry.ephemeral ? { ephemeral: { ...entry.ephemeral } } : {})
-  });
   const snapshot = (profileId: string): RoleMetadata =>
     roles.get(profileId) ?? {
       profileId,
-      studioAuthority: profileId === 'manager'
+      studioAuthority: profileId === 'manager',
+      archived: false,
+      revision: 1,
+      memoryConnectionIds: []
     };
+  const clone = (entry: RoleMetadata): RoleMetadata => ({
+    ...entry,
+    ...(entry.ephemeral ? { ephemeral: { ...entry.ephemeral } } : {}),
+    ...(entry.model ? { model: { ...entry.model } } : {}),
+    ...(entry.thinking ? { thinking: { ...entry.thinking } } : {}),
+    ...(entry.memoryConnectionIds ? { memoryConnectionIds: [...entry.memoryConnectionIds] } : {})
+  });
   return {
     get(profileId: string): RoleMetadata {
       return clone(snapshot(profileId));
     },
     setStudioAuthority(profileId: string, studioAuthority: boolean): RoleMetadata {
       const next: RoleMetadata = { ...snapshot(profileId), studioAuthority };
+      roles.set(profileId, next);
+      return clone(next);
+    },
+    update(profileId: string, patch: RoleMetadataPatch): RoleMetadata {
+      const existing = snapshot(profileId);
+      const next: RoleMetadata = {
+        ...existing,
+        ...(patch.studioAuthority !== undefined
+          ? { studioAuthority: patch.studioAuthority }
+          : {}),
+        ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+        ...(patch.revision !== undefined
+          ? { revision: Math.max(1, Math.trunc(patch.revision)) }
+          : {}),
+        ...(patch.runtimeConfigId !== undefined
+          ? { runtimeConfigId: patch.runtimeConfigId }
+          : {}),
+        ...(patch.model !== undefined
+          ? {
+              model:
+                patch.model === null
+                  ? null
+                  : {
+                      ...(patch.model.providerId ? { providerId: patch.model.providerId } : {}),
+                      modelId: patch.model.modelId
+                    }
+            }
+          : {}),
+        ...(patch.thinking !== undefined
+          ? {
+              thinking:
+                patch.thinking === null
+                  ? null
+                  : { ...(patch.thinking.variant ? { variant: patch.thinking.variant } : {}) }
+            }
+          : {}),
+        ...(patch.memoryConnectionIds !== undefined
+          ? { memoryConnectionIds: [...patch.memoryConnectionIds] }
+          : {})
+      };
       roles.set(profileId, next);
       return clone(next);
     },
@@ -246,12 +306,11 @@ function createInMemoryRoleMetadataStore(): RoleMetadataStore {
     },
     archiveEphemeralForDemand(demandId: string): readonly string[] {
       const changed: string[] = [];
-      const now = new Date().toISOString();
       for (const [profileId, entry] of roles) {
         if (entry.ephemeral?.demandId !== demandId || entry.ephemeral.archived) continue;
         roles.set(profileId, {
           ...entry,
-          ephemeral: { ...entry.ephemeral, archived: true, archivedAt: now }
+          ephemeral: { ...entry.ephemeral, archived: true, archivedAt: new Date().toISOString() }
         });
         changed.push(profileId);
       }
@@ -344,7 +403,9 @@ function normalizeAiDraft(raw: unknown, requestText: string): RoleAiDraft {
       ? record.appendSystemPrompt
       : typeof record.systemPrompt === 'string'
         ? record.systemPrompt
-        : '';
+        : typeof record.instructions === 'string'
+          ? record.instructions
+          : '';
   return {
     id,
     name,
@@ -504,6 +565,110 @@ function defaultAiDraftGenerator(): RoleAiDraftGeneratorPort {
   };
 }
 
+const UI_TO_L2_PERMISSION: Readonly<Record<string, 'full-access' | 'read-only' | 'inherit'>> = {
+  plan: 'read-only',
+  'read-only': 'read-only',
+  'full-access': 'full-access',
+  inherit: 'inherit'
+};
+
+function l2PermissionToUi(mode: string | undefined): 'plan' | 'full-access' | 'inherit' | null {
+  if (mode === 'read-only') return 'plan';
+  if (mode === 'full-access' || mode === 'inherit') return mode;
+  return null;
+}
+
+function parseIncludeArchived(rawQuery: unknown): boolean {
+  if (typeof rawQuery !== 'object' || rawQuery === null) return false;
+  const query = rawQuery as Record<string, unknown>;
+  const value = query.includeArchived;
+  return value === true || value === 'true' || value === '1' || value === 1;
+}
+
+function normalizeUiModel(value: unknown): { readonly providerId?: string; readonly modelId: string } | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.modelId !== 'string' || record.modelId.trim().length === 0) return undefined;
+  return {
+    ...(typeof record.providerId === 'string' && record.providerId.trim().length > 0
+      ? { providerId: record.providerId.trim() }
+      : {}),
+    modelId: record.modelId.trim()
+  };
+}
+
+function normalizeUiThinking(value: unknown): { readonly variant?: string } | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  return {
+    ...(typeof record.variant === 'string' && record.variant.trim().length > 0
+      ? { variant: record.variant.trim() }
+      : {})
+  };
+}
+
+function parseUiResources(value: unknown): {
+  readonly skills: string[];
+  readonly mcps: string[];
+  readonly memories: string[];
+} | null {
+  if (!Array.isArray(value)) return null;
+  const skills: string[] = [];
+  const mcps: string[] = [];
+  const memories: string[] = [];
+  for (const entry of value) {
+    const resourceId =
+      typeof entry === 'string'
+        ? entry
+        : typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+          ? (entry as Record<string, unknown>).resourceId
+          : undefined;
+    if (typeof resourceId !== 'string' || resourceId.trim().length === 0) continue;
+    const id = resourceId.trim();
+    if (id.startsWith('skill:')) {
+      const slug = id.slice('skill:'.length).trim();
+      if (slug.length > 0 && !skills.includes(slug)) skills.push(slug);
+    } else if (id.startsWith('mcp:')) {
+      const name = id.slice('mcp:'.length).trim();
+      if (name.length > 0 && !mcps.includes(name)) mcps.push(name);
+    } else if (id.startsWith('mem:')) {
+      if (!memories.includes(id)) memories.push(id);
+    }
+  }
+  return { skills, mcps, memories };
+}
+
+function stringArray(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((entry): entry is string => typeof entry === 'string');
+}
+
+function unwrapDraft(raw: unknown): unknown {
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    'draft' in raw &&
+    (raw as { readonly draft?: unknown }).draft &&
+    typeof (raw as { readonly draft?: unknown }).draft === 'object'
+  ) {
+    return (raw as { readonly draft: unknown }).draft;
+  }
+  return raw;
+}
+
+interface AgentBuilderExecutionRecord {
+  readonly executionId: string;
+  state: 'running' | 'succeeded' | 'failed' | 'interrupted';
+  draft?: {
+    readonly name: string;
+    readonly description: string;
+    readonly instructions: string;
+  };
+  errorMessage?: string;
+}
+
 export function createRolesModule(options: RolesModuleOptions): RolesModule {
   const { profiles, resolveRuntimeCapabilities } = options;
   seedCleanroomProfiles(profiles);
@@ -515,6 +680,190 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
   const recentChatsPort =
     options.roleRecentChatsPort ?? options.recentChatsPort ?? options.recentChatsReader;
   const aiDraftGenerator = options.aiDraftGenerator ?? defaultAiDraftGenerator();
+
+  const runtimeConfigStore: RuntimeConfigStore | null =
+    options.runtimeConfigStore ??
+    (options.dataDir ? createRuntimeConfigStore(options.dataDir) : null);
+  const defaultRuntimeId = options.defaultRuntimeId ?? 'claude';
+  const builderExecutions = new Map<string, AgentBuilderExecutionRecord>();
+
+  const ensureRuntimeConfigForProfile = (profile: AgentProfile): RuntimeConfig | null => {
+    const metadata = metadataStore.get(profile.id);
+    const wantedId = metadata.runtimeConfigId ?? `rcfg_${profile.id}`;
+    let config = runtimeConfigStore?.get(wantedId) ?? null;
+    if (!config && runtimeConfigStore) {
+      config = runtimeConfigStore.ensureDefault({
+        runtimeConfigId: wantedId,
+        profileId: profile.id,
+        name: profile.name,
+        description: profile.description,
+        runtimeId: profile.preferredRuntimeId ?? defaultRuntimeId
+      });
+    }
+    if (metadata.runtimeConfigId !== wantedId) {
+      metadataStore.update(profile.id, { runtimeConfigId: wantedId });
+    }
+    return config;
+  };
+
+  const ensureAllRuntimeConfigs = (): void => {
+    for (const profile of profiles.listProfiles()) {
+      if (profile.id.startsWith(SHADOW_PROFILE_PREFIX)) continue;
+      ensureRuntimeConfigForProfile(profile);
+    }
+  };
+
+  const uiRole = async (profile: AgentProfile): Promise<Record<string, unknown>> => {
+    const config = ensureRuntimeConfigForProfile(profile);
+    const metadata = metadataStore.get(profile.id);
+    const runtimeConfigId =
+      metadata.runtimeConfigId ?? config?.runtimeConfigId ?? `rcfg_${profile.id}`;
+    const resources = [
+      ...(profile.skillSlugs ?? []).map((slug) => ({ resourceId: `skill:${slug}`, revision: 1 })),
+      ...(profile.mcpServerNames ?? []).map((name) => ({ resourceId: `mcp:${name}`, revision: 1 })),
+      ...(metadata.memoryConnectionIds ?? []).map((id) => ({ resourceId: id, revision: 1 }))
+    ];
+    return {
+      roleId: profile.id,
+      name: profile.name,
+      description: profile.description,
+      instructions: profile.appendSystemPrompt ?? profile.systemPrompt ?? '',
+      avatar: profile.avatar ?? null,
+      archived: metadata.archived === true || metadata.ephemeral?.archived === true,
+      revision: metadata.revision ?? 1,
+      runtimeConfigId,
+      resources,
+      permissionMode: l2PermissionToUi(profile.permissions?.mode),
+      studioAuthority: metadata.studioAuthority === true,
+      model: metadata.model ?? null,
+      thinking: metadata.thinking ?? null,
+      runnable: Boolean(
+        runtimeConfigStore?.get(runtimeConfigId)?.runtimeId ?? profile.preferredRuntimeId
+      ),
+      ...(metadata.ephemeral ? { ephemeral: { ...metadata.ephemeral } } : {})
+    };
+  };
+
+  const buildUiProfile = (
+    rawBody: Record<string, unknown>,
+    roleId: string,
+    existing: AgentProfile | null
+  ): { readonly profile: AgentProfile; readonly metadataPatch: RoleMetadataPatch } => {
+    const name =
+      typeof rawBody.name === 'string' && rawBody.name.trim().length > 0
+        ? rawBody.name.trim()
+        : (existing?.name ?? '未命名智能体');
+    const description =
+      typeof rawBody.description === 'string'
+        ? rawBody.description
+        : (existing?.description ?? '');
+    const avatar =
+      rawBody.avatar === null
+        ? undefined
+        : typeof rawBody.avatar === 'string' && rawBody.avatar.trim().length > 0
+          ? rawBody.avatar.trim()
+          : existing?.avatar;
+    let skillSlugs = existing ? [...existing.skillSlugs] : [];
+    let mcpServerNames = existing ? [...existing.mcpServerNames] : [];
+    let memoryConnectionIds: string[] | undefined;
+    const parsedResources = parseUiResources(rawBody.resources);
+    if (parsedResources) {
+      skillSlugs = parsedResources.skills;
+      mcpServerNames = parsedResources.mcps;
+      memoryConnectionIds = parsedResources.memories;
+    } else {
+      const incomingSkills = stringArray(rawBody.skillSlugs);
+      if (incomingSkills) skillSlugs = [...new Set(incomingSkills.map((entry) => entry.trim()).filter(Boolean))];
+      const incomingMcps = stringArray(rawBody.mcpServerNames);
+      if (incomingMcps) mcpServerNames = [...new Set(incomingMcps.map((entry) => entry.trim()).filter(Boolean))];
+      const incomingMemories = stringArray(rawBody.memoryConnectionIds);
+      if (incomingMemories) memoryConnectionIds = [...new Set(incomingMemories.map((entry) => entry.trim()).filter(Boolean))];
+    }
+    let permissions = existing?.permissions;
+    if (rawBody.permissionMode !== undefined) {
+      if (rawBody.permissionMode === null || rawBody.permissionMode === '') {
+        permissions = undefined;
+      } else if (typeof rawBody.permissionMode === 'string') {
+        const mapped = UI_TO_L2_PERMISSION[rawBody.permissionMode];
+        if (!mapped) {
+          throw badRequest('permissionMode must be plan, full-access, or inherit');
+        }
+        permissions = { ...(existing?.permissions ?? {}), mode: mapped };
+      } else {
+        throw badRequest('permissionMode must be a string or null');
+      }
+    } else if (rawBody.permissions !== undefined) {
+      permissions = normalizePermissions(
+        rawBody.permissions,
+        existing?.permissions?.mode ?? 'full-access'
+      ) as AgentProfile['permissions'];
+    }
+    const instructions =
+      typeof rawBody.instructions === 'string'
+        ? rawBody.instructions
+        : typeof rawBody.appendSystemPrompt === 'string'
+          ? rawBody.appendSystemPrompt
+          : typeof rawBody.systemPrompt === 'string'
+            ? rawBody.systemPrompt
+            : existing?.appendSystemPrompt;
+    const profile: AgentProfile = {
+      id: roleId,
+      name,
+      description,
+      ...(avatar !== undefined ? { avatar } : {}),
+      ...(instructions !== undefined ? { appendSystemPrompt: instructions } : {}),
+      skillSlugs,
+      mcpServerNames,
+      ...(permissions !== undefined ? { permissions } : {}),
+      ...(typeof rawBody.preferredRuntimeId === 'string' &&
+      rawBody.preferredRuntimeId.trim().length > 0
+        ? { preferredRuntimeId: rawBody.preferredRuntimeId.trim() as AgentProfile['preferredRuntimeId'] }
+        : existing?.preferredRuntimeId
+          ? { preferredRuntimeId: existing.preferredRuntimeId }
+          : {}),
+      ...(typeof rawBody.preferredModel === 'string' &&
+      rawBody.preferredModel.trim().length > 0
+        ? { preferredModel: rawBody.preferredModel.trim() }
+        : existing?.preferredModel
+          ? { preferredModel: existing.preferredModel }
+          : {}),
+      ...(existing?.compaction ? { compaction: existing.compaction } : {}),
+      ...(rawBody.nativeAutoMemory === 'inherit' || rawBody.nativeAutoMemory === 'off'
+        ? { nativeAutoMemory: rawBody.nativeAutoMemory }
+        : existing?.nativeAutoMemory
+          ? { nativeAutoMemory: existing.nativeAutoMemory }
+          : {}),
+      ...(Array.isArray(rawBody.pluginIds)
+        ? { pluginIds: stringArray(rawBody.pluginIds) ?? [] }
+        : existing?.pluginIds
+          ? { pluginIds: [...existing.pluginIds] }
+          : {})
+    };
+    let metadataPatch: RoleMetadataPatch = {
+      ...(memoryConnectionIds !== undefined ? { memoryConnectionIds } : {}),
+      ...(typeof rawBody.runtimeConfigId === 'string' &&
+      rawBody.runtimeConfigId.trim().length > 0
+        ? { runtimeConfigId: rawBody.runtimeConfigId.trim() }
+        : {})
+    };
+    if (Object.hasOwn(rawBody, 'model')) {
+      const model = normalizeUiModel(rawBody.model);
+      if (model === undefined) {
+        throw badRequest('model must be an object with modelId or null');
+      }
+      metadataPatch = { ...metadataPatch, model };
+    }
+    if (Object.hasOwn(rawBody, 'thinking')) {
+      const thinking = normalizeUiThinking(rawBody.thinking);
+      if (thinking === undefined) {
+        throw badRequest('thinking must be an object or null');
+      }
+      metadataPatch = { ...metadataPatch, thinking };
+    }
+    return { profile, metadataPatch };
+  };
+
+  ensureAllRuntimeConfigs();
 
   const lockedRoleIds = new Set<string>([
     ...CLEANROOM_ROLE_SEEDS.map((profile) => profile.id),
@@ -598,10 +947,70 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
     name: 'roles',
 
     register(app: FastifyInstance): void {
-      app.get('/api/roles', async () => {
+      app.get('/api/runtime-configs', async (request) => {
+        ensureAllRuntimeConfigs();
+        const includeArchived = parseIncludeArchived(request.query);
+        return wrapUiData(runtimeConfigStore?.list(includeArchived) ?? []);
+      });
+
+      app.post('/api/runtime-configs', async (request) => {
+        if (!runtimeConfigStore) {
+          throw badRequest('Runtime config store is unavailable', 'runtime_configs_unavailable');
+        }
+        const body = asRecord(request.body);
+        if (typeof body.runtimeId !== 'string' || body.runtimeId.trim().length === 0) {
+          throw badRequest('runtimeId must be a non-empty string');
+        }
+        if (
+          body.authSource !== undefined &&
+          body.authSource !== 'native_current' &&
+          body.authSource !== 'workbench_credential'
+        ) {
+          throw badRequest('authSource must be native_current or workbench_credential');
+        }
+        if (body.credentialIds !== undefined && !Array.isArray(body.credentialIds)) {
+          throw badRequest('credentialIds must be an array of strings');
+        }
+        const credentialIds = Array.isArray(body.credentialIds)
+          ? body.credentialIds.filter((entry): entry is string => typeof entry === 'string')
+          : [];
+        const model = Object.hasOwn(body, 'model') ? normalizeUiModel(body.model) : undefined;
+        if (Object.hasOwn(body, 'model') && model === undefined) {
+          throw badRequest('model must be an object with modelId or null');
+        }
+        const thinking = Object.hasOwn(body, 'thinking')
+          ? normalizeUiThinking(body.thinking)
+          : undefined;
+        if (Object.hasOwn(body, 'thinking') && thinking === undefined) {
+          throw badRequest('thinking must be an object or null');
+        }
+        const config = runtimeConfigStore.create({
+          runtimeId: body.runtimeId.trim(),
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(typeof body.description === 'string' ? { description: body.description } : {}),
+          ...(body.authSource === 'native_current' || body.authSource === 'workbench_credential'
+            ? { authSource: body.authSource }
+            : {}),
+          credentialIds,
+          ...(model !== undefined ? { model } : {}),
+          ...(thinking !== undefined ? { thinking } : {})
+        });
+        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
+        return wrapUiData(config);
+      });
+
+      app.get('/api/roles', async (request) => {
+        ensureAllRuntimeConfigs();
         const visibleProfiles = profiles
           .listProfiles()
           .filter((profile) => !profile.id.startsWith(SHADOW_PROFILE_PREFIX));
+        if (isUiClientRequest(request)) {
+          const includeArchived = parseIncludeArchived(request.query);
+          const uiRoles = await Promise.all(visibleProfiles.map((profile) => uiRole(profile)));
+          return wrapUiData(
+            includeArchived ? uiRoles : uiRoles.filter((role) => role.archived !== true)
+          );
+        }
         const roles = await Promise.all(visibleProfiles.map((profile) => publicRole(profile)));
         return {
           roles,
@@ -635,6 +1044,7 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
       });
 
       app.post('/api/roles', async (request) => {
+        const ui = isUiClientRequest(request);
         const rawBody = asRecord(request.body);
         if (
           rawBody.studioAuthority !== undefined &&
@@ -642,20 +1052,238 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         ) {
           throw badRequest('studioAuthority must be a boolean');
         }
-        const body = stripProfileMetadata(rawBody);
-        const profile = profiles.upsertProfile(body as unknown as AgentProfile);
-        const existingMetadata = metadataStore.get(profile.id);
+        const looksUi =
+          ui ||
+          rawBody.id === undefined ||
+          rawBody.resources !== undefined ||
+          rawBody.instructions !== undefined ||
+          rawBody.runtimeConfigId !== undefined ||
+          rawBody.permissionMode !== undefined ||
+          rawBody.thinking !== undefined ||
+          rawBody.model !== undefined;
+        if (!looksUi) {
+          const body = stripProfileMetadata(rawBody);
+          const profile = profiles.upsertProfile(body as unknown as AgentProfile);
+          const existingMetadata = metadataStore.get(profile.id);
+          const studioAuthority =
+            typeof rawBody.studioAuthority === 'boolean'
+              ? rawBody.studioAuthority
+              : profile.id === 'manager'
+                ? true
+                : existingMetadata.studioAuthority === true;
+          if (typeof rawBody.studioAuthority === 'boolean') {
+            metadataStore.setStudioAuthority(profile.id, studioAuthority);
+          }
+          ensureRuntimeConfigForProfile(profile);
+          options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
+          const compatibility = await validateCompatibility(profile);
+          return { role: await publicRole(profile), compatibility };
+        }
+        const explicitId =
+          typeof rawBody.id === 'string' && rawBody.id.trim().length > 0
+            ? rawBody.id.trim()
+            : null;
+        const provisionalName =
+          typeof rawBody.name === 'string' && rawBody.name.trim().length > 0
+            ? rawBody.name.trim()
+            : '未命名智能体';
+        let roleId = explicitId ?? slugifyRoleId(provisionalName);
+        if (!explicitId) {
+          let suffix = 2;
+          while (profiles.getProfile(roleId)) {
+            roleId = `${slugifyRoleId(provisionalName)}-${suffix}`;
+            suffix += 1;
+          }
+        }
+        const existing = explicitId ? profiles.getProfile(roleId) : null;
+        const built = buildUiProfile(rawBody, roleId, existing);
+        const profile = profiles.upsertProfile(built.profile);
+        const previousMetadata = metadataStore.get(roleId);
+        const revision = existing ? (previousMetadata.revision ?? 1) + 1 : 1;
         const studioAuthority =
           typeof rawBody.studioAuthority === 'boolean'
             ? rawBody.studioAuthority
-            : profile.id === 'manager'
-              ? true
-              : existingMetadata.studioAuthority === true;
-        if (typeof rawBody.studioAuthority === 'boolean') {
-          metadataStore.setStudioAuthority(profile.id, studioAuthority);
-        }
+            : existing
+              ? previousMetadata.studioAuthority === true
+              : roleId === 'manager';
+        metadataStore.update(roleId, {
+          ...built.metadataPatch,
+          studioAuthority,
+          archived: false,
+          revision
+        });
+        ensureRuntimeConfigForProfile(profile);
+        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
         const compatibility = await validateCompatibility(profile);
+        if (ui) return wrapUiData(await uiRole(profile));
         return { role: await publicRole(profile), compatibility };
+      });
+
+      app.patch('/api/roles/:id', async (request) => {
+        const params = (request.params ?? {}) as { id?: string };
+        const id = typeof params.id === 'string' ? params.id.trim() : '';
+        if (id.length === 0) throw badRequest('Role id is required');
+        const existing = profiles.getProfile(id);
+        if (!existing) throw notFound(`Role not found: ${id}`);
+        const rawBody = asRecord(request.body);
+        if (
+          rawBody.studioAuthority !== undefined &&
+          typeof rawBody.studioAuthority !== 'boolean'
+        ) {
+          throw badRequest('studioAuthority must be a boolean');
+        }
+        const metadata = metadataStore.get(id);
+        const currentRevision = metadata.revision ?? 1;
+        if (rawBody.expectedRevision !== undefined) {
+          if (
+            typeof rawBody.expectedRevision !== 'number' ||
+            !Number.isInteger(rawBody.expectedRevision) ||
+            rawBody.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          if (rawBody.expectedRevision !== currentRevision) {
+            throw conflict(
+              `Role revision conflict: expected ${rawBody.expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const built = buildUiProfile(rawBody, id, existing);
+        const profile = profiles.upsertProfile(built.profile);
+        metadataStore.update(id, {
+          ...built.metadataPatch,
+          studioAuthority:
+            typeof rawBody.studioAuthority === 'boolean'
+              ? rawBody.studioAuthority
+              : metadata.studioAuthority === true,
+          revision: currentRevision + 1
+        });
+        ensureRuntimeConfigForProfile(profile);
+        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
+        return wrapUiData(await uiRole(profile));
+      });
+
+      app.post('/api/roles/:id/archive', async (request) => {
+        const params = (request.params ?? {}) as { id?: string };
+        const id = typeof params.id === 'string' ? params.id.trim() : '';
+        if (id.length === 0) throw badRequest('Role id is required');
+        const profile = profiles.getProfile(id);
+        if (!profile) throw notFound(`Role not found: ${id}`);
+        const body = optionalRecord(request.body);
+        const metadata = metadataStore.get(id);
+        const currentRevision = metadata.revision ?? 1;
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          if (body.expectedRevision !== currentRevision) {
+            throw conflict(
+              `Role revision conflict: expected ${body.expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        metadataStore.update(id, { archived: true, revision: currentRevision + 1 });
+        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
+        return wrapUiData(await uiRole(profile));
+      });
+
+      app.post('/api/agent-builder/turns', async (request) => {
+        const body = asRecord(request.body);
+        const userRequest =
+          typeof body.userRequest === 'string' ? body.userRequest.trim() : '';
+        if (userRequest.length === 0) {
+          throw badRequest('userRequest must be a non-empty string');
+        }
+        if (body.runtimeId !== undefined && typeof body.runtimeId !== 'string') {
+          throw badRequest('runtimeId must be a string');
+        }
+        if (body.model !== undefined && typeof body.model !== 'string') {
+          throw badRequest('model must be a string');
+        }
+        const executionId = `ab-${randomUUID()}`;
+        builderExecutions.set(executionId, { executionId, state: 'running' });
+        const draftRequest: RoleAiDraftRequest = {
+          request: userRequest,
+          ...(typeof body.runtimeId === 'string' && body.runtimeId.trim().length > 0
+            ? { runtimeId: body.runtimeId.trim() }
+            : {}),
+          ...(typeof body.model === 'string' && body.model.trim().length > 0
+            ? { model: body.model.trim() }
+            : {})
+        };
+        void (async () => {
+          try {
+            const rawDraft =
+              typeof aiDraftGenerator === 'function'
+                ? await aiDraftGenerator(draftRequest)
+                : typeof aiDraftGenerator.generate === 'function'
+                  ? await aiDraftGenerator.generate(draftRequest)
+                  : await (
+                      aiDraftGenerator as unknown as {
+                        create: (
+                          request: RoleAiDraftRequest
+                        ) => Promise<RoleAiDraft> | RoleAiDraft;
+                      }
+                    ).create(draftRequest);
+            const current = builderExecutions.get(executionId);
+            if (!current || current.state !== 'running') return;
+            const draft = normalizeAiDraft(unwrapDraft(rawDraft), draftRequest.request);
+            builderExecutions.set(executionId, {
+              executionId,
+              state: 'succeeded',
+              draft: {
+                name: draft.name,
+                description: draft.description,
+                instructions: draft.appendSystemPrompt ?? draft.systemPrompt ?? ''
+              }
+            });
+          } catch (error) {
+            const current = builderExecutions.get(executionId);
+            if (!current || current.state !== 'running') return;
+            builderExecutions.set(executionId, {
+              executionId,
+              state: 'failed',
+              errorMessage: error instanceof Error ? error.message : String(error)
+            });
+          }
+        })();
+        return wrapUiData({ executionId, state: 'running' });
+      });
+
+      app.get('/api/agent-builder/turns/:executionId', async (request) => {
+        const params = (request.params ?? {}) as { executionId?: string };
+        const executionId =
+          typeof params.executionId === 'string' ? params.executionId.trim() : '';
+        if (executionId.length === 0) throw badRequest('executionId is required');
+        const execution = builderExecutions.get(executionId);
+        if (!execution) {
+          throw notFound(`Agent builder execution not found: ${executionId}`, 'execution_not_found');
+        }
+        return wrapUiData({
+          executionId: execution.executionId,
+          state: execution.state,
+          ...(execution.draft ? { draft: execution.draft } : {}),
+          ...(execution.errorMessage ? { errorMessage: execution.errorMessage } : {})
+        });
+      });
+
+      app.post('/api/agent-builder/turns/:executionId/interrupt', async (request) => {
+        const params = (request.params ?? {}) as { executionId?: string };
+        const executionId =
+          typeof params.executionId === 'string' ? params.executionId.trim() : '';
+        if (executionId.length === 0) throw badRequest('executionId is required');
+        const execution = builderExecutions.get(executionId);
+        if (!execution) {
+          throw notFound(`Agent builder execution not found: ${executionId}`, 'execution_not_found');
+        }
+        if (execution.state === 'running') execution.state = 'interrupted';
+        return wrapUiData({ interrupted: true });
       });
 
       app.put('/api/roles/:id', async (request) => {

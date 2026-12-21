@@ -204,12 +204,20 @@ export function createWorkspaceTerminalManager(
   });
 
   const broadcast = (record: TerminalRecord, event: Record<string, unknown>): void => {
+    const kind = typeof event.kind === 'string' ? event.kind : 'output';
+    const seq = typeof event.seq === 'number' ? event.seq : record.seq;
+    const payload = {
+      ...event,
+      type: kind,
+      cols: record.cols,
+      rows: record.rows
+    };
     for (const client of [...record.clients]) {
       if (client.closed) {
         record.clients.delete(client);
         continue;
       }
-      client.send(event);
+      client.send(payload, { event: kind, id: seq });
     }
   };
 
@@ -477,68 +485,98 @@ export function createWorkspaceTerminalManager(
     const now = new Date().toISOString();
     if (afterSeq === 0 || needsResync) {
       if (needsResync) {
-        stream.send({
+        stream.send(
+          {
+            seq: latest,
+            kind: 'resync',
+            type: 'resync',
+            cols: record.cols,
+            rows: record.rows,
+            terminalId,
+            chatId: record.chatId,
+            reason,
+            earliestSeq: earliest,
+            latestSeq: latest,
+            timestamp: now
+          },
+          { event: 'resync', id: latest }
+        );
+      }
+      const data = record.chunks.map((chunk) => chunk.data).join('');
+      stream.send(
+        {
           seq: latest,
-          kind: 'resync',
+          kind: 'snapshot',
+          type: 'snapshot',
+          cols: record.cols,
+          rows: record.rows,
           terminalId,
           chatId: record.chatId,
-          reason,
+          data,
+          snapshot: data,
+          terminal: toSummary(record),
           earliestSeq: earliest,
           latestSeq: latest,
           timestamp: now
-        });
-      }
-      const data = record.chunks.map((chunk) => chunk.data).join('');
-      stream.send({
-        seq: latest,
-        kind: 'snapshot',
-        terminalId,
-        chatId: record.chatId,
-        data,
-        snapshot: data,
-        terminal: toSummary(record),
-        earliestSeq: earliest,
-        latestSeq: latest,
-        timestamp: now
-      });
+        },
+        { event: 'snapshot', id: latest }
+      );
       if (record.status === 'exited') {
-        stream.send({
-          seq: latest,
-          kind: 'exit',
-          terminalId,
-          chatId: record.chatId,
-          exitCode: record.exitCode,
-          signal: record.signal,
-          exitedAt: record.exitedAt,
-          terminal: toSummary(record),
-          timestamp: now
-        });
+        stream.send(
+          {
+            seq: latest,
+            kind: 'exit',
+            type: 'exit',
+            cols: record.cols,
+            rows: record.rows,
+            terminalId,
+            chatId: record.chatId,
+            exitCode: record.exitCode,
+            signal: record.signal,
+            exitedAt: record.exitedAt,
+            terminal: toSummary(record),
+            timestamp: now
+          },
+          { event: 'exit', id: latest }
+        );
       }
     } else {
       for (const chunk of record.chunks) {
         if (chunk.seq > afterSeq) {
-          stream.send({
-            seq: chunk.seq,
-            kind: 'output',
-            terminalId,
-            chatId: record.chatId,
-            data: chunk.data,
-            timestamp: now
-          });
+          stream.send(
+            {
+              seq: chunk.seq,
+              kind: 'output',
+              type: 'output',
+              cols: record.cols,
+              rows: record.rows,
+              terminalId,
+              chatId: record.chatId,
+              data: chunk.data,
+              timestamp: now
+            },
+            { event: 'output', id: chunk.seq }
+          );
         }
       }
       if (record.status === 'exited') {
-        stream.send({
-          seq: latest,
-          kind: 'exit',
-          terminalId,
-          chatId: record.chatId,
-          exitCode: record.exitCode,
-          signal: record.signal,
-          exitedAt: record.exitedAt,
-          terminal: toSummary(record),
-          timestamp: now
-        });
+        stream.send(
+          {
+            seq: latest,
+            kind: 'exit',
+            type: 'exit',
+            cols: record.cols,
+            rows: record.rows,
+            terminalId,
+            chatId: record.chatId,
+            exitCode: record.exitCode,
+            signal: record.signal,
+            exitedAt: record.exitedAt,
+            terminal: toSummary(record),
+            timestamp: now
+          },
+          { event: 'exit', id: latest }
+        );
       }
     }
     if (!stream.closed) record.clients.add(stream);

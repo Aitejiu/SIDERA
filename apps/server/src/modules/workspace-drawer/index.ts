@@ -19,6 +19,7 @@ import type {
   SystemPathPickerPort
 } from '../../shared/system-ports.js';
 import { trimIncompleteUtf8Tail, truncateUtf8Bytes } from '../../shared/utf8.js';
+import { isUiClientRequest, wrapUiData } from '../../shared/ui-events.js';
 import {
   createLocalAppLauncher,
   createLocalAppsProvider,
@@ -516,6 +517,8 @@ export function createWorkspaceDrawerModule(
       });
 
       app.get('/api/workspace-directories', async (request) => {
+        const respond = (payload: Record<string, unknown>) =>
+          isUiClientRequest(request) ? wrapUiData(payload) : payload;
         const query = optionalRecord(request.query, 'Query parameters');
         if (query.path !== undefined && typeof query.path !== 'string') {
           throw badRequest('path must be a string');
@@ -584,12 +587,12 @@ export function createWorkspaceDrawerModule(
               });
             }
             directories.sort((a, b) => a.name.localeCompare(b.name));
-            return {
+            return respond({
               homeDirectory: null,
               currentPath: null,
               parentPath: null,
               directories
-            };
+            });
           }
           if (requestedPath.includes('\0')) {
             throw badRequest('path must not contain NUL bytes');
@@ -638,12 +641,12 @@ export function createWorkspaceDrawerModule(
               parentPath = null;
             }
           }
-          return {
+          return respond({
             homeDirectory: null,
             currentPath: candidate,
             parentPath,
             directories: listChildDirectories(candidate)
-          };
+          });
         }
 
         const homeDirectory = os.homedir();
@@ -661,12 +664,12 @@ export function createWorkspaceDrawerModule(
         }
         const directories = listChildDirectories(currentPath);
         const parentRaw = path.dirname(currentPath);
-        return {
+        return respond({
           homeDirectory,
           currentPath,
           parentPath: parentRaw === currentPath ? null : parentRaw,
           directories
-        };
+        });
       });
 
       app.post('/api/system/pick-path', async (request) => {
@@ -688,16 +691,26 @@ export function createWorkspaceDrawerModule(
         if (body.title !== undefined && typeof body.title !== 'string') {
           throw badRequest('title must be a string');
         }
+        if (body.prompt !== undefined && typeof body.prompt !== 'string') {
+          throw badRequest('prompt must be a string');
+        }
         if (body.initialPath !== undefined && typeof body.initialPath !== 'string') {
           throw badRequest('initialPath must be a string');
         }
+        if (body.defaultPath !== undefined && typeof body.defaultPath !== 'string') {
+          throw badRequest('defaultPath must be a string');
+        }
+        const title = typeof body.title === 'string' ? body.title : body.prompt;
+        const initialPath =
+          typeof body.initialPath === 'string' ? body.initialPath : body.defaultPath;
         const selected = await systemPathPicker.pickPath({
           ...(body.mode !== undefined ? { mode: body.mode } : {}),
-          ...(typeof body.title === 'string' ? { title: body.title } : {}),
-          ...(typeof body.initialPath === 'string' ? { initialPath: body.initialPath } : {})
+          ...(typeof title === 'string' ? { title } : {}),
+          ...(typeof initialPath === 'string' ? { initialPath } : {})
         });
         if (selected.cancelled || !selected.path) {
-          return { cancelled: true, path: null, registeredRoot: null };
+          const cancelled = { cancelled: true, path: null, registeredRoot: null };
+          return isUiClientRequest(request) ? wrapUiData(cancelled) : cancelled;
         }
         if (selected.path.includes('\0')) {
           throw badRequest('picked path must not contain NUL bytes');
@@ -711,18 +724,19 @@ export function createWorkspaceDrawerModule(
         }
         const registeredRoot = stat.isDirectory() ? resolvedPath : path.dirname(resolvedPath);
         allowedRoots.registerRoot(registeredRoot);
-        return {
+        const payload = {
           cancelled: false,
           path: resolvedPath,
           registeredRoot,
           isDirectory: stat.isDirectory()
         };
+        return isUiClientRequest(request) ? wrapUiData(payload) : payload;
       });
 
-      app.get('/api/local-apps', async () => {
+      app.get('/api/local-apps', async (request) => {
         const rawApps = localAppsProvider.list();
-        const apps: LocalAppDescriptor[] = rawApps.map((app) => ({ ...app }));
-        return {
+        const apps = rawApps.map((app) => ({ ...app, available: app.installed }));
+        const payload = {
           apps,
           availableApps: apps.filter((app) => app.installed),
           editors: apps.filter((app) => app.kind === 'editor'),
@@ -731,6 +745,105 @@ export function createWorkspaceDrawerModule(
           installedIds: apps.filter((app) => app.installed).map((app) => app.id),
           platform: process.platform
         };
+        return isUiClientRequest(request) ? wrapUiData(payload) : payload;
+      });
+
+      app.get('/api/workspace-tree', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        if (typeof query.directory !== 'string' || query.directory.trim().length === 0) {
+          throw badRequest('directory query parameter is required');
+        }
+        if (query.directory.includes('\0')) {
+          throw badRequest('directory must not contain NUL bytes');
+        }
+        const directoryAbs = path.resolve(expandHomeDirectory(query.directory.trim()));
+        let dirStat: fs.Stats;
+        try {
+          dirStat = fs.statSync(directoryAbs);
+        } catch {
+          throw notFound('Directory does not exist', 'directory_not_found');
+        }
+        if (!dirStat.isDirectory()) {
+          throw badRequest('directory must point to a directory', 'not_a_directory');
+        }
+        const realRoot = fs.realpathSync(directoryAbs);
+        let allowed = allowedRoots.isPathAllowed
+          ? allowedRoots.isPathAllowed(realRoot)
+          : allowedRoots.isAllowedRoot(realRoot);
+        if (!allowed && request.accessContext?.authMode === 'local_loopback') {
+          try {
+            allowedRoots.registerRoot(directoryAbs);
+          } catch {
+            // Ignore registration failure; local loopback may still browse the directory.
+          }
+          allowed = true;
+        }
+        if (!allowed) {
+          throw forbidden('Directory is outside allowed workspace roots', 'root_not_allowed');
+        }
+        const rawRel = typeof query.path === 'string' ? query.path : '';
+        if (rawRel.includes('\0')) throw badRequest('path must not contain NUL bytes');
+        if (path.isAbsolute(rawRel)) {
+          throw forbidden('path must be relative to the directory', 'path_outside_root');
+        }
+        const candidate = path.resolve(realRoot, rawRel);
+        if (!isInside(candidate, realRoot)) {
+          throw forbidden('path escapes the directory', 'path_outside_root');
+        }
+        let target: string;
+        try {
+          target = fs.realpathSync(candidate);
+        } catch {
+          throw notFound('Path does not exist', 'path_not_found');
+        }
+        if (!isInside(target, realRoot)) {
+          throw forbidden('path resolves outside the directory', 'path_outside_root');
+        }
+        let targetStat: fs.Stats;
+        try {
+          targetStat = fs.statSync(target);
+        } catch {
+          throw notFound('Path does not exist', 'path_not_found');
+        }
+        if (!targetStat.isDirectory()) {
+          throw badRequest('path must point to a directory', 'not_a_directory');
+        }
+        const rawEntries = fs.readdirSync(target, { withFileTypes: true });
+        const entries: Array<{
+          readonly name: string;
+          readonly path: string;
+          readonly kind: 'directory' | 'file';
+          readonly expandable: boolean;
+          readonly sizeBytes: number;
+          readonly ignoredOrHeavy: boolean;
+          readonly referenceable: boolean;
+        }> = [];
+        for (const entry of rawEntries) {
+          const fullPath = path.join(target, entry.name);
+          let lstat: fs.Stats;
+          try {
+            lstat = fs.lstatSync(fullPath);
+          } catch {
+            continue;
+          }
+          if (lstat.isSymbolicLink()) continue;
+          const isDir = lstat.isDirectory();
+          const ignoredOrHeavy = HEAVY_ENTRY_NAMES.has(entry.name) || entry.name.startsWith('.');
+          entries.push({
+            name: entry.name,
+            path: relPosix(realRoot, fullPath),
+            kind: isDir ? 'directory' : 'file',
+            expandable: isDir,
+            sizeBytes: lstat.isFile() ? lstat.size : 0,
+            ignoredOrHeavy,
+            referenceable: !isDir && !ignoredOrHeavy
+          });
+        }
+        entries.sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        });
+        return wrapUiData({ entries });
       });
 
       app.post('/api/workspace/open-local', async (request) => {

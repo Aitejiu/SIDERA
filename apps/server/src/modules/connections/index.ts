@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type {
   AgentProfile,
@@ -6,7 +8,10 @@ import type {
   McpServerRecord,
   SecretStorePort
 } from '@sidera/agent';
-import { asRecord, badRequest, forbidden, notFound, optionalRecord } from '../../shared/http-errors.js';
+import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
+import { asRecord, badRequest, conflict, forbidden, notFound, optionalRecord } from '../../shared/http-errors.js';
+import type { ResourceArchiveStore } from '../../shared/resource-archive-store.js';
+import { wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import {
   createMemoryStore,
   isMemoryScope,
@@ -22,6 +27,9 @@ export interface ConnectionsModuleOptions {
   readonly profiles?: AgentProfileRegistry;
   readonly dataDir?: string;
   readonly memoryStore?: MemoryStore;
+  readonly hostHomeDir?: string;
+  readonly resourceMetaStore?: ResourceArchiveStore;
+  readonly uiEvents?: UiEventBus;
 }
 
 export interface ConnectionsModule {
@@ -245,11 +253,322 @@ function createInMemoryMemoryStore(): MemoryStore {
   };
 }
 
+interface CredentialMeta {
+  readonly credentialId: string;
+  readonly alias: string;
+  readonly usage: 'model-provider' | 'mcp';
+  readonly providerId: string;
+  readonly status: 'active' | 'revoked';
+  readonly version: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+interface MemoryConnectionRecord {
+  readonly connectionId: string;
+  readonly name: string;
+  readonly description: string;
+  readonly archived: boolean;
+  readonly revision: number;
+}
+
+function normalizeCredentialMeta(raw: unknown): CredentialMeta | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.credentialId !== 'string' ||
+    record.credentialId.trim().length === 0 ||
+    typeof record.alias !== 'string' ||
+    record.alias.trim().length === 0
+  ) {
+    return null;
+  }
+  const now = new Date().toISOString();
+  return {
+    credentialId: record.credentialId.trim(),
+    alias: record.alias.trim(),
+    usage: record.usage === 'mcp' ? 'mcp' : 'model-provider',
+    providerId: typeof record.providerId === 'string' ? record.providerId : '',
+    status: record.status === 'revoked' ? 'revoked' : 'active',
+    version:
+      typeof record.version === 'number' && Number.isInteger(record.version) && record.version >= 1
+        ? record.version
+        : 1,
+    createdAt: typeof record.createdAt === 'string' ? record.createdAt : now,
+    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : now
+  };
+}
+
+function normalizeMemoryConnection(raw: unknown): MemoryConnectionRecord | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.connectionId !== 'string' ||
+    record.connectionId.trim().length === 0 ||
+    typeof record.name !== 'string' ||
+    record.name.trim().length === 0
+  ) {
+    return null;
+  }
+  const revision =
+    typeof record.revision === 'number' &&
+    Number.isInteger(record.revision) &&
+    record.revision >= 1
+      ? record.revision
+      : 1;
+  return {
+    connectionId: record.connectionId.trim(),
+    name: record.name.trim(),
+    description: typeof record.description === 'string' ? record.description : '',
+    archived: record.archived === true,
+    revision
+  };
+}
+
+function parseIncludeArchivedFlag(rawQuery: unknown): boolean {
+  if (typeof rawQuery !== 'object' || rawQuery === null) return false;
+  const query = rawQuery as Record<string, unknown>;
+  const value = query.includeArchived;
+  return value === true || value === 'true' || value === '1' || value === 1;
+}
+
+function parseIncludeRevokedFlag(rawQuery: unknown): boolean {
+  if (typeof rawQuery !== 'object' || rawQuery === null) return false;
+  const query = rawQuery as Record<string, unknown>;
+  const value = query.includeRevoked;
+  return value === true || value === 'true' || value === '1' || value === 1;
+}
+
+function mcpSourceLabel(sourcePath: string): string {
+  const normalized = sourcePath.split(path.sep).join('/');
+  if (normalized.includes('/.claude')) return 'claude';
+  if (normalized.includes('/.codex')) return 'codex';
+  if (normalized.includes('/.cursor')) return 'cursor';
+  if (normalized.includes('/.gemini')) return 'gemini';
+  if (normalized.includes('/.config/opencode')) return 'opencode';
+  return path.basename(path.dirname(sourcePath)) || 'host';
+}
+
+function normalizeMcpValueMap(raw: unknown, label: string): Record<string, McpValue> | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw badRequest(`${label} must be an object map`);
+  }
+  const result: Record<string, McpValue> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'string') {
+      result[key] = { kind: 'literal', value };
+    } else if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      const record = value as Record<string, unknown>;
+      if (record.kind === 'literal' && typeof record.value === 'string') {
+        result[key] = { kind: 'literal', value: record.value };
+      } else if (
+        record.kind === 'secret' &&
+        typeof record.secretKey === 'string' &&
+        record.secretKey.trim().length > 0
+      ) {
+        result[key] = { kind: 'secret', secretKey: record.secretKey.trim() };
+      } else {
+        throw badRequest(`${label}.${key} must be a string or MCP value`);
+      }
+    } else {
+      throw badRequest(`${label}.${key} must be a string or MCP value`);
+    }
+  }
+  return result;
+}
+
+function parseMcpDefinitionForUi(
+  name: string,
+  rawDefinition: unknown,
+  options: { readonly requireName?: boolean } = {}
+): Record<string, unknown> {
+  if (typeof rawDefinition !== 'object' || rawDefinition === null || Array.isArray(rawDefinition)) {
+    throw badRequest('MCP definition must be an object');
+  }
+  const raw = rawDefinition as Record<string, unknown>;
+  const source =
+    raw.definition && typeof raw.definition === 'object' && !Array.isArray(raw.definition)
+      ? (raw.definition as Record<string, unknown>)
+      : raw;
+  const typeRaw =
+    typeof source.transport === 'string'
+      ? source.transport
+      : typeof source.type === 'string'
+        ? source.type
+        : undefined;
+  const isHttp =
+    typeRaw === 'http' ||
+    typeRaw === 'sse' ||
+    source.http === true ||
+    (source.url !== undefined && source.command === undefined);
+  if (isHttp) {
+    if (typeof source.url !== 'string' || source.url.trim().length === 0) {
+      throw badRequest('MCP HTTP definition requires a non-empty url');
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(source.url.trim());
+    } catch {
+      throw badRequest('MCP HTTP url is invalid');
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw badRequest('MCP HTTP url must use http:// or https://');
+    }
+    if (
+      source.headers !== undefined &&
+      (typeof source.headers !== 'object' ||
+        source.headers === null ||
+        Array.isArray(source.headers))
+    ) {
+      throw badRequest('MCP headers must be an object map');
+    }
+    return {
+      transport: 'http',
+      url: source.url.trim(),
+      ...(source.headers !== undefined
+        ? { headers: normalizeMcpValueMap(source.headers, 'headers') }
+        : {})
+    };
+  }
+  if (typeof source.command !== 'string' || source.command.trim().length === 0) {
+    throw badRequest('MCP stdio definition requires a non-empty command');
+  }
+  if (
+    source.args !== undefined &&
+    (!Array.isArray(source.args) || source.args.some((entry) => typeof entry !== 'string'))
+  ) {
+    throw badRequest('MCP args must be an array of strings');
+  }
+  if (source.cwd !== undefined && typeof source.cwd !== 'string') {
+    throw badRequest('MCP cwd must be a string');
+  }
+  return {
+    transport: 'stdio',
+    command: source.command.trim(),
+    ...(Array.isArray(source.args) ? { args: [...(source.args as string[])] } : {}),
+    ...(typeof source.cwd === 'string' ? { cwd: source.cwd } : {}),
+    ...(source.env !== undefined ? { env: normalizeMcpValueMap(source.env, 'env') } : {})
+  };
+}
+
+function toMcpServerRecord(name: string, definition: Record<string, unknown>): McpServerRecord {
+  if (definition.transport === 'http') {
+    return {
+      name,
+      transport: 'http',
+      url: String(definition.url ?? ''),
+      ...(definition.headers && typeof definition.headers === 'object'
+        ? { headers: definition.headers as Readonly<Record<string, McpValue>> }
+        : {})
+    };
+  }
+  return {
+    name,
+    transport: 'stdio',
+    command: String(definition.command ?? ''),
+    ...(Array.isArray(definition.args) ? { args: [...(definition.args as string[])] } : {}),
+    ...(definition.env && typeof definition.env === 'object'
+      ? { env: definition.env as Readonly<Record<string, McpValue>> }
+      : {})
+  };
+}
+
 export function createConnectionsModule(options: ConnectionsModuleOptions): ConnectionsModule {
   const { mcps, secretStore, profiles } = options;
   const memoryStore =
     options.memoryStore ??
     (options.dataDir ? createMemoryStore(options.dataDir) : createInMemoryMemoryStore());
+
+  const l4Dir = options.dataDir ? path.join(path.resolve(options.dataDir), 'l4') : null;
+  const credentialsFile = l4Dir ? path.join(l4Dir, 'credentials-meta.json') : null;
+  const memoryConnectionsFile = l4Dir ? path.join(l4Dir, 'memory-connections.json') : null;
+  const credentials: CredentialMeta[] = [];
+  if (credentialsFile) {
+    const loaded = readJsonFile<{ readonly credentials?: unknown[] } | null>(
+      credentialsFile,
+      null
+    );
+    if (Array.isArray(loaded?.credentials)) {
+      for (const raw of loaded.credentials) {
+        const normalized = normalizeCredentialMeta(raw);
+        if (normalized) credentials.push(normalized);
+      }
+    }
+  }
+  const saveCredentials = (): void => {
+    if (!credentialsFile) return;
+    writeJsonAtomic0600(credentialsFile, { version: 1, credentials });
+  };
+
+  const memoryConnections: MemoryConnectionRecord[] = [];
+  if (memoryConnectionsFile) {
+    const loaded = readJsonFile<{ readonly connections?: unknown[] } | null>(
+      memoryConnectionsFile,
+      null
+    );
+    if (Array.isArray(loaded?.connections)) {
+      for (const raw of loaded.connections) {
+        const normalized = normalizeMemoryConnection(raw);
+        if (normalized) memoryConnections.push(normalized);
+      }
+    }
+  }
+  if (!memoryConnections.some((entry) => entry.connectionId === 'mem:default')) {
+    memoryConnections.unshift({
+      connectionId: 'mem:default',
+      name: '共享记忆库',
+      description: '工作台本地持久化记忆实体库',
+      archived: false,
+      revision: 1
+    });
+  }
+  const saveMemoryConnections = (): void => {
+    if (!memoryConnectionsFile) return;
+    writeJsonAtomic0600(memoryConnectionsFile, {
+      version: 1,
+      connections: memoryConnections
+    });
+  };
+  if (memoryConnectionsFile) saveMemoryConnections();
+
+  const serializeMemoryConnection = (entry: MemoryConnectionRecord): Record<string, unknown> => ({
+    ...entry,
+    resourceId: entry.connectionId,
+    resourceRef: { resourceId: entry.connectionId, revision: entry.revision }
+  });
+
+  const publishCatalog = (resource: string): void => {
+    options.uiEvents?.publish('catalog.changed', { resource });
+  };
+
+  const discoverMcpRows = async (): Promise<readonly Record<string, unknown>[]> => {
+    const discovered = await mcps.discoverHostMcpServers(
+      options.hostHomeDir ? { homeDir: options.hostHomeDir } : {}
+    );
+    const existing = new Set((await mcps.listServers()).map((server) => server.name));
+    return discovered.map((item) => {
+      const envKeys = [...(item.envKeys ?? [])];
+      const headerKeys = [...(item.headerNames ?? [])];
+      const summary =
+        item.transport === 'http'
+          ? (item.url ?? '')
+          : [item.command, ...(item.args ?? [])].filter(Boolean).join(' ');
+      return {
+        key: `${item.sourcePath}::${item.name}`,
+        name: item.name,
+        source: mcpSourceLabel(item.sourcePath),
+        sourcePath: item.sourcePath,
+        transport: item.transport,
+        summary,
+        importable: true,
+        status: existing.has(item.name) ? 'already_imported' : 'new',
+        hasInlineEnv: envKeys.length > 0 || headerKeys.length > 0 || item.sensitiveKeys.length > 0,
+        envKeys,
+        headerKeys
+      };
+    });
+  };
 
   const validateProfileIds = (ids: readonly string[]): void => {
     if (ids.length === 0) return;
@@ -293,6 +612,462 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
     name: 'connections',
 
     register(app: FastifyInstance): void {
+      app.get('/api/mcp/host-discovered', async () => wrapUiData(await discoverMcpRows()));
+
+      app.post('/api/mcp/import-host', async (request) => {
+        const body = asRecord(request.body);
+        if (!Array.isArray(body.keys)) {
+          throw badRequest('keys must be an array of discovered MCP keys');
+        }
+        const discovered = await mcps.discoverHostMcpServers(
+          options.hostHomeDir ? { homeDir: options.hostHomeDir } : {}
+        );
+        const byKey = new Map<string, (typeof discovered)[number]>();
+        for (const item of discovered) {
+          byKey.set(`${item.sourcePath}::${item.name}`, item);
+        }
+        let created = 0;
+        for (const rawKey of body.keys) {
+          if (typeof rawKey !== 'string' || rawKey.trim().length === 0) {
+            throw badRequest('keys entries must be non-empty strings');
+          }
+          const key = rawKey.trim();
+          const item = byKey.get(key) ?? discovered.find((entry) => entry.sourcePath === key);
+          if (!item) continue;
+          const env: Record<string, McpValue> | undefined =
+            item.envKeys && item.envKeys.length > 0
+              ? Object.fromEntries(
+                  item.envKeys.map((entry) => [
+                    entry,
+                    { kind: 'literal' as const, value: '' }
+                  ])
+                )
+              : undefined;
+          const headers: Record<string, McpValue> | undefined =
+            item.headerNames && item.headerNames.length > 0
+              ? Object.fromEntries(
+                  item.headerNames.map((entry) => [
+                    entry,
+                    { kind: 'literal' as const, value: '' }
+                  ])
+                )
+              : undefined;
+          const record: McpServerRecord =
+            item.transport === 'http'
+              ? {
+                  name: item.name,
+                  transport: 'http',
+                  url: item.url ?? '',
+                  ...(headers ? { headers } : {})
+                }
+              : {
+                  name: item.name,
+                  transport: 'stdio',
+                  command: item.command ?? 'npx',
+                  ...(item.args ? { args: [...item.args] } : {}),
+                  ...(env ? { env } : {})
+                };
+          await mcps.upsertServer(record);
+          created += 1;
+          if (options.resourceMetaStore) {
+            const resourceId = `mcp:${item.name}`;
+            const existing = options.resourceMetaStore.get(resourceId);
+            const summary =
+              item.transport === 'http'
+                ? (item.url ?? '')
+                : [item.command, ...(item.args ?? [])].filter(Boolean).join(' ');
+            options.resourceMetaStore.set(resourceId, {
+              archived: existing?.archived ?? false,
+              revision: existing?.revision ?? 1,
+              description: summary,
+              sources: [mcpSourceLabel(item.sourcePath)]
+            });
+          }
+        }
+        if (created > 0) publishCatalog('resources');
+        return wrapUiData({ counts: { created } });
+      });
+
+      app.post('/api/mcp/parse-json', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.json !== 'string' || body.json.trim().length === 0) {
+          throw badRequest('json must be a non-empty string');
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(body.json) as unknown;
+        } catch {
+          throw badRequest('Invalid MCP JSON', 'invalid_mcp_json');
+        }
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          throw badRequest('MCP JSON must be an object', 'invalid_mcp_json');
+        }
+        const root = parsed as Record<string, unknown>;
+        const entries: Array<{ readonly name: string; readonly def: unknown }> = [];
+        const serversMap =
+          root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
+            ? (root.mcpServers as Record<string, unknown>)
+            : root.servers && typeof root.servers === 'object' && !Array.isArray(root.servers)
+              ? (root.servers as Record<string, unknown>)
+              : null;
+        if (serversMap) {
+          for (const [name, def] of Object.entries(serversMap)) {
+            entries.push({ name, def });
+          }
+        } else if (
+          typeof root.name === 'string' &&
+          root.name.trim().length > 0 &&
+          (root.command !== undefined || root.url !== undefined)
+        ) {
+          entries.push({ name: root.name.trim(), def: root });
+        } else if (root.command !== undefined || root.url !== undefined) {
+          entries.push({ name: 'mcp-server', def: root });
+        } else {
+          const keys = Object.keys(root);
+          if (keys.length === 1) {
+            const only = root[keys[0]!];
+            if (typeof only === 'object' && only !== null && !Array.isArray(only)) {
+              entries.push({ name: keys[0]!, def: only });
+            }
+          }
+        }
+        if (entries.length === 0) {
+          throw badRequest('No MCP server definitions found in JSON', 'invalid_mcp_json');
+        }
+        const servers = entries.map(({ name, def }) => {
+          if (name.trim().length === 0) {
+            throw badRequest('MCP server name must be a non-empty string', 'invalid_mcp_json');
+          }
+          return {
+            name: name.trim(),
+            definition: parseMcpDefinitionForUi(name.trim(), def)
+          };
+        });
+        return wrapUiData({ servers });
+      });
+
+      app.post('/api/mcp/probe', async (request) => {
+        const body = optionalRecord(request.body);
+        let target: string | McpServerRecord;
+        if (typeof body.resourceId === 'string' && body.resourceId.trim().length > 0) {
+          const rawId = body.resourceId.trim();
+          const name = rawId.startsWith('mcp:') ? rawId.slice('mcp:'.length).trim() : rawId;
+          const server = await mcps.getServer(name);
+          if (!server) throw notFound(`MCP server not found: ${name}`, 'mcp_not_found');
+          target = server;
+        } else if (
+          typeof body.definition === 'object' &&
+          body.definition !== null &&
+          !Array.isArray(body.definition)
+        ) {
+          if (request.accessContext?.authMode !== 'local_loopback') {
+            throw forbidden(
+              'Inline MCP server definitions require local loopback access',
+              'local_owner_required'
+            );
+          }
+          const definition = parseMcpDefinitionForUi('inline-probe', body.definition);
+          target = toMcpServerRecord('inline-probe', definition);
+        } else if (typeof body.name === 'string' && body.name.trim().length > 0) {
+          target = body.name.trim();
+        } else {
+          throw badRequest('Provide a resourceId or definition to probe');
+        }
+        if (body.timeoutMs !== undefined) {
+          if (
+            typeof body.timeoutMs !== 'number' ||
+            !Number.isFinite(body.timeoutMs) ||
+            body.timeoutMs <= 0
+          ) {
+            throw badRequest('timeoutMs must be a positive number');
+          }
+        }
+        const timeoutMs = typeof body.timeoutMs === 'number' ? body.timeoutMs : 8000;
+        const result = await mcps.probeServer(target, { secretStore, timeoutMs });
+        return wrapUiData({
+          ok: result.ok,
+          status: result.ok ? '连接成功' : '连接失败',
+          message: result.ok
+            ? `连接成功 · 发现 ${result.tools?.length ?? 0} 个工具`
+            : result.error || '连接失败',
+          tools: result.tools ?? []
+        });
+      });
+
+      app.get('/api/credentials', async (request) => {
+        const includeRevoked = parseIncludeRevokedFlag(request.query);
+        return wrapUiData(
+          credentials
+            .filter((credential) => includeRevoked || credential.status === 'active')
+            .map((credential) => ({ ...credential }))
+        );
+      });
+
+      app.post('/api/credentials', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.alias !== 'string' || body.alias.trim().length === 0) {
+          throw badRequest('alias must be a non-empty string');
+        }
+        const usage = body.usage === undefined ? 'model-provider' : body.usage;
+        if (usage !== 'model-provider' && usage !== 'mcp') {
+          throw badRequest('usage must be model-provider or mcp');
+        }
+        if (body.providerId !== undefined && typeof body.providerId !== 'string') {
+          throw badRequest('providerId must be a string');
+        }
+        const now = new Date().toISOString();
+        const credential: CredentialMeta = {
+          credentialId: `cred-${randomUUID()}`,
+          alias: body.alias.trim(),
+          usage,
+          providerId: typeof body.providerId === 'string' ? body.providerId.trim() : '',
+          status: 'active',
+          version: 1,
+          createdAt: now,
+          updatedAt: now
+        };
+        credentials.push(credential);
+        saveCredentials();
+        publishCatalog('credentials');
+        return wrapUiData({ ...credential });
+      });
+
+      app.put('/api/credentials/:credentialId/secret', async (request) => {
+        const params = (request.params ?? {}) as { credentialId?: string };
+        const credentialId =
+          typeof params.credentialId === 'string' ? params.credentialId.trim() : '';
+        if (credentialId.length === 0) throw badRequest('credentialId is required');
+        const index = credentials.findIndex((entry) => entry.credentialId === credentialId);
+        if (index < 0) throw notFound(`Credential not found: ${credentialId}`, 'credential_not_found');
+        const existing = credentials[index]!;
+        const body = asRecord(request.body);
+        if (typeof body.secret !== 'string' || body.secret.length === 0) {
+          throw badRequest('secret must be a non-empty string');
+        }
+        if (body.expectedVersion !== undefined) {
+          if (
+            typeof body.expectedVersion !== 'number' ||
+            !Number.isInteger(body.expectedVersion) ||
+            body.expectedVersion < 1
+          ) {
+            throw badRequest('expectedVersion must be a positive integer');
+          }
+          if (body.expectedVersion !== existing.version) {
+            throw conflict(
+              `Credential version conflict: expected ${body.expectedVersion}, current ${existing.version}`,
+              'revision_conflict'
+            );
+          }
+        }
+        await secretStore.setSecret(existing.credentialId, body.secret);
+        await secretStore.setSecret(existing.alias, body.secret);
+        const updated: CredentialMeta = {
+          ...existing,
+          version: existing.version + 1,
+          updatedAt: new Date().toISOString()
+        };
+        credentials[index] = updated;
+        saveCredentials();
+        publishCatalog('credentials');
+        return wrapUiData({ ...updated });
+      });
+
+      app.post('/api/credentials/:credentialId/revoke', async (request) => {
+        const params = (request.params ?? {}) as { credentialId?: string };
+        const credentialId =
+          typeof params.credentialId === 'string' ? params.credentialId.trim() : '';
+        if (credentialId.length === 0) throw badRequest('credentialId is required');
+        const index = credentials.findIndex((entry) => entry.credentialId === credentialId);
+        if (index < 0) throw notFound(`Credential not found: ${credentialId}`, 'credential_not_found');
+        const existing = credentials[index]!;
+        const body = optionalRecord(request.body);
+        if (body.expectedVersion !== undefined) {
+          if (
+            typeof body.expectedVersion !== 'number' ||
+            !Number.isInteger(body.expectedVersion) ||
+            body.expectedVersion < 1
+          ) {
+            throw badRequest('expectedVersion must be a positive integer');
+          }
+          if (body.expectedVersion !== existing.version) {
+            throw conflict(
+              `Credential version conflict: expected ${body.expectedVersion}, current ${existing.version}`,
+              'revision_conflict'
+            );
+          }
+        }
+        await secretStore.deleteSecret(existing.credentialId);
+        const otherActiveWithAlias = credentials.some(
+          (entry) =>
+            entry.credentialId !== existing.credentialId &&
+            entry.alias === existing.alias &&
+            entry.status === 'active'
+        );
+        if (!otherActiveWithAlias) {
+          try {
+            await secretStore.deleteSecret(existing.alias);
+          } catch {
+            // Best-effort alias cleanup.
+          }
+        }
+        const updated: CredentialMeta = {
+          ...existing,
+          status: 'revoked',
+          updatedAt: new Date().toISOString()
+        };
+        credentials[index] = updated;
+        saveCredentials();
+        publishCatalog('credentials');
+        return wrapUiData({ ...updated });
+      });
+
+      app.get('/api/memory-connections', async (request) => {
+        const includeArchived = parseIncludeArchivedFlag(request.query);
+        return wrapUiData(
+          memoryConnections
+            .filter((entry) => includeArchived || !entry.archived)
+            .map(serializeMemoryConnection)
+        );
+      });
+
+      app.post('/api/memory-connections', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.name !== 'string' || body.name.trim().length === 0) {
+          throw badRequest('name must be a non-empty string');
+        }
+        if (body.description !== undefined && typeof body.description !== 'string') {
+          throw badRequest('description must be a string');
+        }
+        const entry: MemoryConnectionRecord = {
+          connectionId: `mem:${randomUUID()}`,
+          name: body.name.trim(),
+          description: typeof body.description === 'string' ? body.description : '',
+          archived: false,
+          revision: 1
+        };
+        memoryConnections.push(entry);
+        saveMemoryConnections();
+        publishCatalog('resources');
+        return wrapUiData(serializeMemoryConnection(entry));
+      });
+
+      app.post('/api/memory-connections/:connectionId/archive', async (request) => {
+        const params = (request.params ?? {}) as { connectionId?: string };
+        const connectionId =
+          typeof params.connectionId === 'string' ? params.connectionId.trim() : '';
+        if (connectionId.length === 0) throw badRequest('connectionId is required');
+        const index = memoryConnections.findIndex((entry) => entry.connectionId === connectionId);
+        if (index < 0) {
+          throw notFound(`Memory connection not found: ${connectionId}`, 'memory_connection_not_found');
+        }
+        const existing = memoryConnections[index]!;
+        const body = optionalRecord(request.body);
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          if (body.expectedRevision !== existing.revision) {
+            throw conflict(
+              `Memory connection revision conflict: expected ${body.expectedRevision}, current ${existing.revision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const updated: MemoryConnectionRecord = {
+          ...existing,
+          archived: true,
+          revision: existing.revision + 1
+        };
+        memoryConnections[index] = updated;
+        saveMemoryConnections();
+        publishCatalog('resources');
+        return wrapUiData(serializeMemoryConnection(updated));
+      });
+
+      app.get('/api/memory-connections/:connectionId/items', async (request) => {
+        const params = (request.params ?? {}) as { connectionId?: string };
+        const connectionId =
+          typeof params.connectionId === 'string' ? params.connectionId.trim() : '';
+        if (connectionId.length === 0) throw badRequest('connectionId is required');
+        if (!memoryConnections.some((entry) => entry.connectionId === connectionId)) {
+          throw notFound(`Memory connection not found: ${connectionId}`, 'memory_connection_not_found');
+        }
+        const groups = new Map<
+          string,
+          { readonly name: string; readonly entityType: string; readonly observations: string[] }
+        >();
+        for (const entry of memoryStore.list()) {
+          if (entry.scopeTarget !== connectionId) continue;
+          let group = groups.get(entry.title);
+          if (!group) {
+            group = { name: entry.title, entityType: entry.scope, observations: [] };
+            groups.set(entry.title, group);
+          }
+          group.observations.push(entry.content);
+        }
+        return wrapUiData({ entities: [...groups.values()] });
+      });
+
+      app.post('/api/memory-connections/:connectionId/items', async (request) => {
+        const params = (request.params ?? {}) as { connectionId?: string };
+        const connectionId =
+          typeof params.connectionId === 'string' ? params.connectionId.trim() : '';
+        if (connectionId.length === 0) throw badRequest('connectionId is required');
+        if (!memoryConnections.some((entry) => entry.connectionId === connectionId)) {
+          throw notFound(`Memory connection not found: ${connectionId}`, 'memory_connection_not_found');
+        }
+        const body = asRecord(request.body);
+        if (typeof body.entityName !== 'string' || body.entityName.trim().length === 0) {
+          throw badRequest('entityName must be a non-empty string');
+        }
+        if (typeof body.observation !== 'string' || body.observation.trim().length === 0) {
+          throw badRequest('observation must be a non-empty string');
+        }
+        memoryStore.create({
+          title: body.entityName.trim(),
+          content: body.observation.trim(),
+          scope: 'global',
+          scopeTarget: connectionId
+        });
+        return wrapUiData({ added: true });
+      });
+
+      app.post('/api/memory-connections/:connectionId/items/delete', async (request) => {
+        const params = (request.params ?? {}) as { connectionId?: string };
+        const connectionId =
+          typeof params.connectionId === 'string' ? params.connectionId.trim() : '';
+        if (connectionId.length === 0) throw badRequest('connectionId is required');
+        if (!memoryConnections.some((entry) => entry.connectionId === connectionId)) {
+          throw notFound(`Memory connection not found: ${connectionId}`, 'memory_connection_not_found');
+        }
+        const body = asRecord(request.body);
+        if (typeof body.entityName !== 'string' || body.entityName.trim().length === 0) {
+          throw badRequest('entityName must be a non-empty string');
+        }
+        if (typeof body.observation !== 'string' || body.observation.trim().length === 0) {
+          throw badRequest('observation must be a non-empty string');
+        }
+        const entityName = body.entityName.trim();
+        const observation = body.observation.trim();
+        const matches = memoryStore
+          .list()
+          .filter(
+            (entry) =>
+              entry.scopeTarget === connectionId &&
+              entry.title === entityName &&
+              entry.content === observation
+          );
+        let deleted = 0;
+        for (const entry of matches) {
+          if (memoryStore.remove(entry.id)) deleted += 1;
+        }
+        return wrapUiData({ deleted: deleted > 0 });
+      });
+
       app.get('/api/connections/mcp-templates', async () => ({
         templates: MCP_TEMPLATES.map((template) => ({
           ...template,

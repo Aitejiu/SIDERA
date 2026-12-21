@@ -57,6 +57,15 @@ import {
 } from './shared/skill-update-ports.js';
 import type { HostUsageScannerPort, SideraUsageReaderPort, SideraUsageRecord } from './shared/usage-ports.js';
 import type { ShareCliPort } from './shared/share-ports.js';
+import {
+  createResourceArchiveStore,
+  type ResourceArchiveStore
+} from './shared/resource-archive-store.js';
+import {
+  createRuntimeConfigStore,
+  type RuntimeConfigStore
+} from './shared/runtime-config-store.js';
+import { createUiEventBus, type UiEventBus } from './shared/ui-events.js';
 import type { TerminalChatLookupPort } from './shared/terminal-ports.js';
 import type {
   LocalAppLauncherPort,
@@ -88,6 +97,10 @@ import {
   createRolesModule,
   type RolesModule
 } from './modules/roles/index.js';
+import {
+  createResourcesModule,
+  type ResourcesModule
+} from './modules/resources/index.js';
 import { createRuntimesModule, type RuntimesModule } from './modules/runtimes/index.js';
 import { createSharesModule, type SharesModule } from './modules/shares/index.js';
 import { createSkillsModule, type SkillsModule } from './modules/skills/index.js';
@@ -150,6 +163,7 @@ export interface SideraCompositionModules {
   readonly roles: RolesModule;
   readonly skills: SkillsModule;
   readonly connections: ConnectionsModule;
+  readonly resources: ResourcesModule;
   readonly chats: ChatsModule;
   readonly taskSpace: TaskSpaceModule;
   readonly shares: SharesModule;
@@ -172,6 +186,9 @@ export interface SideraComposition {
   readonly chatMetadataStore: ChatMetadataStore;
   readonly roleMetadataStore: RoleMetadataStore;
   readonly runtimeStatus: ChatRuntimeStatusRegistry;
+  readonly runtimeConfigStore: RuntimeConfigStore;
+  readonly resourceMetaStore: ResourceArchiveStore;
+  readonly uiEvents: UiEventBus;
   readonly cliToken: string;
   readonly modules: SideraCompositionModules;
   dispose(): Promise<void>;
@@ -214,6 +231,9 @@ export async function createSideraComposition(
   const dataDir = path.resolve(options.dataDir);
   const dirs = ensureDataDirs(dataDir);
   const defaultWorkspaceCwd = path.resolve(options.defaultWorkspaceCwd ?? process.cwd());
+  const uiEvents = createUiEventBus();
+  const resourceMetaStore = createResourceArchiveStore(dataDir);
+  const runtimeConfigStore = createRuntimeConfigStore(dataDir);
 
   const cliToken =
     typeof options.cliToken === 'string' && options.cliToken.trim().length > 0
@@ -432,11 +452,29 @@ export async function createSideraComposition(
     }
   };
 
+  let federationModuleRef: FederationModule | null = null;
   const remoteAccessModule = createRemoteAccessModule({
     dataDir,
     ...(options.networkInterfacesProvider !== undefined
       ? { networkInterfacesProvider: options.networkInterfacesProvider }
-      : {})
+      : {}),
+    getMachineId: () => federationModuleRef?.getSelfMachineId() ?? '',
+    getListenPort: () => {
+      try {
+        const parsed = new URL(runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520');
+        if (parsed.port.length > 0) return Number(parsed.port);
+        return parsed.protocol === 'https:' ? 443 : 80;
+      } catch {
+        return 4520;
+      }
+    },
+    getListenHost: () => {
+      try {
+        return new URL(runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520').hostname;
+      } catch {
+        return '127.0.0.1';
+      }
+    }
   });
   if (options.remoteEnabled !== undefined) {
     remoteAccessModule.setRemoteEnabled(options.remoteEnabled === true);
@@ -455,7 +493,8 @@ export async function createSideraComposition(
       : {}),
     ...(options.usageCacheTtlMs !== undefined
       ? { usageCacheTtlMs: options.usageCacheTtlMs }
-      : {})
+      : {}),
+    uiEvents
   });
   const recentChatsPort =
     options.roleRecentChatsPort ?? options.recentChatsPort ?? defaultRecentChatsPort;
@@ -472,7 +511,10 @@ export async function createSideraComposition(
     resolveRuntimeCapabilities,
     roleMetadataStore,
     recentChatsPort,
-    aiDraftGenerator
+    aiDraftGenerator,
+    runtimeConfigStore,
+    uiEvents,
+    defaultRuntimeId: 'claude'
   });
   const remoteSkillFetcher =
     options.remoteSkillFetcher ?? createHttpRemoteSkillFetcher();
@@ -485,14 +527,26 @@ export async function createSideraComposition(
     ...(options.skillSourceStore !== undefined
       ? { sourceStore: options.skillSourceStore }
       : {}),
-    ...(options.skillJobStore !== undefined ? { jobStore: options.skillJobStore } : {})
+    ...(options.skillJobStore !== undefined ? { jobStore: options.skillJobStore } : {}),
+    resourceMetaStore,
+    uiEvents
   });
   const connectionsModule = createConnectionsModule({
     mcps: workspace.mcps,
     secretStore: workspace.secretStore,
     profiles: workspace.profiles,
     dataDir,
-    ...(options.memoryStore !== undefined ? { memoryStore: options.memoryStore } : {})
+    ...(options.memoryStore !== undefined ? { memoryStore: options.memoryStore } : {}),
+    ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
+    resourceMetaStore,
+    uiEvents
+  });
+  const resourcesModule = createResourcesModule({
+    skills: workspace.skills,
+    mcps: workspace.mcps,
+    dataDir,
+    resourceMetaStore,
+    uiEvents
   });
   const chatsModule = createChatsModule({
     workspace,
@@ -759,6 +813,7 @@ export async function createSideraComposition(
       : {}),
     ...(options.machineLabel !== undefined ? { machineLabel: options.machineLabel } : {})
   });
+  federationModuleRef = federationModule;
   const transferChatLookup: TransferChatLookupPort = {
     async lookupChat(chatId: string) {
       const state = await workspace.sessionStore.loadSessionState(chatId);
@@ -792,6 +847,7 @@ export async function createSideraComposition(
     roles: rolesModule,
     skills: skillsModule,
     connections: connectionsModule,
+    resources: resourcesModule,
     chats: chatsModule,
     taskSpace: taskSpaceModule,
     shares: sharesModule,
@@ -816,6 +872,9 @@ export async function createSideraComposition(
     chatMetadataStore,
     roleMetadataStore,
     runtimeStatus,
+    runtimeConfigStore,
+    resourceMetaStore,
+    uiEvents,
     cliToken,
     modules,
 
@@ -866,6 +925,11 @@ export async function createSideraComposition(
           modules.remoteAccess.dispose();
         } catch {
           // Best-effort module dispose.
+        }
+        try {
+          uiEvents.dispose();
+        } catch {
+          // Best-effort UI event stream cleanup.
         }
         try {
           askUserBroker.dispose();

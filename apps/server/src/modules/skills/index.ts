@@ -16,6 +16,8 @@ import {
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
+import type { ResourceArchiveStore } from '../../shared/resource-archive-store.js';
+import { isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import {
   createSkillSourceStore,
   createSkillUpdateJobStore,
@@ -38,6 +40,8 @@ export interface SkillsModuleOptions {
   readonly remoteSkillFetcher?: RemoteSkillFetcherPort;
   readonly sourceStore?: SkillSourceStore;
   readonly jobStore?: SkillUpdateJobStore;
+  readonly resourceMetaStore?: ResourceArchiveStore;
+  readonly uiEvents?: UiEventBus;
 }
 
 export interface SkillsModule {
@@ -675,6 +679,117 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   let jobChain: Promise<void> = Promise.resolve();
 
+  const publishResources = (): void => {
+    options.uiEvents?.publish('catalog.changed', { resource: 'resources' });
+  };
+
+  const skillSourceLabel = (dirPath: string): string => {
+    const normalized = path.resolve(dirPath).split(path.sep);
+    const joined = normalized.join('/');
+    if (joined.includes('/.agents/')) return 'agents';
+    if (joined.includes('/.claude/')) return 'claude';
+    if (joined.includes('/.codex/')) return 'codex';
+    if (joined.includes('/.gemini/')) return 'gemini';
+    if (joined.includes('/.config/opencode/')) return 'opencode';
+    return path.basename(path.dirname(path.resolve(dirPath))) || 'local';
+  };
+
+  const directorySnapshot = (
+    dirPath: string
+  ): { readonly hash: string; readonly fileCount: number } => {
+    const root = path.resolve(dirPath);
+    const entries: Array<{ readonly path: string; readonly buffer: Buffer }> = [];
+    const walk = (currentDir: string): void => {
+      let children: fs.Dirent[];
+      try {
+        children = fs.readdirSync(currentDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      children.sort((a, b) => a.name.localeCompare(b.name));
+      for (const child of children) {
+        if (child.name === '.DS_Store') continue;
+        const fullPath = path.join(currentDir, child.name);
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(fullPath);
+        } catch {
+          continue;
+        }
+        if (stat.isSymbolicLink()) continue;
+        if (stat.isDirectory()) {
+          walk(fullPath);
+          continue;
+        }
+        if (!stat.isFile()) continue;
+        entries.push({
+          path: path.relative(root, fullPath).split(path.sep).join('/'),
+          buffer: fs.readFileSync(fullPath)
+        });
+      }
+    };
+    walk(root);
+    entries.sort((a, b) => a.path.localeCompare(b.path));
+    const hash = createHash('sha256');
+    for (const entry of entries) {
+      hash.update(entry.path);
+      hash.update('\0');
+      hash.update(entry.buffer);
+      hash.update('\0');
+    }
+    return { hash: hash.digest('hex'), fileCount: entries.length };
+  };
+
+  const syncResourceMeta = (skill: SkillEntryRecord, sources?: readonly string[]): void => {
+    if (!options.resourceMetaStore) return;
+    const resourceId = `skill:${skill.slug}`;
+    const existing = options.resourceMetaStore.get(resourceId);
+    options.resourceMetaStore.set(resourceId, {
+      archived: existing?.archived ?? false,
+      revision: existing?.revision ?? 1,
+      description: skill.description,
+      sources: sources ?? existing?.sources ?? []
+    });
+  };
+
+  const strategyLabelFor = (channel: SkillSourceChannel): string => {
+    if (channel === 'github') return 'GitHub 技能源';
+    if (channel === 'well_known') return 'Well-Known 制品源';
+    if (channel === 'host_directory') return '本机技能目录';
+    return '本地自建';
+  };
+
+  const uiSkillJob = (job: SkillUpdateJob): Record<string, unknown> => {
+    const skill = skills.getSkill(job.slug);
+    const record = sourceStore.get(job.slug);
+    const channel = job.channel ?? record?.channel ?? 'local_created';
+    const updatedRoleIds = (profiles?.listProfiles() ?? [])
+      .filter((profile) => profile.skillSlugs.includes(job.slug))
+      .map((profile) => profile.id);
+    return {
+      jobId: job.id,
+      resourceId: `skill:${job.slug}`,
+      slug: job.slug,
+      name: skill?.name ?? job.slug,
+      status: job.status,
+      strategy: channel,
+      strategyLabel: strategyLabelFor(channel),
+      previousVersion: job.previousVersion ?? '',
+      currentVersion: job.latestVersion ?? '',
+      targetVersion: job.latestVersion ?? '',
+      updated: job.status === 'succeeded' && job.latestVersion !== job.previousVersion,
+      updatedRoleIds,
+      outputSummary: job.message ?? '',
+      errorMessage: job.error ?? '',
+      displayCommand: null,
+      queuedAt: job.queuedAt,
+      ...(job.finishedAt ? { finishedAt: job.finishedAt } : {})
+    };
+  };
+
+  const stripSkillResourceId = (value: string): string =>
+    value.startsWith('skill:') ? value.slice('skill:'.length).trim() : value.trim();
+
   const validateProfileIds = (ids: readonly string[]): void => {
     if (ids.length === 0) return;
     if (!profiles) {
@@ -1225,6 +1340,7 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
       pendingTimers.delete(timer);
       jobChain = jobChain
         .then(() => runJob(job.id))
+        .then(() => publishResources())
         .catch(() => {
           // Individual job failures are persisted by runJob.
         });
@@ -1256,6 +1372,7 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
       queuedAt: now
     };
     jobStore.save(job);
+    publishResources();
     scheduleJob(job);
     return job;
   };
@@ -1299,22 +1416,55 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
             throw badRequest('refresh must be 0 or 1');
           }
         }
-        return collectUpdates(refresh);
+        const result = await collectUpdates(refresh);
+        if (!isUiClientRequest(request)) return result;
+        const items: Record<string, Record<string, unknown>> = {};
+        for (const [slug, item] of Object.entries(result.items)) {
+          const skill = skills.getSkill(slug);
+          items[`skill:${slug}`] = {
+            resourceId: `skill:${slug}`,
+            name: skill?.name ?? slug,
+            skillSlug: slug,
+            installedVersion: item.installedVersion,
+            latestVersion: item.latestVersion,
+            status: item.updateAvailable ? 'update_available' : 'up_to_date',
+            updateAvailable: item.updateAvailable,
+            canOneClickUpdate: item.canOneClickUpdate,
+            strategy: item.channel,
+            strategyLabel: strategyLabelFor(item.channel),
+            sourceLabel: item.sourceLabel,
+            displayCommand: null,
+            reason: null,
+            checkedAt: item.lastCheckedAt ?? result.checkedAt
+          };
+        }
+        const jobs: Record<string, Record<string, unknown>> = {};
+        for (const job of result.jobs) jobs[job.id] = uiSkillJob(job);
+        return wrapUiData({
+          items,
+          jobs,
+          checkedAt: result.checkedAt,
+          cached: !refresh
+        });
       });
 
       app.post('/api/skills/updates/batch', async (request) => {
         const body = optionalRecord(request.body);
         let slugs: string[];
-        if (body.slugs !== undefined && body.slugs !== null) {
-          if (!Array.isArray(body.slugs)) {
-            throw badRequest('slugs must be an array of skill slugs');
+        const rawRequested =
+          body.resourceIds !== undefined && body.resourceIds !== null
+            ? body.resourceIds
+            : body.slugs;
+        if (rawRequested !== undefined && rawRequested !== null) {
+          if (!Array.isArray(rawRequested)) {
+            throw badRequest('resourceIds or slugs must be an array');
           }
           const requested: string[] = [];
-          for (const entry of body.slugs) {
+          for (const entry of rawRequested) {
             if (typeof entry !== 'string' || entry.trim().length === 0) {
-              throw badRequest('slugs entries must be non-empty strings');
+              throw badRequest('entries must be non-empty strings');
             }
-            requested.push(entry.trim());
+            requested.push(stripSkillResourceId(entry));
           }
           slugs = [...canonicalSkillSlugs(requested)];
         } else {
@@ -1333,12 +1483,17 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           slugs = candidates;
         }
         if (slugs.length === 0) {
-          return { batchId: null, jobs: [] };
+          return isUiClientRequest(request)
+            ? wrapUiData({ jobs: [] })
+            : { batchId: null, jobs: [] };
         }
         const batchId = `skill-batch-${randomUUID()}`;
         const jobs: SkillUpdateJob[] = [];
         for (const slug of slugs) {
           jobs.push(enqueueUpdateJob(slug, true, batchId));
+        }
+        if (isUiClientRequest(request)) {
+          return wrapUiData({ jobs: jobs.map(uiSkillJob) });
         }
         return { batchId, jobs };
       });
@@ -1369,13 +1524,111 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
 
       app.post('/api/skills/:slug/update', async (request) => {
         const params = (request.params ?? {}) as { slug?: string };
-        const rawSlug = typeof params.slug === 'string' ? params.slug.trim() : '';
+        const rawSlug = typeof params.slug === 'string' ? stripSkillResourceId(params.slug) : '';
         if (rawSlug.length === 0) throw badRequest('slug is required');
         const skill = skills.getSkill(rawSlug);
         if (!skill) throw notFound(`Skill not found: ${rawSlug}`, 'skill_not_found');
         ensureSkillSource(skill);
         const job = enqueueUpdateJob(skill.slug, false);
+        if (isUiClientRequest(request)) return wrapUiData(uiSkillJob(job));
         return { job, jobs: [job] };
+      });
+
+      app.get('/api/skills/host-discovered', async () => {
+        const discovered = skills.discoverHostSkills({ homeDir: hostHomeDir });
+        const rows = discovered.map((item) => {
+          const existing = skills.getSkill(item.slug);
+          const snapshot = directorySnapshot(item.sourceDir);
+          let status: 'new' | 'update_available' | 'already_up_to_date' = 'new';
+          if (existing) {
+            const installed = directorySnapshot(existing.sourceDir);
+            status = installed.hash === snapshot.hash ? 'already_up_to_date' : 'update_available';
+          }
+          return {
+            key: item.sourceDir,
+            slug: item.slug,
+            name: item.name,
+            description: item.description,
+            status,
+            importable: true,
+            sources: [skillSourceLabel(item.sourceDir)],
+            fileCount: snapshot.fileCount
+          };
+        });
+        return wrapUiData(rows);
+      });
+
+      app.post('/api/skills/import-host', async (request) => {
+        const body = asRecord(request.body);
+        if (!Array.isArray(body.keys)) {
+          throw badRequest('keys must be an array of skill source directories');
+        }
+        const imported: Array<Record<string, unknown>> = [];
+        for (const rawKey of body.keys) {
+          if (typeof rawKey !== 'string' || rawKey.trim().length === 0) {
+            throw badRequest('keys entries must be non-empty strings');
+          }
+          const sourceDir = path.resolve(rawKey.trim());
+          const skill = skills.importHostSkill(sourceDir);
+          recordSkillWrite(skill, { kind: 'host_import', sourceDir });
+          syncResourceMeta(skill, [skillSourceLabel(sourceDir)]);
+          imported.push({ ...skill, resourceId: `skill:${skill.slug}` });
+        }
+        if (imported.length > 0) publishResources();
+        return wrapUiData({ imported });
+      });
+
+      app.post('/api/skills/import-directory', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.directory !== 'string' || body.directory.trim().length === 0) {
+          throw badRequest('directory must be a non-empty string');
+        }
+        if (body.directory.includes('\0')) {
+          throw badRequest('directory must not contain NUL bytes');
+        }
+        const directory = path.resolve(body.directory.trim());
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(directory);
+        } catch {
+          throw badRequest(`Directory does not exist: ${directory}`, 'invalid_directory');
+        }
+        if (!stat.isDirectory()) {
+          throw badRequest('directory must point to a directory', 'invalid_directory');
+        }
+        const sourceDirs: string[] = [];
+        const directSkill = path.join(directory, 'SKILL.md');
+        let hasDirectSkill = false;
+        try {
+          hasDirectSkill = fs.lstatSync(directSkill).isFile();
+        } catch {
+          hasDirectSkill = false;
+        }
+        if (hasDirectSkill) {
+          sourceDirs.push(directory);
+        } else {
+          for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+            if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+            const childDir = path.join(directory, entry.name);
+            try {
+              if (fs.lstatSync(path.join(childDir, 'SKILL.md')).isFile()) {
+                sourceDirs.push(childDir);
+              }
+            } catch {
+              // Skip directories without SKILL.md.
+            }
+          }
+          sourceDirs.sort((a, b) => a.localeCompare(b));
+        }
+        const imported: Array<Record<string, unknown>> = [];
+        for (const sourceDir of sourceDirs) {
+          const skill = skills.importHostSkill(sourceDir);
+          recordSkillWrite(skill, { kind: 'host_import', sourceDir });
+          syncResourceMeta(skill, [skillSourceLabel(sourceDir)]);
+          imported.push({ ...skill, resourceId: `skill:${skill.slug}` });
+        }
+        if (imported.length > 0) publishResources();
+        return wrapUiData({ imported });
       });
 
       app.get('/api/skills/:slug', async (request) => {
@@ -1410,6 +1663,8 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           files
         });
         recordSkillWrite(skill, { kind: 'created' });
+        syncResourceMeta(skill);
+        publishResources();
         const assignedProfiles = assignSlugsToProfiles(assignIds, [skill.slug]);
         return {
           skill,
@@ -1437,6 +1692,8 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
         };
         const skill = skills.upsertSkill({ slug, files });
         recordSkillWrite(skill, { kind: 'edited' });
+        syncResourceMeta(skill);
+        publishResources();
         const assignedProfiles = assignSlugsToProfiles(assignIds, [skill.slug]);
         return {
           skill,
@@ -1502,8 +1759,10 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           const resolvedSourceDir = path.resolve(sourceDir);
           const skill = skills.importHostSkill(resolvedSourceDir);
           recordSkillWrite(skill, { kind: 'host_import', sourceDir: resolvedSourceDir });
+          syncResourceMeta(skill, [skillSourceLabel(resolvedSourceDir)]);
           return skill;
         });
+        if (imported.length > 0) publishResources();
         const assignedProfiles = assignSlugsToProfiles(
           assignIds,
           imported.map((skill) => skill.slug)

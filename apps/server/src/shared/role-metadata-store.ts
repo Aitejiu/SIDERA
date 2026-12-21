@@ -14,11 +14,28 @@ export interface RoleMetadata {
   readonly profileId: string;
   studioAuthority: boolean;
   ephemeral?: EphemeralRoleMetadata;
+  archived?: boolean;
+  revision?: number;
+  runtimeConfigId?: string;
+  model?: { readonly providerId?: string; readonly modelId: string } | null;
+  thinking?: { readonly variant?: string } | null;
+  memoryConnectionIds?: readonly string[];
+}
+
+export interface RoleMetadataPatch {
+  readonly studioAuthority?: boolean;
+  readonly archived?: boolean;
+  readonly revision?: number;
+  readonly runtimeConfigId?: string;
+  readonly model?: { readonly providerId?: string; readonly modelId: string } | null;
+  readonly thinking?: { readonly variant?: string } | null;
+  readonly memoryConnectionIds?: readonly string[];
 }
 
 export interface RoleMetadataStore {
   get(profileId: string): RoleMetadata;
   setStudioAuthority(profileId: string, studioAuthority: boolean): RoleMetadata;
+  update(profileId: string, patch: RoleMetadataPatch): RoleMetadata;
   setEphemeral(
     profileId: string,
     ephemeral: {
@@ -64,13 +81,71 @@ function normalizeRoleMetadata(profileId: string, raw: unknown): RoleMetadata {
       };
     }
   }
+  const revision =
+    typeof record.revision === 'number' &&
+    Number.isInteger(record.revision) &&
+    record.revision >= 1
+      ? record.revision
+      : 1;
+  const modelRaw = record.model;
+  let model: { readonly providerId?: string; readonly modelId: string } | null | undefined;
+  if (modelRaw === null) {
+    model = null;
+  } else if (typeof modelRaw === 'object' && modelRaw !== null && !Array.isArray(modelRaw)) {
+    const m = modelRaw as Record<string, unknown>;
+    if (typeof m.modelId === 'string' && m.modelId.trim().length > 0) {
+      model = {
+        ...(typeof m.providerId === 'string' && m.providerId.trim().length > 0
+          ? { providerId: m.providerId.trim() }
+          : {}),
+        modelId: m.modelId.trim()
+      };
+    }
+  }
+  const thinkingRaw = record.thinking;
+  let thinking: { readonly variant?: string } | null | undefined;
+  if (thinkingRaw === null) {
+    thinking = null;
+  } else if (
+    typeof thinkingRaw === 'object' &&
+    thinkingRaw !== null &&
+    !Array.isArray(thinkingRaw)
+  ) {
+    const t = thinkingRaw as Record<string, unknown>;
+    thinking = {
+      ...(typeof t.variant === 'string' && t.variant.trim().length > 0
+        ? { variant: t.variant.trim() }
+        : {})
+    };
+  }
+  const memoryConnectionIds = Array.isArray(record.memoryConnectionIds)
+    ? record.memoryConnectionIds.filter((entry): entry is string => typeof entry === 'string')
+    : [];
   return {
     profileId,
     studioAuthority:
       typeof record.studioAuthority === 'boolean'
         ? record.studioAuthority
         : profileId === 'manager',
-    ...(ephemeral ? { ephemeral } : {})
+    ...(ephemeral ? { ephemeral } : {}),
+    archived: record.archived === true,
+    revision,
+    ...(typeof record.runtimeConfigId === 'string' && record.runtimeConfigId.trim().length > 0
+      ? { runtimeConfigId: record.runtimeConfigId.trim() }
+      : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(thinking !== undefined ? { thinking } : {}),
+    memoryConnectionIds
+  };
+}
+
+function cloneRoleMetadata(entry: RoleMetadata): RoleMetadata {
+  return {
+    ...entry,
+    ...(entry.ephemeral ? { ephemeral: { ...entry.ephemeral } } : {}),
+    ...(entry.model ? { model: { ...entry.model } } : {}),
+    ...(entry.thinking ? { thinking: { ...entry.thinking } } : {}),
+    ...(entry.memoryConnectionIds ? { memoryConnectionIds: [...entry.memoryConnectionIds] } : {})
   };
 }
 
@@ -88,7 +163,7 @@ export function createRoleMetadataStore(dataDir: string): RoleMetadataStore {
     }
   }
   if (!roles.manager) {
-    roles.manager = { profileId: 'manager', studioAuthority: true };
+    roles.manager = normalizeRoleMetadata('manager', { studioAuthority: true });
   }
 
   const save = (): void => {
@@ -98,20 +173,61 @@ export function createRoleMetadataStore(dataDir: string): RoleMetadataStore {
 
   return {
     get(profileId: string): RoleMetadata {
-      return (
-        roles[profileId] ?? {
-          profileId,
-          studioAuthority: profileId === 'manager'
-        }
+      return cloneRoleMetadata(
+        roles[profileId] ?? normalizeRoleMetadata(profileId, { studioAuthority: profileId === 'manager' })
       );
     },
 
     setStudioAuthority(profileId: string, studioAuthority: boolean): RoleMetadata {
-      const existing = roles[profileId] ?? { profileId, studioAuthority: false };
+      const existing = roles[profileId] ?? normalizeRoleMetadata(profileId, {});
       const next: RoleMetadata = { ...existing, studioAuthority };
       roles[profileId] = next;
       save();
-      return next;
+      return cloneRoleMetadata(next);
+    },
+
+    update(profileId: string, patch: RoleMetadataPatch): RoleMetadata {
+      const existing = roles[profileId] ?? normalizeRoleMetadata(profileId, {});
+      const next: RoleMetadata = {
+        ...existing,
+        ...(patch.studioAuthority !== undefined
+          ? { studioAuthority: patch.studioAuthority }
+          : {}),
+        ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+        ...(patch.revision !== undefined
+          ? { revision: Math.max(1, Math.trunc(patch.revision)) }
+          : {}),
+        ...(patch.runtimeConfigId !== undefined
+          ? { runtimeConfigId: patch.runtimeConfigId }
+          : {}),
+        ...(patch.model !== undefined
+          ? {
+              model:
+                patch.model === null
+                  ? null
+                  : {
+                      ...(patch.model.providerId ? { providerId: patch.model.providerId } : {}),
+                      modelId: patch.model.modelId
+                    }
+            }
+          : {}),
+        ...(patch.thinking !== undefined
+          ? {
+              thinking:
+                patch.thinking === null
+                  ? null
+                  : {
+                      ...(patch.thinking.variant ? { variant: patch.thinking.variant } : {})
+                    }
+            }
+          : {}),
+        ...(patch.memoryConnectionIds !== undefined
+          ? { memoryConnectionIds: [...patch.memoryConnectionIds] }
+          : {})
+      };
+      roles[profileId] = next;
+      save();
+      return cloneRoleMetadata(next);
     },
 
     setEphemeral(
@@ -123,7 +239,7 @@ export function createRoleMetadataStore(dataDir: string): RoleMetadataStore {
         readonly archived?: boolean;
       }
     ): RoleMetadata {
-      const existing = roles[profileId] ?? { profileId, studioAuthority: false };
+      const existing = roles[profileId] ?? normalizeRoleMetadata(profileId, {});
       const next: RoleMetadata = {
         ...existing,
         studioAuthority: false,
@@ -141,15 +257,13 @@ export function createRoleMetadataStore(dataDir: string): RoleMetadataStore {
     },
 
     clearEphemeral(profileId: string): RoleMetadata {
-      const existing = roles[profileId] ?? {
-        profileId,
-        studioAuthority: profileId === 'manager'
-      };
+      const existing =
+        roles[profileId] ?? normalizeRoleMetadata(profileId, { studioAuthority: profileId === 'manager' });
       const { ephemeral: _ephemeral, ...rest } = existing;
       const next: RoleMetadata = { ...rest };
       roles[profileId] = next;
       save();
-      return { ...next };
+      return cloneRoleMetadata(next);
     },
 
     archiveEphemeralForDemand(demandId: string): readonly string[] {
@@ -187,10 +301,7 @@ export function createRoleMetadataStore(dataDir: string): RoleMetadataStore {
     },
 
     list(): readonly RoleMetadata[] {
-      return Object.values(roles).map((entry) => ({
-        ...entry,
-        ...(entry.ephemeral ? { ephemeral: { ...entry.ephemeral } } : {})
-      }));
+      return Object.values(roles).map(cloneRoleMetadata);
     },
 
     filePath(): string {

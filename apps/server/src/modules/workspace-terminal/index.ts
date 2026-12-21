@@ -6,6 +6,7 @@ import {
   optionalRecord
 } from '../../shared/http-errors.js';
 import { openSseStream } from '../../shared/sse.js';
+import { isUiClientRequest, wrapUiData } from '../../shared/ui-events.js';
 import {
   createWorkspaceTerminalManager,
   type WorkspaceTerminalManager,
@@ -103,6 +104,7 @@ export function createWorkspaceTerminalModule(
         const chatId = requireParam(request.params, 'chatId');
         const terminals: readonly WorkspaceTerminalSummary[] =
           await manager.listTerminals(chatId);
+        if (isUiClientRequest(request)) return wrapUiData({ items: terminals });
         return { terminals };
       });
 
@@ -115,6 +117,9 @@ export function createWorkspaceTerminalModule(
           ...(body.rows !== undefined ? { rows: body.rows } : {}),
           ...(body.title !== undefined ? { title: body.title } : {})
         });
+        if (isUiClientRequest(request)) {
+          return reply.code(201).send(wrapUiData(terminal));
+        }
         return reply.code(201).send({ terminal });
       });
 
@@ -143,7 +148,8 @@ export function createWorkspaceTerminalModule(
         ) {
           throw badRequest('repairBracketedPaste must be a boolean');
         }
-        return manager.input(terminalId, body.data, body.repairBracketedPaste === true);
+        const result = manager.input(terminalId, body.data, body.repairBracketedPaste === true);
+        return isUiClientRequest(request) ? wrapUiData(result) : result;
       });
 
       app.post('/api/workspace-terminals/:terminalId/resize', async (request) => {
@@ -153,13 +159,18 @@ export function createWorkspaceTerminalModule(
         if (body.cols === undefined || body.rows === undefined) {
           throw badRequest('cols and rows are required');
         }
-        return manager.resize(terminalId, body.cols, body.rows);
+        const result = manager.resize(terminalId, body.cols, body.rows);
+        if (isUiClientRequest(request)) {
+          return wrapUiData({ cols: result.cols, rows: result.rows });
+        }
+        return result;
       });
 
       app.delete('/api/workspace-terminals/:terminalId', async (request) => {
         assertTerminalOwner(request);
         const terminalId = requireParam(request.params, 'terminalId');
-        return manager.close(terminalId);
+        const result = await manager.close(terminalId);
+        return isUiClientRequest(request) ? wrapUiData(result) : result;
       });
     },
 

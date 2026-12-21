@@ -1586,6 +1586,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       acceptHeader.includes('text/event-stream') ||
       requestContentType.includes('application/x-sidera-stream') ||
       targetPathname.endsWith('/events') ||
+      targetPathname.endsWith('/ui-events') ||
       targetPathname.startsWith('/api/peer-transfer/');
     let response: FederationProxyResponse;
     try {

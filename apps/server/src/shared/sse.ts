@@ -1,8 +1,13 @@
 import type { FastifyReply } from 'fastify';
 
+export interface SseSendMeta {
+  readonly event?: string;
+  readonly id?: string | number;
+}
+
 export interface SseStream {
   readonly closed: boolean;
-  send(event: unknown): void;
+  send(event: unknown, meta?: SseSendMeta): void;
   heartbeat(): void;
   close(): void;
 }
@@ -54,10 +59,18 @@ export function openSseStream(reply: FastifyReply, options: OpenSseOptions = {})
     get closed(): boolean {
       return closed;
     },
-    send(event: unknown): void {
+    send(event: unknown, meta?: SseSendMeta): void {
       if (closed || raw.writableEnded) return;
       try {
-        raw.write(`data: ${JSON.stringify(event)}\n\n`);
+        let frame = '';
+        if (typeof meta?.event === 'string' && meta.event.trim().length > 0) {
+          frame += `event: ${meta.event}\n`;
+        }
+        if (meta?.id !== undefined) {
+          frame += `id: ${String(meta.id)}\n`;
+        }
+        frame += `data: ${JSON.stringify(event)}\n\n`;
+        raw.write(frame);
       } catch {
         close();
       }

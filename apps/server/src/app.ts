@@ -135,9 +135,47 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   if (upperMethod === 'PATCH' && /^\/api\/remote\/settings\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/remote\/pairings\/?$/.test(pathname)) return true;
   if (upperMethod === 'DELETE' && /^\/api\/remote\/devices\/[^/]+\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/runtimes\/?$/.test(pathname)) return true;
   if (
     upperMethod === 'PUT' &&
     /^\/api\/runtimes\/[^/]+\/binary-path\/?$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (
+    upperMethod === 'POST' &&
+    /^\/api\/runtimes\/[^/]+\/update\/?$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (
+    upperMethod === 'POST' &&
+    /^\/api\/runtimes\/updates\/batch\/?$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (upperMethod === 'POST' && /^\/api\/skills\/import-host\/?$/.test(pathname)) {
+    return true;
+  }
+  if (
+    upperMethod === 'POST' &&
+    /^\/api\/skills\/import-directory\/?$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (upperMethod === 'POST' && /^\/api\/mcp\/import-host\/?$/.test(pathname)) {
+    return true;
+  }
+  if (upperMethod === 'POST' && /^\/api\/credentials\/?$/.test(pathname)) return true;
+  if (
+    upperMethod === 'PUT' &&
+    /^\/api\/credentials\/[^/]+\/secret\/?$/.test(pathname)
+  ) {
+    return true;
+  }
+  if (
+    upperMethod === 'POST' &&
+    /^\/api\/credentials\/[^/]+\/revoke\/?$/.test(pathname)
   ) {
     return true;
   }
@@ -430,11 +468,17 @@ export async function buildSideraApp(
     defaultWorkspaceCwd: composition.defaultWorkspaceCwd
   }));
 
+  app.get('/api/ui-events', async (_request, reply) => {
+    composition.uiEvents.subscribe(reply);
+    return reply;
+  });
+
   composition.modules.remoteAccess.register(app);
   composition.modules.runtimes.register(app);
   composition.modules.roles.register(app);
   composition.modules.skills.register(app);
   composition.modules.connections.register(app);
+  composition.modules.resources.register(app);
   composition.modules.chats.register(app);
   composition.modules.taskSpace.register(app);
   composition.modules.shares.register(app);
