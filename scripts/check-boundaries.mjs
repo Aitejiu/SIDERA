@@ -23,7 +23,7 @@
 //      and `modules/runtimes/**` is strictly forbidden from calling `.openSession(`
 //    - `modules/{chats,roles,skills,connections}/**` only touch `@sidera/agent` (never `@sidera/runtime` or `@sidera/orchestration`)
 //    - `modules/task-space/**` only touches `@sidera/orchestration` / `@sidera/agent` (never `@sidera/runtime`)
-//    - `modules/{remote-access,workspace-drawer}/**` are pure L4 peripheral modules (0 `@sidera/*` lower-layer imports)
+//    - `modules/{remote-access,workspace-drawer,workspace-terminal,federation,peer-transfer,shares}/**` are pure L4 peripheral modules (0 `@sidera/*` lower-layer imports)
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -506,7 +506,7 @@ for (const ws of workspaces) {
         }
 
         if (
-          /^modules\/(?:remote-access|workspace-drawer)\//.test(relServerSrc) &&
+          /^modules\/(?:remote-access|workspace-drawer|workspace-terminal|federation|peer-transfer|shares)\//.test(relServerSrc) &&
           (spec === '@sidera/runtime' ||
             spec.startsWith('@sidera/runtime/') ||
             spec === '@sidera/agent' ||
