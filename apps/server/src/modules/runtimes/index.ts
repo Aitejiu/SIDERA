@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type {
@@ -75,6 +76,10 @@ export interface RuntimesModule {
 const ANTIGRAVITY_FALLBACK_MODEL: RuntimeModelEntry = {
   id: 'gemini-4-neon',
   label: 'Gemini 4 Neon'
+};
+
+type RuntimeModelWithDefault = RuntimeModelEntry & {
+  readonly isDefault?: boolean;
 };
 
 export interface UiRuntimeInstall {
@@ -302,6 +307,7 @@ function parseUsageAnalyticsQuery(rawQuery: unknown): UsageAnalyticsQuery {
 export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesModule {
   const { runtimeEngine, runtimeHostEnv, oarVersionChecker } = options;
   const checkUpdateTimeoutMs = options.checkUpdateTimeoutMs ?? 4_500;
+  const hostHomeDir = options.hostHomeDir ?? os.homedir();
   const dataDir = path.resolve(options.dataDir);
   const l4Dir = path.join(dataDir, 'l4');
   const settingsPath = path.join(l4Dir, 'runtime-settings.json');
@@ -498,6 +504,94 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
+  };
+
+  const listModelsWithTimeout = async (
+    runtimeId: string,
+    timeoutMs = 2500
+  ): Promise<readonly RuntimeModelEntry[]> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const timeoutPromise = new Promise<readonly RuntimeModelEntry[]>((resolve) => {
+        timer = setTimeout(() => resolve([]), timeoutMs);
+      });
+      const modelsPromise = Promise.resolve()
+        .then(() => runtimeEngine.listModels(runtimeId))
+        .catch(() => [] as readonly RuntimeModelEntry[]);
+      return await Promise.race([modelsPromise, timeoutPromise]);
+    } catch {
+      return [];
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
+  const readCodexCachedModels = (): RuntimeModelWithDefault[] => {
+    const codexDir = path.join(hostHomeDir, '.codex');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(path.join(codexDir, 'models_cache.json'), 'utf8'));
+    } catch {
+      return [];
+    }
+    const rawModels = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>).models
+        : undefined;
+    if (!Array.isArray(rawModels)) return [];
+    let defaultSlug: string | null = null;
+    try {
+      const configToml = fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf8');
+      const match = /^\s*model\s*=\s*["']([^"']+)["']/m.exec(configToml);
+      if (match?.[1] && match[1].trim().length > 0) defaultSlug = match[1].trim();
+    } catch {
+      // Missing/unreadable config.toml falls back to the first cached model.
+    }
+    const models: RuntimeModelWithDefault[] = [];
+    rawModels.forEach((rawEntry, index) => {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return;
+      const entry = rawEntry as Record<string, unknown>;
+      const slug = typeof entry.slug === 'string' ? entry.slug.trim() : '';
+      if (!slug) return;
+      const displayName =
+        typeof entry.display_name === 'string' && entry.display_name.trim().length > 0
+          ? entry.display_name.trim()
+          : slug;
+      const rawLevels = Array.isArray(entry.supported_reasoning_levels)
+        ? entry.supported_reasoning_levels
+        : [];
+      const effortLevels = rawLevels
+        .map((level) => {
+          if (typeof level === 'string') return level;
+          if (level && typeof level === 'object' && !Array.isArray(level)) {
+            const effort = (level as Record<string, unknown>).effort;
+            return typeof effort === 'string' ? effort : undefined;
+          }
+          return undefined;
+        })
+        .filter((level): level is string => typeof level === 'string' && level.length > 0);
+      models.push({
+        id: slug,
+        label: displayName,
+        effortLevels,
+        isDefault: defaultSlug ? slug === defaultSlug : index === 0
+      });
+    });
+    return models;
+  };
+
+  const resolveRuntimeModels = async (
+    runtimeId: string
+  ): Promise<RuntimeModelWithDefault[]> => {
+    let models: RuntimeModelWithDefault[] = [...(await listModelsWithTimeout(runtimeId))];
+    if (runtimeId === 'antigravity' && models.length === 0) {
+      models = [{ ...ANTIGRAVITY_FALLBACK_MODEL }];
+    }
+    if (runtimeId === 'codex' && models.length === 0) {
+      models = readCodexCachedModels();
+    }
+    return models;
   };
 
   const overviewEntry = (descriptor: RuntimeDescriptor): RuntimeOverviewEntry => ({
@@ -986,14 +1080,10 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
         const runtimeId = typeof params.runtimeId === 'string' ? params.runtimeId.trim() : '';
         if (runtimeId.length === 0) throw badRequest('runtimeId is required');
         getDescriptorOrThrow(runtimeId);
-        const [auth, rawModels] = await Promise.all([
+        const [auth, models] = await Promise.all([
           runtimeEngine.authStatus(runtimeId),
-          runtimeEngine.listModels(runtimeId)
+          resolveRuntimeModels(runtimeId)
         ]);
-        let models = [...rawModels];
-        if (runtimeId === 'antigravity' && models.length === 0) {
-          models = [{ ...ANTIGRAVITY_FALLBACK_MODEL }];
-        }
         const providerId = inferProviderId(runtimeId);
         return wrapUiData({
           runtimeId,
@@ -1040,10 +1130,7 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
         const runtimeId = typeof params.runtimeId === 'string' ? params.runtimeId.trim() : '';
         if (runtimeId.length === 0) throw badRequest('runtimeId is required');
         getDescriptorOrThrow(runtimeId);
-        let models = [...(await runtimeEngine.listModels(runtimeId))];
-        if (runtimeId === 'antigravity' && models.length === 0) {
-          models = [{ ...ANTIGRAVITY_FALLBACK_MODEL }];
-        }
+        const models = await resolveRuntimeModels(runtimeId);
         return { runtimeId, models };
       });
 

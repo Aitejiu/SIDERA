@@ -1102,6 +1102,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
   }): Promise<void> => {
     const { session, hub, active, outcome, finalText, reasonCode, errorMessage } = params;
     const chatId = session.id;
+    active.settled = true;
+    if (activeExecutions.get(chatId) === active) activeExecutions.delete(chatId);
+    runtimeStatus.markRunning(chatId, false);
     const metadata = ensureMetadataForState(session.state);
     const workspaceCwd = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd);
     let changes: TurnChangesSummary | null = null;
@@ -1141,9 +1144,6 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       ...(reasonCode ? { reasonCode } : {}),
       ...(errorMessage ? { errorMessage } : {})
     });
-    active.settled = true;
-    activeExecutions.delete(chatId);
-    runtimeStatus.markRunning(chatId, false);
     try {
       const latest = await workspace.sessionStore.loadSessionState(chatId);
       if (latest) {
@@ -1837,9 +1837,25 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       readonly inputId: string;
       readonly images?: readonly RuntimePromptImage[];
       readonly rawText?: string;
+      readonly onSettled?: (res: {
+        readonly outcome: 'completed' | 'aborted' | 'failed';
+        readonly assistantText: string;
+        readonly errorMessage?: string;
+      }) => void;
     }
   ): void => {
     const sessionId = session.id;
+    const notifySettled = (res: {
+      readonly outcome: 'completed' | 'aborted' | 'failed';
+      readonly assistantText: string;
+      readonly errorMessage?: string;
+    }): void => {
+      try {
+        sendOptions.onSettled?.(res);
+      } catch {
+        // Settlement observers must never break turn cleanup.
+      }
+    };
     let inputRecord = recordStore.getInput(sessionId, sendOptions.inputId);
     if (!inputRecord) {
       const rawText = sendOptions.rawText ?? sendInput.text;
@@ -1869,6 +1885,10 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     );
     const metadata = ensureMetadataForState(session.state);
     const workspaceCwd = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd);
+    const skipTurnGitSnapshot =
+      metadata.roleKind === 'worker' ||
+      metadata.roleKind === 'reviewer' ||
+      metadata.roleKind === 'verifier';
     const active = {
       inputId: inputRecord.inputId,
       executionId,
@@ -1890,7 +1910,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       let settled: TurnExecutionResult | null = null;
       let failure: unknown = null;
       try {
-        if (workspaceCwd) active.beforeGit = await captureGitBaseline(workspaceCwd);
+        if (workspaceCwd && !skipTurnGitSnapshot) {
+          active.beforeGit = await captureGitBaseline(workspaceCwd);
+        }
         settled = await session.send(sendInput, {
           inputId: sendOptions.inputId,
           ...(sendOptions.images !== undefined ? { images: sendOptions.images } : {})
@@ -1912,11 +1934,19 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
               : String(failure)
         });
         activeExecutions.delete(sessionId);
+        const failureMessage =
+          typeof failureRecord.message === 'string' ? failureRecord.message : String(failure);
         hub.append({
           kind: 'turn_failed',
           sessionId,
           error: failure instanceof Error ? failure.message : String(failure),
           timestamp: new Date().toISOString()
+        });
+        if (sendOptions.onSettled) runtimeStatus.markRunning(sessionId, false);
+        notifySettled({
+          outcome: 'failed',
+          assistantText: active.assistantText,
+          errorMessage: failureMessage
         });
         return;
       }
@@ -1943,15 +1973,25 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             : String(failure)
           : settled?.errorMessage;
       const finalText = settled?.assistantText ?? active.assistantText;
-      await finishUiExecution({
-        session,
-        hub,
-        active,
-        outcome,
-        finalText,
-        ...(reasonCode ? { reasonCode } : {}),
-        ...(errorMessage ? { errorMessage } : {})
-      });
+      const trackedOutcome: 'completed' | 'aborted' | 'failed' =
+        outcome === 'succeeded' ? 'completed' : outcome === 'interrupted' ? 'aborted' : 'failed';
+      try {
+        await finishUiExecution({
+          session,
+          hub,
+          active,
+          outcome,
+          finalText,
+          ...(reasonCode ? { reasonCode } : {}),
+          ...(errorMessage ? { errorMessage } : {})
+        });
+      } finally {
+        notifySettled({
+          outcome: trackedOutcome,
+          assistantText: finalText,
+          ...(errorMessage !== undefined ? { errorMessage } : {})
+        });
+      }
       if (failure !== null) {
         hub.append({
           kind: 'turn_failed',
@@ -1967,13 +2007,15 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           timestamp: new Date().toISOString()
         });
       }
-      hub.append({
-        kind: 'chat_status',
-        sessionId,
-        running: false,
-        status: 'idle',
-        timestamp: new Date().toISOString()
-      });
+      if (!runtimeStatus.isRunning(sessionId)) {
+        hub.append({
+          kind: 'chat_status',
+          sessionId,
+          running: false,
+          status: 'idle',
+          timestamp: new Date().toISOString()
+        });
+      }
       maybeStartNextQueuedUiInput(session);
     })();
   };
@@ -2028,6 +2070,34 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     }
     const queued = await session.enqueue({ text });
     return { mode: 'queued', sessionId: chatId, queued };
+  };
+
+  const runTrackedTurn: NonNullable<ChatCoordinationPort['runTrackedTurn']> = async (
+    chatId,
+    text
+  ) => {
+    runtimeStatus.markRunning(chatId, true);
+    try {
+      const session = await ensureSession(chatId);
+      metadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
+      const hub = ensureHub(chatId);
+      const inputId = randomUUID();
+      return await new Promise((resolve) => {
+        launchBackgroundSend(
+          session,
+          hub,
+          { text },
+          {
+            inputId,
+            rawText: text,
+            onSettled: (res) => resolve(res)
+          }
+        );
+      });
+    } catch (error) {
+      runtimeStatus.markRunning(chatId, false);
+      throw error;
+    }
   };
 
   const waitForRuntimeIdle = async (
@@ -2108,8 +2178,10 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       if (input.profileId && !profile) {
         throw notFound(`Profile not found: ${input.profileId}`, 'profile_not_found');
       }
-      const runtimeId = input.runtimeId ?? profile?.preferredRuntimeId ?? 'claude';
-      const model = input.model ?? profile?.preferredModel;
+      const defaults = resolveRoleDefaults(profile?.id);
+      const runtimeId = input.runtimeId ?? defaults.runtimeId ?? 'claude';
+      const model = input.model ?? defaults.model;
+      const effort = input.effort ?? defaults.effort;
       const unbound =
         input.unbound === true ||
         input.cwd === undefined ||
@@ -2129,6 +2201,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         ...(profile ? { profileId: profile.id } : {}),
         runtimeId,
         ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(input.title ? { name: input.title } : {})
       });
       attachSession(session);
@@ -2161,6 +2234,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     },
     readTranscript,
     sendMessage,
+    runTrackedTurn,
     getSummary: summaryForChat
   };
 

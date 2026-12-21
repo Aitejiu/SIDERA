@@ -41,6 +41,7 @@ export interface ChatCreateBridgeInput {
   readonly unbound?: boolean;
   readonly runtimeId?: string;
   readonly model?: string;
+  readonly effort?: string;
   readonly title?: string;
   readonly parentChatId?: string | null;
   readonly spaceId?: string | null;
@@ -67,5 +68,13 @@ export interface ChatCoordinationPort {
       readonly attachments?: readonly unknown[];
     }
   ): Promise<ChatSendResult>;
+  runTrackedTurn?(
+    chatId: string,
+    text: string
+  ): Promise<{
+    readonly outcome: 'completed' | 'aborted' | 'failed';
+    readonly assistantText: string;
+    readonly errorMessage?: string;
+  }>;
   getSummary(chatId: string): Promise<Record<string, unknown> | null>;
 }

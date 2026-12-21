@@ -974,6 +974,41 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     }
   };
 
+  const publishUiEvent = (
+    type: 'task_space.updated' | 'catalog.changed' | 'chats.changed',
+    payload: Record<string, unknown>
+  ): void => {
+    try {
+      options.uiEvents?.publish(type, payload);
+    } catch {
+      // UI event publishing is best effort.
+    }
+  };
+
+  const notifyTaskSpaceUiChanged = (space: StoredTaskSpace): void => {
+    publishUiEvent('task_space.updated', { projectKey: canonicalPath(space.projectPath) });
+    publishUiEvent('chats.changed', {});
+  };
+
+  const resolveProfileExecutionDefaults = (
+    profileId: string | undefined
+  ): {
+    readonly runtimeId: string;
+    readonly model: string | undefined;
+    readonly effort: string | undefined;
+  } => {
+    const profile = profileId ? profiles.getProfile(profileId) : null;
+    const meta = profileId ? roleMetadataStore.get(profileId) : null;
+    const cfg = meta?.runtimeConfigId
+      ? options.runtimeConfigStore?.get(meta.runtimeConfigId) ?? null
+      : null;
+    return {
+      runtimeId: cfg?.runtimeId ?? profile?.preferredRuntimeId ?? 'claude',
+      model: meta?.model?.modelId ?? cfg?.model?.modelId ?? profile?.preferredModel,
+      effort: meta?.thinking?.variant ?? cfg?.thinking?.variant
+    };
+  };
+
   const getSpaceOrThrow = (spaceId: string): StoredTaskSpace => {
     const space = spaces[spaceId];
     if (!space) throw notFound(`Task space not found: ${spaceId}`, 'space_not_found');
@@ -1079,6 +1114,10 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       }
       roleMetadataStore.setStudioAuthority(managerProfileId, true);
       allowedRoots.registerRoot(space.projectPath);
+      const defaults = resolveProfileExecutionDefaults(managerProfileId);
+      const runtimeId = defaults.runtimeId;
+      const model = defaults.model;
+      const effort = defaults.effort;
       let chatId = space.agentPool.managerChatId;
       let session: AgentSession | null = null;
       if (chatId) {
@@ -1088,20 +1127,30 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           if (session.state.profileId !== managerProfileId) {
             await session.setProfile(managerProfileId);
           }
+          if (
+            !runtimeStatus.isRunning(chatId) &&
+            (session.state.runtimeId !== runtimeId ||
+              (model && session.state.model !== model) ||
+              (effort && session.state.effort !== effort))
+          ) {
+            await session.switchRuntime(runtimeId, {
+              ...(model ? { model } : {}),
+              ...(effort ? { effort } : {})
+            });
+          }
         }
       }
       let created = false;
       if (!session || !chatId) {
         created = true;
         chatId = `sess-${randomUUID()}`;
-        const runtimeId = profile.preferredRuntimeId ?? 'claude';
-        const model = profile.preferredModel;
         session = await ws.createSession({
           sessionId: chatId,
           cwd: space.projectPath,
           profileId: managerProfileId,
           runtimeId,
-          ...(model ? { model } : {})
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {})
         });
         space.agentPool.managerChatId = chatId;
         space.agentPool.updatedAt = new Date().toISOString();
@@ -1162,44 +1211,63 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     session: AgentSession,
     promptText: string
   ): Promise<void> => {
-    publishChatEvent(chatId, {
-      kind: 'chat_status',
-      sessionId: chatId,
-      running: true,
-      status: 'running',
-      timestamp: new Date().toISOString()
-    });
-    try {
-      const result = await session.send(promptText);
-      const completedAt = new Date().toISOString();
-      chatMetadataStore.upsert(chatId, {
-        updatedAt: completedAt,
-        unreadCompletedAt: completedAt
-      });
-      publishChatEvent(chatId, {
-        kind: 'turn_settled',
-        sessionId: chatId,
-        result,
-        timestamp: completedAt
-      });
-    } catch (err) {
-      const completedAt = new Date().toISOString();
-      chatMetadataStore.upsert(chatId, { updatedAt: completedAt });
-      publishChatEvent(chatId, {
-        kind: 'turn_failed',
-        sessionId: chatId,
-        error: err instanceof Error ? err.message : String(err),
-        timestamp: completedAt
-      });
-    } finally {
-      runtimeStatus.markRunning(chatId, false);
+    const trackedTurn =
+      typeof chatPort?.runTrackedTurn === 'function'
+        ? chatPort.runTrackedTurn.bind(chatPort)
+        : null;
+    if (!trackedTurn) {
       publishChatEvent(chatId, {
         kind: 'chat_status',
         sessionId: chatId,
-        running: false,
-        status: 'idle',
+        running: true,
+        status: 'running',
         timestamp: new Date().toISOString()
       });
+    }
+    try {
+      if (trackedTurn) {
+        const result = await trackedTurn(chatId, promptText);
+        const completedAt = new Date().toISOString();
+        chatMetadataStore.upsert(chatId, {
+          updatedAt: completedAt,
+          ...(result.outcome === 'completed' ? { unreadCompletedAt: completedAt } : {})
+        });
+      } else {
+        const result = await session.send(promptText);
+        const completedAt = new Date().toISOString();
+        chatMetadataStore.upsert(chatId, {
+          updatedAt: completedAt,
+          unreadCompletedAt: completedAt
+        });
+        publishChatEvent(chatId, {
+          kind: 'turn_settled',
+          sessionId: chatId,
+          result,
+          timestamp: completedAt
+        });
+      }
+    } catch (err) {
+      const completedAt = new Date().toISOString();
+      chatMetadataStore.upsert(chatId, { updatedAt: completedAt });
+      if (!trackedTurn) {
+        publishChatEvent(chatId, {
+          kind: 'turn_failed',
+          sessionId: chatId,
+          error: err instanceof Error ? err.message : String(err),
+          timestamp: completedAt
+        });
+      }
+    } finally {
+      if (!trackedTurn) {
+        runtimeStatus.markRunning(chatId, false);
+        publishChatEvent(chatId, {
+          kind: 'chat_status',
+          sessionId: chatId,
+          running: false,
+          status: 'idle',
+          timestamp: new Date().toISOString()
+        });
+      }
       space.updatedAt = new Date().toISOString();
     }
   };
@@ -1218,7 +1286,9 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       }
       return null;
     }
-    runtimeStatus.markRunning(chatId, true);
+    if (typeof chatPort?.runTrackedTurn !== 'function') {
+      runtimeStatus.markRunning(chatId, true);
+    }
     chatMetadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
     void completeManagerSend(space, chatId, session, text);
     return { chatId, mode: 'started' };
@@ -1238,7 +1308,9 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     if (!state) return false;
     const session = await ws.openSession({ sessionId: chatId });
     if (runtimeStatus.isRunning(chatId)) return false;
-    runtimeStatus.markRunning(chatId, true);
+    if (typeof chatPort?.runTrackedTurn !== 'function') {
+      runtimeStatus.markRunning(chatId, true);
+    }
     chatMetadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
     void completeManagerSend(space, chatId, session, wakeupText);
     return true;
@@ -1352,12 +1424,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       throw badRequest(`Unknown profile: ${profileId}`, 'profile_not_found');
     }
     const seatId = input.seatId?.trim() || profileId || `seat-${randomUUID()}`;
-    const runtimeId = input.runtimeId?.trim() || profile?.preferredRuntimeId || 'claude';
-    let model = input.model?.trim() || undefined;
-    if (!model) {
-      if (runtimeId === 'antigravity') model = 'gemini-4-neon';
-      else if (profile?.preferredModel) model = profile.preferredModel;
-    }
+    const defaults = resolveProfileExecutionDefaults(profileId);
+    const runtimeId = input.runtimeId?.trim() || defaults.runtimeId;
+    let model = input.model?.trim() || defaults.model;
+    if (!model && runtimeId === 'antigravity') model = 'gemini-4-neon';
+    const effort = input.effort?.trim() || defaults.effort;
     let permissions: PermissionPolicy | undefined = input.permissions ?? profile?.permissions;
     if (profileId === 'reviewer' || profile?.permissions?.mode === 'read-only') {
       permissions = { ...(permissions ?? {}), mode: 'read-only' };
@@ -1373,9 +1444,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       runtimeId,
       ...(profileId !== undefined ? { profileId } : {}),
       ...(model !== undefined ? { model } : {}),
-      ...(input.effort !== undefined && input.effort.trim().length > 0
-        ? { effort: input.effort.trim() }
-        : {}),
+      ...(effort !== undefined ? { effort } : {}),
       ...(input.maxConcurrent !== undefined ? { maxConcurrent: input.maxConcurrent } : {}),
       ...(input.onHold !== undefined ? { onHold: input.onHold } : {}),
       ...(permissions !== undefined ? { permissions } : {}),
@@ -1485,6 +1554,38 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
               : context === 'plan_rejected'
                 ? '人类退回了实施方案，请根据反馈调整计划后重新提交 awaiting_plan 门禁。'
                 : '人类退回了合入方案，请安排返工并在完成后重新提交。';
+    const availableRoles = profiles
+      .listProfiles()
+      .filter((profile) => !profile.id.startsWith('__chat_perm__'))
+      .filter((profile) => {
+        const meta = roleMetadataStore.get(profile.id);
+        if (meta.archived === true || meta.ephemeral?.archived === true) return false;
+        if (space.agentPool.mode === 'selected') {
+          return (
+            space.agentPool.allowedProfileIds.includes(profile.id) ||
+            demand.ephemeralProfileIds.includes(profile.id)
+          );
+        }
+        return true;
+      })
+      .map((profile) => ({
+        roleId: profile.id,
+        name: profile.name,
+        readOnly: isReadOnlyProfile(profile.id, profile)
+      }));
+    const exampleRole =
+      availableRoles.find(
+        (role) => !role.readOnly && role.roleId !== space.agentPool.managerProfileId
+      ) ??
+      availableRoles.find((role) => !role.readOnly) ??
+      availableRoles[0];
+    const roleLines =
+      availableRoles.length > 0
+        ? availableRoles.map(
+            (role) =>
+              `  - ${role.roleId} · ${role.name} · ${role.readOnly ? '只读审查' : '读写执行'}`
+          )
+        : ['  - （当前没有可用角色，请先在 Studio 创建或启用智能体角色）'];
     const lines = [
       header,
       `项目：${space.title}（${space.projectPath}）`,
@@ -1499,7 +1600,9 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       `- \`sidera agent-context --json\` 查看项目规约、智能体池与需求`,
       `- \`sidera demand list --space ${space.spaceId} --json\``,
       `- \`sidera worktree ensure --space ${space.spaceId} --demand ${demand.demandId} --title "<子话题>" --json\``,
-      `- \`sidera dispatch create --space ${space.spaceId} --subtopic <subtopicId> --profile coder --prompt "<任务>"\``,
+      `- \`sidera dispatch create --space ${space.spaceId} --subtopic <subtopicId> --profile ${exampleRole?.roleId ?? '<roleId>'} --prompt "<任务>"\``,
+      '可用智能体池角色（--profile 请使用 roleId）：',
+      ...roleLines,
       `- \`sidera demand update --space ${space.spaceId} --demand ${demand.demandId} --status awaiting_plan --plan "<方案>"\``,
       '派发完成后请立即结束当前回合进入 idle，子任务完成会通过 <sidera_dispatch_wakeup> 合并唤醒你。'
     ];
@@ -1582,6 +1685,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       );
       await sendManagerPrompt(space, prompt, { queueIfBusy: true });
     }
+    notifyTaskSpaceUiChanged(space);
     return {
       demand: enrichDemand(space, demandId, profiles),
       demandId,
@@ -1679,6 +1783,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         { queueIfBusy: true }
       );
     }
+    notifyTaskSpaceUiChanged(space);
     return {
       demand: enrichDemand(space, demandId, profiles),
       demandId,
@@ -1856,6 +1961,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           space.updatedAt = now;
           archiveEphemeralForDemand(space, demand);
           saveIndex();
+          notifyTaskSpaceUiChanged(space);
           return {
             demand: enrichDemand(space, demandId, profiles),
             demandId,
@@ -1875,6 +1981,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         }
         space.updatedAt = now;
         saveIndex();
+        notifyTaskSpaceUiChanged(space);
         return {
           demand: enrichDemand(space, demandId, profiles),
           demandId,
@@ -1897,6 +2004,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     }
     space.updatedAt = now;
     saveIndex();
+    notifyTaskSpaceUiChanged(space);
     return {
       demand: enrichDemand(space, demandId, profiles),
       demandId,
@@ -1933,6 +2041,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         existing.updatedAt = new Date().toISOString();
         saveIndex();
       }
+      notifyTaskSpaceUiChanged(space);
       return {
         subtopic: enrichSubtopic(existing),
         subtopicId: existing.subtopicId,
@@ -2022,6 +2131,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     demand.updatedAt = now;
     space.updatedAt = now;
     saveIndex();
+    notifyTaskSpaceUiChanged(space);
     return {
       subtopic: enrichSubtopic(subtopic),
       subtopicId,
@@ -2245,23 +2355,42 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     readonly seq: number;
   }): Promise<void> => {
     const { spaceId, demandId, subtopicId, profileId, chatId, session, promptText, seq } = params;
-    runtimeStatus.markRunning(chatId, true);
+    const trackedTurn =
+      typeof chatPort?.runTrackedTurn === 'function'
+        ? chatPort.runTrackedTurn.bind(chatPort)
+        : null;
     chatMetadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
-    publishChatEvent(chatId, {
-      kind: 'chat_status',
-      sessionId: chatId,
-      running: true,
-      status: 'running',
-      timestamp: new Date().toISOString()
-    });
-    let result: Awaited<ReturnType<AgentSession['send']>> | null = null;
+    if (!trackedTurn) {
+      runtimeStatus.markRunning(chatId, true);
+      publishChatEvent(chatId, {
+        kind: 'chat_status',
+        sessionId: chatId,
+        running: true,
+        status: 'running',
+        timestamp: new Date().toISOString()
+      });
+    }
+    let result: {
+      readonly outcome: string;
+      readonly assistantText: string;
+      readonly errorMessage?: string;
+    } | null = null;
     let failure: unknown = null;
     try {
-      result = await session.send(promptText);
+      if (trackedTurn) {
+        const tracked = await trackedTurn(chatId, promptText);
+        result = {
+          outcome: tracked.outcome,
+          assistantText: tracked.assistantText,
+          ...(tracked.errorMessage !== undefined ? { errorMessage: tracked.errorMessage } : {})
+        };
+      } else {
+        result = await session.send(promptText);
+      }
     } catch (err) {
       failure = err;
     }
-    runtimeStatus.markRunning(chatId, false);
+    if (!trackedTurn) runtimeStatus.markRunning(chatId, false);
     const space = spaces[spaceId];
     if (!space) return;
     const demand = space.demands[demandId] ?? null;
@@ -2275,13 +2404,16 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       peer.updatedAt = now;
       saveIndex();
       await applyVerifierCompletion(space, demand, subtopic, peer);
-      publishChatEvent(chatId, {
-        kind: 'chat_status',
-        sessionId: chatId,
-        running: false,
-        status: 'idle',
-        timestamp: now
-      });
+      if (!trackedTurn) {
+        publishChatEvent(chatId, {
+          kind: 'chat_status',
+          sessionId: chatId,
+          running: false,
+          status: 'idle',
+          timestamp: now
+        });
+      }
+      notifyTaskSpaceUiChanged(space);
       return;
     }
     const outcomeStatus: PeerStatus =
@@ -2322,20 +2454,22 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     subtopic.updatedAt = now;
     demand.updatedAt = now;
     space.updatedAt = now;
-    if (result?.outcome === 'failed' || failure !== null) {
-      publishChatEvent(chatId, {
-        kind: 'turn_failed',
-        sessionId: chatId,
-        error: errorMessage ?? 'Turn failed',
-        timestamp: now
-      });
-    } else if (result) {
-      publishChatEvent(chatId, {
-        kind: 'turn_settled',
-        sessionId: chatId,
-        result,
-        timestamp: now
-      });
+    if (!trackedTurn) {
+      if (result?.outcome === 'failed' || failure !== null) {
+        publishChatEvent(chatId, {
+          kind: 'turn_failed',
+          sessionId: chatId,
+          error: errorMessage ?? 'Turn failed',
+          timestamp: now
+        });
+      } else if (result) {
+        publishChatEvent(chatId, {
+          kind: 'turn_settled',
+          sessionId: chatId,
+          result,
+          timestamp: now
+        });
+      }
     }
     await applyVerifierCompletion(space, demand, subtopic, updatedPeer);
     saveIndex();
@@ -2346,13 +2480,16 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       diff: gitStats.diff
     });
     chatMetadataStore.upsert(chatId, { updatedAt: now });
-    publishChatEvent(chatId, {
-      kind: 'chat_status',
-      sessionId: chatId,
-      running: false,
-      status: 'idle',
-      timestamp: now
-    });
+    if (!trackedTurn) {
+      publishChatEvent(chatId, {
+        kind: 'chat_status',
+        sessionId: chatId,
+        running: false,
+        status: 'idle',
+        timestamp: now
+      });
+    }
+    notifyTaskSpaceUiChanged(space);
   };
 
   const dispatchPeerToSubtopic = async (
@@ -2395,6 +2532,10 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       });
     }
     const roleKind = inferRoleKind(profileId, profile, readOnly);
+    const defaults = resolveProfileExecutionDefaults(profileId);
+    const targetRuntimeId = input.runtimeId?.trim() || defaults.runtimeId;
+    const targetModel = input.model?.trim() || defaults.model;
+    const targetEffort = defaults.effort;
     const existingPeer = subtopic.sessions[profileId];
     if (existingPeer?.status === 'running' && runtimeStatus.isRunning(existingPeer.chatId)) {
       throw conflict('Role is already running in this subtopic', 'chat_busy');
@@ -2439,29 +2580,36 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       const state = await ws.sessionStore.loadSessionState(chatId);
       if (state) {
         session = await ws.openSession({ sessionId: chatId });
+        if (
+          !runtimeStatus.isRunning(chatId) &&
+          (session.state.runtimeId !== targetRuntimeId ||
+            (targetModel && session.state.model !== targetModel) ||
+            (targetEffort && session.state.effort !== targetEffort))
+        ) {
+          await session.switchRuntime(targetRuntimeId, {
+            ...(targetModel ? { model: targetModel } : {}),
+            ...(targetEffort ? { effort: targetEffort } : {})
+          });
+        }
       } else {
-        const runtimeId =
-          input.runtimeId?.trim() || profile.preferredRuntimeId || existingPeer.runtimeId || 'claude';
         session = await ws.createSession({
           sessionId: chatId,
           cwd: subtopic.worktreePath,
           profileId,
-          runtimeId,
-          ...(input.model?.trim() || profile.preferredModel
-            ? { model: input.model?.trim() || profile.preferredModel }
-            : {})
+          runtimeId: targetRuntimeId,
+          ...(targetModel ? { model: targetModel } : {}),
+          ...(targetEffort ? { effort: targetEffort } : {})
         });
       }
     } else {
       chatId = `sess-${randomUUID()}`;
-      const runtimeId = input.runtimeId?.trim() || profile.preferredRuntimeId || 'claude';
-      const model = input.model?.trim() || profile.preferredModel;
       session = await ws.createSession({
         sessionId: chatId,
         cwd: subtopic.worktreePath,
         profileId,
-        runtimeId,
-        ...(model ? { model } : {})
+        runtimeId: targetRuntimeId,
+        ...(targetModel ? { model: targetModel } : {}),
+        ...(targetEffort ? { effort: targetEffort } : {})
       });
     }
     try {
@@ -2531,6 +2679,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     demand.updatedAt = now;
     space.updatedAt = now;
     saveIndex();
+    notifyTaskSpaceUiChanged(space);
     void runPeerTurn({
       spaceId: space.spaceId,
       demandId: demand.demandId,
@@ -2606,6 +2755,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       question: input.question,
       options: input.options
     });
+    notifyTaskSpaceUiChanged(space);
     return {
       ok: true,
       askId,
@@ -2674,6 +2824,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       commit,
       diff: gitStats.diff
     });
+    notifyTaskSpaceUiChanged(space);
     return {
       ok: true,
       reported: true,
@@ -2750,6 +2901,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           `${buildManagerDemandPrompt(space, demand, manager.chatId, 'plan_rejected')}\n退回意见：${feedback}`,
           { queueIfBusy: true }
         );
+        notifyTaskSpaceUiChanged(space);
         return {
           demand: enrichDemand(space, demandId, profiles),
           demandId,
@@ -2801,6 +2953,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         buildManagerDemandPrompt(space, demand, manager.chatId, 'plan_approved'),
         { queueIfBusy: true }
       );
+      notifyTaskSpaceUiChanged(space);
       return {
         demand: enrichDemand(space, demandId, profiles),
         demandId,
@@ -2881,6 +3034,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           `${buildManagerDemandPrompt(space, demand, manager.chatId, 'rework')}\n返工意见：${feedback}`,
           { queueIfBusy: true }
         );
+        notifyTaskSpaceUiChanged(space);
         return {
           demand: enrichDemand(space, demandId, profiles),
           demandId,
@@ -2925,6 +3079,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       space.updatedAt = now;
       archiveEphemeralForDemand(space, demand);
       saveIndex();
+      notifyTaskSpaceUiChanged(space);
       return {
         demand: enrichDemand(space, demandId, profiles),
         demandId,
@@ -2969,6 +3124,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       profileId: pendingAsk.profileId,
       prompt: `人类回复了你的提问（${pendingAsk.askId}）：${replyRaw.trim()}\n请基于此继续推进。`
     });
+    notifyTaskSpaceUiChanged(space);
     return {
       demand: enrichDemand(space, demandId, profiles),
       demandId,
@@ -3928,17 +4084,6 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     };
   };
 
-  const publishUiEvent = (
-    type: 'task_space.updated' | 'catalog.changed' | 'chats.changed',
-    payload: Record<string, unknown>
-  ): void => {
-    try {
-      options.uiEvents?.publish(type, payload);
-    } catch {
-      // UI event publishing is best effort.
-    }
-  };
-
   const canonicalProjectKey = (projectPath: string): string => canonicalPath(projectPath);
 
   const resolveUiSpace = async (
@@ -4045,12 +4190,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       const space = findUiSpaceByProject(project);
       if (space) {
         const extras = space.uiTaskExtras[taskId] ?? null;
-        if (extras) return { space, extras };
+        if (extras || space.subtopics[taskId]) return { space, extras };
       }
     }
     for (const space of Object.values(spaces)) {
       const extras = space.uiTaskExtras[taskId] ?? null;
-      if (extras) return { space, extras };
+      if (extras || space.subtopics[taskId]) return { space, extras };
     }
     throw notFound(`Task not found: ${taskId}`, 'task_not_found');
   };
@@ -4260,6 +4405,71 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         createdAt: now,
         updatedAt: now,
         ...extras
+      });
+    }
+    for (const subtopic of Object.values(space.subtopics)) {
+      const alreadyProjected = [...merged.values()].some((task) => {
+        const taskSubtopicId = typeof task.subtopicId === 'string' ? task.subtopicId : null;
+        return (
+          taskSubtopicId === subtopic.subtopicId ||
+          task.taskId === subtopic.subtopicId ||
+          (task.branch === subtopic.branch && task.demandId === subtopic.demandId)
+        );
+      });
+      if (alreadyProjected) continue;
+      const peers = Object.values(subtopic.sessions);
+      const sortedPeers = [...peers].sort((a, b) => {
+        const aActive = a.status === 'running' || runtimeStatus.isRunning(a.chatId);
+        const bActive = b.status === 'running' || runtimeStatus.isRunning(b.chatId);
+        if (aActive !== bActive) return aActive ? -1 : 1;
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      });
+      const latestPeer = sortedPeers[0] ?? null;
+      const verifierCompleted = peers.some(
+        (peer) => peer.roleKind === 'verifier' && peer.status === 'completed'
+      );
+      const anyAsk = peers.some((peer) => peer.status === 'ask');
+      const anyFailed = peers.some((peer) => peer.status === 'failed');
+      const status =
+        subtopic.status === 'merged' || subtopic.status === 'done' || verifierCompleted
+          ? 'done'
+          : anyAsk || anyFailed
+            ? 'needs_me'
+            : 'in_progress';
+      const verifierPeer = sortedPeers.find(
+        (peer) => peer.roleKind === 'verifier' && peer.status === 'completed'
+      );
+      const needsMeReason =
+        status === 'needs_me' ? (anyAsk ? 'question' : 'blocked') : null;
+      merged.set(subtopic.subtopicId, {
+        taskId: subtopic.subtopicId,
+        subtopicId: subtopic.subtopicId,
+        projectKey: canonicalProjectKey(space.projectPath),
+        title: subtopic.title,
+        category: 'feature',
+        status,
+        effectiveStatus: status,
+        needsMeReason,
+        effectiveNeedsMeReason: needsMeReason,
+        goalSummary: subtopic.description ?? '',
+        progressSummary: latestPeer?.summary?.trim() || subtopic.description || '',
+        ownerRoleId: latestPeer?.profileId ?? null,
+        activeChatId: latestPeer?.chatId ?? null,
+        activeDispatchId: null,
+        worktreePath: subtopic.worktreePath,
+        branch: subtopic.branch,
+        subtopic: subtopic.title,
+        demandId: subtopic.demandId,
+        dependsOnTaskIds: [],
+        commitSha: subtopic.mergeCommit ?? latestPeer?.commit ?? null,
+        verificationStatus: verifierCompleted ? 'passed' : 'unverified',
+        verificationSummary: verifierPeer?.summary?.trim() ?? '',
+        sortOrder: 1000,
+        revision: 1,
+        archivedAt:
+          subtopic.status === 'archived' ? (subtopic.archivedAt ?? subtopic.updatedAt) : null,
+        createdAt: subtopic.createdAt,
+        updatedAt: subtopic.updatedAt
       });
     }
     const list = [...merged.values()];
@@ -5627,7 +5837,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
             // Manager wakeup is best effort.
           }
         }
-        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        notifyTaskSpaceUiChanged(space);
         const tasks = await buildUiTasks(space);
         return {
           ok: true,
@@ -5773,7 +5983,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         demand.updatedAt = now;
         bumpSpaceRevision(space);
         saveIndex();
-        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        notifyTaskSpaceUiChanged(space);
         const tasks = await buildUiTasks(space);
         return {
           ok: true,
@@ -5927,7 +6137,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         demand.updatedAt = demand.updatedAt || now;
         bumpSpaceRevision(space);
         saveIndex();
-        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        notifyTaskSpaceUiChanged(space);
         const tasks = await buildUiTasks(space);
         return {
           ok: true,
