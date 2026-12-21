@@ -12,6 +12,7 @@ import type {
 import {
   asRecord,
   badRequest,
+  forbidden,
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
@@ -470,8 +471,60 @@ function normalizeSlugList(value: unknown, fieldName: string): readonly string[]
 function hasRemoteFetcher(fetcher?: RemoteSkillFetcherPort): boolean {
   if (!fetcher) return false;
   return Boolean(
-    fetcher.checkUpdate || fetcher.check || fetcher.fetchUpdate || fetcher.fetch
+    fetcher.checkUpdate ||
+      fetcher.check ||
+      fetcher.fetchUpdate ||
+      fetcher.fetch ||
+      fetcher.update
   );
+}
+
+function hasRemoteCoordinate(
+  channel: 'github' | 'well_known',
+  sourceUrl: string | undefined,
+  sourceMeta: Readonly<Record<string, unknown>> | undefined
+): boolean {
+  const meta = sourceMeta ?? {};
+  const source = typeof meta.source === 'string' ? meta.source.trim() : '';
+  const metaUrl =
+    typeof meta.sourceUrl === 'string'
+      ? meta.sourceUrl.trim()
+      : typeof meta.url === 'string'
+        ? meta.url.trim()
+        : '';
+  const urlCandidate = (sourceUrl ?? metaUrl ?? '').trim();
+  if (channel === 'github') {
+    const sourceCandidate = source.replace(/^github:/i, '').trim();
+    const githubUrlPattern = /^(?:https?:\/\/)?(?:www\.)?github\.com\/[^/\s]+\/[^/\s]+/i;
+    const rawUrlPattern = /^https?:\/\/raw\.githubusercontent\.com\/[^/\s]+\/[^/\s]+/i;
+    const ownerRepoPattern = /^[^/\s]+\/[^/\s]+(?:\.git)?$/i;
+    return (
+      githubUrlPattern.test(sourceCandidate) ||
+      rawUrlPattern.test(sourceCandidate) ||
+      ownerRepoPattern.test(sourceCandidate) ||
+      githubUrlPattern.test(urlCandidate) ||
+      rawUrlPattern.test(urlCandidate) ||
+      ownerRepoPattern.test(urlCandidate)
+    );
+  }
+  for (const candidate of [urlCandidate, source, metaUrl]) {
+    if (!candidate) continue;
+    try {
+      if (new URL(candidate).protocol === 'https:') return true;
+    } catch {
+      // Try the next candidate coordinate.
+    }
+  }
+  return false;
+}
+
+function canOneClickRemote(
+  fetcher: RemoteSkillFetcherPort | undefined,
+  channel: 'github' | 'well_known',
+  sourceUrl: string | undefined,
+  sourceMeta: Readonly<Record<string, unknown>> | undefined
+): boolean {
+  return hasRemoteFetcher(fetcher) && hasRemoteCoordinate(channel, sourceUrl, sourceMeta);
 }
 
 type LooseRemoteFetcher = RemoteSkillFetcherPort &
@@ -559,7 +612,8 @@ async function callRemoteCheck(
     'inspect',
     'fetchLatest',
     'fetchUpdate',
-    'fetch'
+    'fetch',
+    'update'
   ], input);
 }
 
@@ -686,9 +740,12 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
       installedHash,
       latestHash,
       updateAvailable,
-      canOneClickUpdate:
-        hasRemoteFetcher(remoteSkillFetcher) ||
-        Boolean(lockInfo.sourceUrl || lockInfo.sourceLabel),
+      canOneClickUpdate: canOneClickRemote(
+        remoteSkillFetcher,
+        lockInfo.channel,
+        lockInfo.sourceUrl,
+        lockInfo.sourceMeta
+      ),
       sourceMeta: lockInfo.sourceMeta
     };
   };
@@ -800,10 +857,14 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
       }
       const currentLatest = existing.latestVersion ?? existing.installedVersion ?? contentVersion;
       const currentLatestHash = existing.latestHash ?? installedHash;
+      const remoteChannel =
+        existing.channel === 'github' || existing.channel === 'well_known'
+          ? existing.channel
+          : null;
+      const effectiveSourceUrl = lockInfo?.sourceUrl ?? existing.sourceUrl;
+      const effectiveSourceMeta = lockInfo?.sourceMeta ?? existing.sourceMeta;
       return sourceStore.upsert(skill.slug, {
-        ...(existing.channel === 'github' || existing.channel === 'well_known'
-          ? { channel: existing.channel }
-          : {}),
+        ...(remoteChannel ? { channel: remoteChannel } : {}),
         sourceLabel: lockInfo?.sourceLabel ?? existing.sourceLabel,
         ...(lockInfo?.sourceUrl ? { sourceUrl: lockInfo.sourceUrl } : {}),
         installedVersion: contentVersion,
@@ -812,8 +873,14 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
         latestHash: currentLatestHash,
         updateAvailable:
           currentLatest !== contentVersion || currentLatestHash !== installedHash,
-        canOneClickUpdate:
-          existing.canOneClickUpdate === true || hasRemoteFetcher(remoteSkillFetcher),
+        canOneClickUpdate: remoteChannel
+          ? canOneClickRemote(
+              remoteSkillFetcher,
+              remoteChannel,
+              effectiveSourceUrl,
+              effectiveSourceMeta
+            )
+          : false,
         ...(lockInfo ? { sourceMeta: lockInfo.sourceMeta } : {})
       });
     }
@@ -909,10 +976,12 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
     let latestHash = lock?.latestHash ?? existing.latestHash ?? currentHash;
     let explicitUpdate: boolean | null =
       typeof lock?.updateAvailable === 'boolean' ? lock.updateAvailable : null;
-    let canOneClickUpdate =
-      existing.canOneClickUpdate === true ||
-      hasRemoteFetcher(remoteSkillFetcher) ||
-      Boolean(sourceUrl || sourceLabel);
+    let canOneClickUpdate = canOneClickRemote(
+      remoteSkillFetcher,
+      remoteChannel,
+      sourceUrl,
+      sourceMeta
+    );
 
     const input: RemoteSkillFetchInput = {
       slug: skill.slug,
@@ -943,7 +1012,12 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
       }
       if (checkResult.sourceLabel) sourceLabel = checkResult.sourceLabel;
       if (checkResult.sourceUrl) sourceUrl = checkResult.sourceUrl;
-      canOneClickUpdate = true;
+      canOneClickUpdate = canOneClickRemote(
+        remoteSkillFetcher,
+        remoteChannel,
+        sourceUrl,
+        sourceMeta
+      );
     }
     const updateAvailable =
       explicitUpdate ??
@@ -1104,7 +1178,12 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
         installedHash: hash,
         latestHash: fetched.latestHash ?? record.latestHash ?? hash,
         updateAvailable: false,
-        canOneClickUpdate: true,
+        canOneClickUpdate: canOneClickRemote(
+          remoteSkillFetcher,
+          record.channel,
+          fetched.sourceUrl ?? record.sourceUrl,
+          record.sourceMeta
+        ),
         ...(record.sourceMeta ? { sourceMeta: record.sourceMeta } : {}),
         lastCheckedAt: now
       });
@@ -1381,6 +1460,18 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           typeof query.homeDir === 'string' && query.homeDir.trim().length > 0
             ? query.homeDir.trim()
             : undefined;
+        const homeDirProvided = Array.isArray(query.homeDir)
+          ? query.homeDir.some((entry) => typeof entry === 'string' && entry.trim().length > 0)
+          : homeDir !== undefined;
+        if (
+          request.accessContext?.authMode !== 'local_loopback' &&
+          (directories.length > 0 || homeDirProvided)
+        ) {
+          throw forbidden(
+            'Custom host discovery paths require local loopback access',
+            'local_owner_required'
+          );
+        }
         const discovered =
           directories.length > 0
             ? skills.discoverHostSkills({ directories })

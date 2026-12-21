@@ -32,9 +32,11 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
     if (ui.draftMode || selection.selectedId) return;
     try {
       const pending = window.localStorage.getItem('sidera.pendingChatId');
-      if (pending && selection.chats.some((chat) => chat.id === pending)) {
-        helpers.selectChatFromList(selection.chats.find((chat) => chat.id === pending)!);
-      }
+      if (!pending) return;
+      const target = selection.chats.find((chat) => chat.id === pending);
+      if (!target) return;
+      helpers.selectChatFromList(target);
+      window.localStorage.removeItem('sidera.pendingChatId');
     } catch {
       // Ignore storage errors.
     }

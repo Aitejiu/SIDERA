@@ -3,7 +3,11 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createFakeRuntime } from '@sidera/agent';
 import { createSideraServer, type SideraServerInstance } from '../src/index.js';
-import type { RemoteSkillFetcherPort } from '../src/shared/skill-update-ports.js';
+import {
+  createHttpRemoteSkillFetcher,
+  type RemoteSkillFetcherPort
+} from '../src/shared/skill-update-ports.js';
+import { createHostUsageScanner } from '../src/shared/host-usage-scanner.js';
 import type {
   HostUsageRecord,
   HostUsageScannerPort,
@@ -583,6 +587,219 @@ describe('L4-V2-C connections studio', () => {
   });
 });
 
+describe('L4-V2-C R2 regressions', () => {
+  it('rejects custom host discovery paths for paired remote devices', async () => {
+    const server = await makeServer({
+      dataDir: makeTempDir('sdr-v2c-r2-remote-data-'),
+      defaultWorkspaceCwd: makeTempDir('sdr-v2c-r2-remote-cwd-'),
+      runtimeEngine: createStubRuntimeEngine()
+    });
+    const { app } = server;
+    const enable = await app.inject({
+      method: 'PATCH',
+      url: '/api/remote/settings',
+      payload: { remoteEnabled: true, machineLabel: 'R2 Studio' }
+    });
+    expect(enable.statusCode).toBe(200);
+    const pairing = await app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings',
+      payload: { label: 'R2 Phone' }
+    });
+    expect(pairing.statusCode).toBe(201);
+    const remoteAddress = '192.168.9.88';
+    const claim = await app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings/claim',
+      remoteAddress,
+      payload: { code: pairing.json().code, deviceLabel: 'R2 Phone' }
+    });
+    expect(claim.statusCode).toBe(200);
+    const rawSetCookie = claim.headers['set-cookie'];
+    const header = Array.isArray(rawSetCookie) ? rawSetCookie[0] : rawSetCookie;
+    expect(header).toBeTruthy();
+    const cookie = header!.split(';')[0]!;
+
+    const remoteGet = (url: string) =>
+      app.inject({
+        method: 'GET',
+        url,
+        remoteAddress,
+        headers: { cookie }
+      });
+
+    const skillDirs = await remoteGet(
+      `/api/skills-host/discover?directories=${encodeURIComponent('/tmp')}`
+    );
+    expect(skillDirs.statusCode).toBe(403);
+    expect(skillDirs.json().error).toBe('local_owner_required');
+    const skillHome = await remoteGet(
+      `/api/skills-host/discover?homeDir=${encodeURIComponent('/tmp')}`
+    );
+    expect(skillHome.statusCode).toBe(403);
+    expect(skillHome.json().error).toBe('local_owner_required');
+    const mcpSources = await remoteGet(
+      `/api/connections/mcps-host/discover?sources=${encodeURIComponent('/tmp/mcp.json')}`
+    );
+    expect(mcpSources.statusCode).toBe(403);
+    expect(mcpSources.json().error).toBe('local_owner_required');
+    const mcpHome = await remoteGet(
+      `/api/connections/mcps-host/discover?homeDir=${encodeURIComponent('/tmp')}`
+    );
+    expect(mcpHome.statusCode).toBe(403);
+    expect(mcpHome.json().error).toBe('local_owner_required');
+  });
+
+  it('fetches and updates real lockfile github skills through createHttpRemoteSkillFetcher and production default wiring', async () => {
+    const updatedMarkdown = [
+      '---',
+      'name: ego-browser',
+      'description: Browser automation skill',
+      'version: 2.0.0',
+      '---',
+      '',
+      '# Ego Browser Updated'
+    ].join('\n');
+    const initialMarkdown = [
+      '---',
+      'name: ego-browser',
+      'description: Browser automation skill',
+      'version: 1.0.0',
+      '---',
+      '',
+      '# Ego Browser'
+    ].join('\n');
+    const requests: string[] = [];
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      requests.push(url);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => updatedMarkdown
+      } as Response;
+    }) as typeof fetch;
+
+    const directFetcher = createHttpRemoteSkillFetcher({ fetchImpl: mockFetch });
+    const directInput = {
+      slug: 'ego-browser',
+      channel: 'github' as const,
+      sourceLabel: 'citrolabs/ego-lite',
+      sourceMeta: {
+        source: 'citrolabs/ego-lite',
+        skillPath: 'skills/ego-browser/SKILL.md',
+        version: '1.0.0'
+      }
+    };
+    const checked = await directFetcher.checkUpdate?.(directInput);
+    expect(requests[0]).toBe(
+      'https://raw.githubusercontent.com/citrolabs/ego-lite/HEAD/skills/ego-browser/SKILL.md'
+    );
+    expect(checked).toMatchObject({
+      content: updatedMarkdown,
+      latestContent: updatedMarkdown,
+      latestVersion: '2.0.0'
+    });
+    expect(checked?.latestHash).toMatch(/^[0-9a-f]{64}$/);
+    const updated = await directFetcher.fetchUpdate?.({
+      ...directInput,
+      installedVersion: '1.0.0'
+    });
+    expect(updated?.latestVersion).toBe('2.0.0');
+    expect(requests).toHaveLength(2);
+
+    const httpOnlyRequests: string[] = [];
+    const insecureFetcher = createHttpRemoteSkillFetcher({
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        httpOnlyRequests.push(String(input));
+        return { ok: true, status: 200, text: async () => updatedMarkdown } as Response;
+      }) as typeof fetch
+    });
+    expect(
+      await insecureFetcher.checkUpdate?.({
+        slug: 'ego-browser',
+        channel: 'well_known',
+        sourceLabel: 'insecure',
+        sourceUrl: 'http://example.com/skills/ego-browser/SKILL.md'
+      })
+    ).toBeNull();
+    expect(httpOnlyRequests).toEqual([]);
+
+    const dataDir = makeTempDir('sdr-v2c-r2-remote-skill-data-');
+    const cwd = makeTempDir('sdr-v2c-r2-remote-skill-cwd-');
+    const hostHomeDir = makeTempDir('sdr-v2c-r2-remote-skill-home-');
+    writeFile(
+      path.join(hostHomeDir, '.agents', '.skill-lock.json'),
+      JSON.stringify({
+        version: 3,
+        skills: {
+          'ego-browser': {
+            sourceType: 'github',
+            source: 'citrolabs/ego-lite',
+            skillPath: 'skills/ego-browser/SKILL.md',
+            version: '1.0.0'
+          }
+        }
+      })
+    );
+    const server = await makeServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir
+    });
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/skills',
+      payload: {
+        slug: 'ego-browser',
+        content: initialMarkdown
+      }
+    });
+    expect(created.statusCode).toBe(200);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      const updates = await server.app.inject({
+        method: 'GET',
+        url: '/api/skills/updates?refresh=1'
+      });
+      expect(updates.statusCode).toBe(200);
+      expect(updates.json().items['ego-browser']).toMatchObject({
+        channel: 'github',
+        installedVersion: '1.0.0',
+        latestVersion: '2.0.0',
+        updateAvailable: true,
+        canOneClickUpdate: true
+      });
+      expect(requests[requests.length - 1]).toBe(
+        'https://raw.githubusercontent.com/citrolabs/ego-lite/HEAD/skills/ego-browser/SKILL.md'
+      );
+      const updateRes = await server.app.inject({
+        method: 'POST',
+        url: '/api/skills/ego-browser/update'
+      });
+      expect(updateRes.statusCode).toBe(200);
+      await waitForCondition(async () => {
+        const res = await server.app.inject({
+          method: 'GET',
+          url: '/api/skills/updates?refresh=0'
+        });
+        return (res.json().jobs as Array<Record<string, unknown>>).some(
+          (job) => job.slug === 'ego-browser' && job.status === 'succeeded'
+        );
+      });
+      const detail = await server.app.inject({
+        method: 'GET',
+        url: '/api/skills/ego-browser'
+      });
+      expect(detail.json().content).toContain('# Ego Browser Updated');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 describe('L4-V2-C runtimes usage analytics and persistent upgrade jobs', () => {
   it('computes closed three-scope usage analytics, provider filters, cache savings, and cached snapshots', async () => {
     const dataDir = makeTempDir('sdr-v2c-runtimes-data-');
@@ -880,6 +1097,192 @@ describe('L4-V2-C runtimes usage analytics and persistent upgrade jobs', () => {
         expect.objectContaining({ key: 'coder', roleName: '全栈开发' })
       ])
     );
+  });
+
+  it('scans real Codex/Antigravity fixture shapes with model inheritance, snapshot dedupe, pricing, and Sidera session dedupe', async () => {
+    const dataDir = makeTempDir('sdr-v2c-r2-scan-data-');
+    const cwd = makeTempDir('sdr-v2c-r2-scan-cwd-');
+    const hostHomeDir = makeTempDir('sdr-v2c-r2-scan-home-');
+    const recentIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const duplicateIso = new Date(Date.now() - 4 * 60 * 1000).toISOString();
+    const codexRollout = path.join(
+      hostHomeDir,
+      '.codex',
+      'sessions',
+      '2026',
+      '12',
+      '21',
+      'rollout-2026-12-21T10-00-00-demo.jsonl'
+    );
+    const codexLines = [
+      {
+        timestamp: recentIso,
+        type: 'session_meta',
+        payload: { id: 'codex-conv-1', source: 'cli', cwd: '/tmp/project' }
+      },
+      {
+        timestamp: recentIso,
+        type: 'turn_context',
+        payload: { model: 'gpt-6.3-astra', effort: 'high' }
+      },
+      {
+        timestamp: recentIso,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: {
+              input_tokens: 100,
+              cached_input_tokens: 20,
+              output_tokens: 50
+            },
+            last_token_usage: {
+              input_tokens: 100,
+              cached_input_tokens: 20,
+              output_tokens: 50
+            }
+          },
+          rate_limits: { primary: { used_percent: 10 } }
+        }
+      },
+      {
+        timestamp: duplicateIso,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: {
+              input_tokens: 100,
+              cached_input_tokens: 20,
+              output_tokens: 50
+            },
+            last_token_usage: {
+              input_tokens: 100,
+              cached_input_tokens: 20,
+              output_tokens: 50
+            }
+          },
+          rate_limits: { primary: { used_percent: 20 } }
+        }
+      }
+    ];
+    writeFile(codexRollout, `${codexLines.map((line) => JSON.stringify(line)).join('\n')}\n`);
+    const convId = 'gemini-conv-42';
+    const antigravityTranscript = path.join(
+      hostHomeDir,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      convId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl'
+    );
+    writeFile(
+      antigravityTranscript,
+      `${JSON.stringify({
+        timestamp: recentIso,
+        source: 'MODEL',
+        model: 'gemini-4-neon',
+        usage: {
+          input_tokens: 300,
+          output_tokens: 40,
+          cache_read_input_tokens: 10
+        }
+      })}\n`
+    );
+
+    const scanner = createHostUsageScanner({ hostHomeDir });
+    const scanned = scanner.scan({ hostHomeDir });
+    const codexRecords = scanned.filter((record) => record.sessionId === 'codex-conv-1');
+    expect(codexRecords).toHaveLength(1);
+    expect(codexRecords[0]).toMatchObject({
+      runtimeId: 'codex',
+      model: 'gpt-6.3-astra',
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 20
+    });
+    const antigravityRecords = scanned.filter((record) => record.sessionId === convId);
+    expect(antigravityRecords).toHaveLength(1);
+    expect(antigravityRecords[0]).toMatchObject({
+      runtimeId: 'antigravity',
+      model: 'gemini-4-neon',
+      inputTokens: 300,
+      outputTokens: 40,
+      cacheReadTokens: 10
+    });
+    expect(scanned.some((record) => record.runtimeId === 'model')).toBe(false);
+    expect(scanned.some((record) => record.runtimeId === 'cli')).toBe(false);
+
+    const sideraUsageReader: SideraUsageReaderPort = {
+      readUsage: () => [
+        {
+          sessionId: 'sidera-antigravity-1',
+          runtimeId: 'antigravity',
+          model: 'gemini-4-neon',
+          timestamp: recentIso,
+          inputTokens: 120,
+          outputTokens: 30,
+          cacheReadTokens: 10,
+          outcome: 'completed'
+        }
+      ],
+      readKnownSessionIds: () => [convId]
+    };
+    const server = await makeServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir,
+      sideraUsageReader
+    });
+    const localRes = await server.app.inject({
+      method: 'GET',
+      url: '/api/runtimes/usage?days=7&scope=local&refresh=1'
+    });
+    expect(localRes.statusCode).toBe(200);
+    const local = localRes.json();
+    expect(local.totals).toMatchObject({
+      sessions: 1,
+      requests: 1,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 20,
+      totalTokens: 150,
+      unpricedRequests: 0
+    });
+    expect(local.totals.costUsd).toBeGreaterThan(0);
+    expect(local.byRuntimeKind.map((row: { key: string }) => row.key)).toEqual(['codex']);
+    expect(local.byModel).toEqual([
+      expect.objectContaining({ model: 'gpt-6.3-astra', provider: 'openai' })
+    ]);
+    expect(local.byModel.some((row: { model?: string }) => row.model === 'unknown')).toBe(false);
+
+    const allRes = await server.app.inject({
+      method: 'GET',
+      url: '/api/runtimes/usage?days=7&scope=all&refresh=0'
+    });
+    const sideraRes = await server.app.inject({
+      method: 'GET',
+      url: '/api/runtimes/usage?days=7&scope=sidera&refresh=0'
+    });
+    const all = allRes.json();
+    const sidera = sideraRes.json();
+    for (const field of [
+      'sessions',
+      'requests',
+      'inputTokens',
+      'outputTokens',
+      'cacheReadTokens',
+      'cacheWriteTokens',
+      'totalTokens',
+      'costUsd',
+      'cacheSavingsUsd'
+    ] as const) {
+      expect(all.totals[field]).toBe(sidera.totals[field] + local.totals[field]);
+    }
+    expect(sidera.totals.requests).toBe(1);
   });
 
   it('passes managedExternally flags, runs background upgrades with probe refresh, and persists jobs', async () => {

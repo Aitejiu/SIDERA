@@ -1162,4 +1162,107 @@ describe('L4-V2-C studio frontend', () => {
       expect(deleteCalls).toContain('/api/connections/memories/mem-new')
     );
   });
+
+  it('hands off start-chat-with-role to a prefilled draft and clears pending profile storage', async () => {
+    const rolesWithPrefs = [
+      { ...ROLES[0] },
+      {
+        ...ROLES[1],
+        preferredRuntimeId: 'codex',
+        preferredModel: 'gpt-5'
+      },
+      { ...ROLES[2] }
+    ];
+    installFetch(
+      baseRoutes({
+        'GET /api/roles': () => ({ roles: rolesWithPrefs, avatars: [] }),
+        'GET /api/chats': () => ({ chats: [] })
+      })
+    );
+    render(<WorkbenchShell />);
+    const nav = await screen.findByRole('navigation', { name: '主导航' });
+    fireEvent.click(within(nav).getByRole('button', { name: '智能体' }));
+    expect(await screen.findByRole('heading', { name: '智能体角色' })).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: /全栈开发/ }).length).toBeGreaterThan(0)
+    );
+    const coderRoleButton = screen
+      .getAllByRole('button', { name: /全栈开发/ })
+      .find((button) => button.className.includes('shelf-item'))!;
+    fireEvent.click(coderRoleButton);
+    const startChatButton = await screen.findByRole('button', { name: '发起对话' });
+    fireEvent.click(startChatButton);
+    expect(await screen.findByTestId('chat-draft-hero')).toBeTruthy();
+    await waitFor(() =>
+      expect(window.localStorage.getItem('sidera.pendingChatProfileId')).toBeNull()
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('combobox', { name: '草稿智能体' }).textContent
+      ).toContain('全栈开发')
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('combobox', { name: '草稿运行时' }).textContent
+      ).toContain('Codex')
+    );
+    expect((screen.getByLabelText('草稿模型') as HTMLInputElement).value).toBe('gpt-5');
+  });
+
+  it('selects and clears sidera.pendingChatId after the target chat is consumed', async () => {
+    const pendingChat = {
+      id: 'chat-pending-1',
+      sessionId: 'chat-pending-1',
+      title: '待消费会话',
+      pinned: false,
+      archived: false,
+      createdAt: NOW,
+      updatedAt: NOW,
+      runtimeId: 'claude',
+      cwd: '/tmp/project',
+      profileId: 'assistant',
+      model: null,
+      effort: null,
+      turnCount: 0,
+      running: false,
+      status: 'idle' as const,
+      unbound: false
+    };
+    const detail = {
+      chat: pendingChat,
+      state: {
+        sessionId: 'chat-pending-1',
+        runtimeId: 'claude',
+        cwd: '/tmp/project',
+        profileId: 'assistant',
+        model: null,
+        effort: null,
+        turnCount: 0,
+        nativeCursors: {},
+        queuedInputs: [],
+        createdAt: NOW,
+        updatedAt: NOW
+      },
+      running: false,
+      ledger: [],
+      latestEventSeq: 0,
+      pendingAskUser: null,
+      queuedInputs: []
+    };
+    window.localStorage.setItem('sidera.pendingChatId', 'chat-pending-1');
+    const { calls } = installFetch(
+      baseRoutes({
+        'GET /api/chats': () => ({ chats: [pendingChat] }),
+        'GET /api/chats/chat-pending-1': () => detail
+      })
+    );
+    render(<WorkbenchShell />);
+    expect(await screen.findByRole('navigation', { name: '主导航' })).toBeTruthy();
+    await waitFor(() =>
+      expect(window.localStorage.getItem('sidera.pendingChatId')).toBeNull()
+    );
+    await waitFor(() =>
+      expect(calls.some((call) => call.path === '/api/chats/chat-pending-1')).toBe(true)
+    );
+  });
 });

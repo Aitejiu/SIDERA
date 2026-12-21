@@ -373,15 +373,74 @@ export function useChatPanelActions(
     }
   };
 
+  const pendingRoleProfileRef = React.useRef<string | null>(null);
+
+  const applyPendingChatProfile = (fallbackProfileId?: string): void => {
+    let profileId: string | null = null;
+    try {
+      const stored = window.localStorage.getItem('sidera.pendingChatProfileId');
+      if (typeof stored === 'string' && stored.trim().length > 0) {
+        profileId = stored.trim();
+      }
+      window.localStorage.removeItem('sidera.pendingChatProfileId');
+    } catch {
+      profileId = null;
+    }
+    if (profileId === null && fallbackProfileId && fallbackProfileId.trim().length > 0) {
+      profileId = fallbackProfileId.trim();
+    }
+    if (profileId === null) return;
+    pendingRoleProfileRef.current = profileId;
+    ui.setDraftProfileId(profileId);
+    const profile = selection.profiles.find((entry) => entry.id === profileId);
+    if (profile) {
+      if (profile.preferredRuntimeId) ui.setDraftRuntimeId(profile.preferredRuntimeId);
+      if (profile.preferredModel) ui.setDraftModel(profile.preferredModel);
+      pendingRoleProfileRef.current = null;
+    }
+  };
+
+  const openRoleDraft = (fallbackProfileId?: string): void => {
+    ui.setDraftMode(true);
+    selection.setSelectedId(null);
+    selection.selectedIdRef.current = null;
+    selection.setDetail(null);
+    selection.setMobileDetailOpen(true);
+    applyPendingChatProfile(fallbackProfileId);
+  };
+
   React.useEffect(() => {
     if (props.openCreateNonce && props.openCreateNonce > 0) {
-      ui.setDraftMode(true);
-      selection.setSelectedId(null);
-      selection.selectedIdRef.current = null;
-      selection.setDetail(null);
-      selection.setMobileDetailOpen(true);
+      openRoleDraft();
     }
   }, [props.openCreateNonce]);
+
+  React.useEffect(() => {
+    const pendingProfileId = pendingRoleProfileRef.current;
+    if (!pendingProfileId) return;
+    const profile = selection.profiles.find((entry) => entry.id === pendingProfileId);
+    if (!profile) return;
+    if (profile.preferredRuntimeId) ui.setDraftRuntimeId(profile.preferredRuntimeId);
+    if (profile.preferredModel) ui.setDraftModel(profile.preferredModel);
+    pendingRoleProfileRef.current = null;
+  }, [selection.profiles]);
+
+  React.useEffect(() => {
+    const onStartChatWithRole = (event: Event): void => {
+      const detail = (
+        event as CustomEvent<{ readonly profileId?: string; readonly roleId?: string }>
+      ).detail;
+      const fallbackProfileId =
+        typeof detail?.profileId === 'string' && detail.profileId.trim().length > 0
+          ? detail.profileId.trim()
+          : typeof detail?.roleId === 'string' && detail.roleId.trim().length > 0
+            ? detail.roleId.trim()
+            : undefined;
+      openRoleDraft(fallbackProfileId);
+    };
+    window.addEventListener('sidera:start-chat-with-role', onStartChatWithRole);
+    return () => window.removeEventListener('sidera:start-chat-with-role', onStartChatWithRole);
+  }, [selection.profiles]);
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {

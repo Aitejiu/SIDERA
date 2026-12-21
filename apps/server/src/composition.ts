@@ -36,10 +36,11 @@ import type {
   RoleRecentChatSummary
 } from './shared/role-ports.js';
 import type { MemoryStore } from './shared/memory-store.js';
-import type {
-  RemoteSkillFetcherPort,
-  SkillSourceStore,
-  SkillUpdateJobStore
+import {
+  createHttpRemoteSkillFetcher,
+  type RemoteSkillFetcherPort,
+  type SkillSourceStore,
+  type SkillUpdateJobStore
 } from './shared/skill-update-ports.js';
 import type { HostUsageScannerPort, SideraUsageReaderPort, SideraUsageRecord } from './shared/usage-ports.js';
 import type { ShareCliPort } from './shared/share-ports.js';
@@ -267,6 +268,26 @@ export async function createSideraComposition(
   };
 
   const defaultSideraUsageReader: SideraUsageReaderPort = {
+    async readKnownSessionIds(): Promise<readonly string[]> {
+      const sessions = await workspace.sessionStore.listSessions();
+      const known = new Set<string>();
+      for (const state of sessions) {
+        if (typeof state.sessionId === 'string' && state.sessionId.length > 0) {
+          known.add(state.sessionId);
+        }
+        for (const cursor of Object.values(state.nativeCursors ?? {})) {
+          if (
+            cursor &&
+            typeof cursor.nativeSessionId === 'string' &&
+            cursor.nativeSessionId.length > 0
+          ) {
+            known.add(cursor.nativeSessionId);
+          }
+        }
+      }
+      return [...known];
+    },
+
     async readUsage(): Promise<readonly SideraUsageRecord[]> {
       const sessions = await workspace.sessionStore.listSessions();
       const records: SideraUsageRecord[] = [];
@@ -423,14 +444,14 @@ export async function createSideraComposition(
     recentChatsPort,
     aiDraftGenerator
   });
+  const remoteSkillFetcher =
+    options.remoteSkillFetcher ?? createHttpRemoteSkillFetcher();
   const skillsModule = createSkillsModule({
     skills: workspace.skills,
     profiles: workspace.profiles,
     dataDir,
     ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
-    ...(options.remoteSkillFetcher !== undefined
-      ? { remoteSkillFetcher: options.remoteSkillFetcher }
-      : {}),
+    remoteSkillFetcher,
     ...(options.skillSourceStore !== undefined
       ? { sourceStore: options.skillSourceStore }
       : {}),

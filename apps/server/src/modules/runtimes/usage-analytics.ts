@@ -260,6 +260,14 @@ function findModelPrice(model: string): ModelPrice | null {
     m.includes('o3-') ||
     m.includes('o4-')
   ) {
+    if (m.includes('gpt-6')) {
+      return {
+        inputPerMillion: 2,
+        outputPerMillion: 10,
+        cacheReadPerMillion: 0.5,
+        cacheWritePerMillion: 2
+      };
+    }
     if (m.includes('gpt-5')) {
       return {
         inputPerMillion: 1.25,
@@ -756,6 +764,22 @@ export function createUsageAnalyticsManager(options: {
       } catch {
         local = [];
       }
+    }
+    let knownSessionIds = new Set<string>();
+    if (options.sideraUsageReader?.readKnownSessionIds) {
+      try {
+        const known = await options.sideraUsageReader.readKnownSessionIds();
+        if (Array.isArray(known)) {
+          knownSessionIds = new Set(
+            known.filter((id): id is string => typeof id === 'string' && id.length > 0)
+          );
+        }
+      } catch {
+        knownSessionIds = new Set();
+      }
+    }
+    if (knownSessionIds.size > 0) {
+      local = local.filter((record) => !knownSessionIds.has(record.sessionId));
     }
     return {
       computedAt: now().toISOString(),

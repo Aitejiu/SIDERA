@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { readJsonFile, writeJsonAtomic0600 } from './atomic-json.js';
 
@@ -57,6 +58,172 @@ export interface RemoteSkillFetcherPort {
   fetchUpdate?(
     input: RemoteSkillFetchInput
   ): Promise<RemoteSkillFetchResult | null> | RemoteSkillFetchResult | null;
+  update?(
+    input: RemoteSkillFetchInput
+  ): Promise<RemoteSkillFetchResult | null> | RemoteSkillFetchResult | null;
+}
+
+function sha256Hex(content: string): string {
+  return createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function extractFrontmatterVersion(markdown: string): string | undefined {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown.replace(/^\uFEFF/, ''));
+  if (!match?.[1]) return undefined;
+  const versionMatch = /^\s*version\s*:\s*["']?([^\s"'#]+)["']?\s*$/m.exec(match[1]);
+  return versionMatch?.[1]?.trim() || undefined;
+}
+
+function parseGithubOwnerRepo(raw: string): { readonly owner: string; readonly repo: string } | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const cleaned = trimmed.replace(/^github:/i, '');
+  if (/^(?:https?:)?\/\//i.test(cleaned)) {
+    try {
+      const url = new URL(cleaned.startsWith('//') ? `https:${cleaned}` : cleaned);
+      const host = url.hostname.toLowerCase();
+      if (host !== 'github.com' && host !== 'www.github.com' && host !== 'raw.githubusercontent.com') {
+        return null;
+      }
+      const segments = url.pathname
+        .replace(/^\/+/, '')
+        .split('/')
+        .filter((segment) => segment.length > 0)
+        .map((segment) => decodeURIComponent(segment));
+      if (segments.length < 2) return null;
+      const owner = segments[0]!;
+      const repo = segments[1]!.replace(/\.git$/i, '');
+      return owner.length > 0 && repo.length > 0 ? { owner, repo } : null;
+    } catch {
+      return null;
+    }
+  }
+  const normalized = cleaned.replace(/^\/+|\/+$/g, '');
+  const segments = normalized.split('/');
+  if (segments.length < 2) return null;
+  const owner = segments[0]!;
+  const repo = segments[1]!.replace(/\.git$/i, '');
+  return owner.length > 0 && repo.length > 0 ? { owner, repo } : null;
+}
+
+function resolveGithubOwnerRepo(input: RemoteSkillFetchInput): { owner: string; repo: string } | null {
+  const sourceMeta = input.sourceMeta ?? {};
+  for (const key of ['source', 'sourceUrl', 'url', 'repository', 'repo']) {
+    const value = sourceMeta[key];
+    if (typeof value === 'string') {
+      const parsed = parseGithubOwnerRepo(value);
+      if (parsed) return parsed;
+    }
+  }
+  if (typeof input.sourceUrl === 'string') {
+    const parsed = parseGithubOwnerRepo(input.sourceUrl);
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+function resolveGithubSkillPaths(input: RemoteSkillFetchInput): readonly string[] {
+  const sourceMeta = input.sourceMeta ?? {};
+  const rawPath = [sourceMeta.skillPath, sourceMeta.path, sourceMeta.relativePath].find(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0
+  );
+  if (rawPath) {
+    const normalized = rawPath
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\.?\//, '');
+    if (normalized.length > 0) {
+      if (/SKILL\.md$/i.test(normalized)) return [normalized];
+      const directory = normalized.replace(/\/+$/g, '');
+      return [`${directory}/SKILL.md`];
+    }
+  }
+  return [`skills/${input.slug}/SKILL.md`, 'SKILL.md'];
+}
+
+function resolveRemoteSkillUrls(input: RemoteSkillFetchInput): readonly string[] {
+  if (input.channel === 'github') {
+    const ownerRepo = resolveGithubOwnerRepo(input);
+    if (!ownerRepo) return [];
+    return resolveGithubSkillPaths(input).map((skillPath) => {
+      const encodedPath = skillPath
+        .split('/')
+        .filter((segment) => segment.length > 0)
+        .map((segment) => encodeURIComponent(segment))
+        .join('/');
+      return `https://raw.githubusercontent.com/${encodeURIComponent(ownerRepo.owner)}/${encodeURIComponent(ownerRepo.repo)}/HEAD/${encodedPath}`;
+    });
+  }
+  const sourceMeta = input.sourceMeta ?? {};
+  const rawUrlCandidates = [input.sourceUrl, sourceMeta.sourceUrl, sourceMeta.url, sourceMeta.source];
+  for (const rawUrl of rawUrlCandidates) {
+    if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) continue;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== 'https:') continue;
+      if (parsed.pathname.toLowerCase().endsWith('.md')) return [parsed.href];
+      const basePath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/g, '');
+      return [
+        `${parsed.origin}${basePath}/.well-known/skills/${encodeURIComponent(input.slug)}/SKILL.md`
+      ];
+    } catch {
+      // Try the next candidate URL.
+    }
+  }
+  return [];
+}
+
+export function createHttpRemoteSkillFetcher(options: {
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+} = {}): RemoteSkillFetcherPort {
+  const timeoutMs = options.timeoutMs ?? 6_000;
+  const fetchImpl: typeof fetch =
+    options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+
+  const fetchSkill = async (
+    input: RemoteSkillFetchInput
+  ): Promise<RemoteSkillFetchResult | null> => {
+    const urls = resolveRemoteSkillUrls(input);
+    if (urls.length === 0) return null;
+    for (const url of urls) {
+      try {
+        const signal =
+          typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(timeoutMs)
+            : undefined;
+        const response = await fetchImpl(url, {
+          method: 'GET',
+          headers: { accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' },
+          ...(signal ? { signal } : {})
+        });
+        if (!response) continue;
+        if (typeof response.status === 'number' && response.status !== 200) continue;
+        if (response.ok === false) continue;
+        const markdown = await response.text();
+        if (typeof markdown !== 'string' || markdown.trim().length === 0) continue;
+        const latestHash = sha256Hex(markdown);
+        const latestVersion = extractFrontmatterVersion(markdown) ?? latestHash.slice(0, 12);
+        return {
+          content: markdown,
+          latestContent: markdown,
+          latestHash,
+          latestVersion
+        };
+      } catch {
+        // Network failures degrade gracefully to null.
+      }
+    }
+    return null;
+  };
+
+  return {
+    check: fetchSkill,
+    checkUpdate: fetchSkill,
+    fetch: fetchSkill,
+    fetchUpdate: fetchSkill,
+    update: fetchSkill
+  };
 }
 
 export interface SkillSourceStore {

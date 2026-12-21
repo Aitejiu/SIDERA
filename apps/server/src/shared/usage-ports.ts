@@ -15,6 +15,7 @@ export interface SideraUsageRecord {
 
 export interface SideraUsageReaderPort {
   readUsage(): Promise<readonly SideraUsageRecord[]> | readonly SideraUsageRecord[];
+  readKnownSessionIds?(): Promise<readonly string[]> | readonly string[];
 }
 
 export interface HostUsageRecord {

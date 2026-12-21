@@ -32,13 +32,13 @@ export function RoleRecentSidebar(props: RoleRecentSidebarProps): React.ReactEle
               onClick={() => props.onStartChat(roleId)}
             >
               <Play size={12} aria-hidden="true" />
-              开始对话
+              发起对话
             </button>
           ) : null}
         </div>
         {recentChats.length === 0 ? (
           <span className="small muted">
-            {roleId ? '该角色暂无关联对话，可点击「开始对话」发起新会话。' : '保存角色后可查看关联对话。'}
+            {roleId ? '该角色暂无关联对话，可点击「发起对话」发起新会话。' : '保存角色后可查看关联对话。'}
           </span>
         ) : (
           <div className="role-recent-list">

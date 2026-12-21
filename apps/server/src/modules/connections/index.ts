@@ -396,6 +396,18 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
           typeof query.homeDir === 'string' && query.homeDir.trim().length > 0
             ? query.homeDir.trim()
             : undefined;
+        const homeDirProvided = Array.isArray(query.homeDir)
+          ? query.homeDir.some((entry) => typeof entry === 'string' && entry.trim().length > 0)
+          : homeDir !== undefined;
+        if (
+          request.accessContext?.authMode !== 'local_loopback' &&
+          (sources.length > 0 || homeDirProvided)
+        ) {
+          throw forbidden(
+            'Custom host discovery paths require local loopback access',
+            'local_owner_required'
+          );
+        }
         const discovered =
           sources.length > 0
             ? await mcps.discoverHostMcpServers({ sources })
