@@ -1,61 +1,58 @@
 import * as React from 'react';
-import {
-  Blocks,
-  Eye,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Save,
-  ScanLine,
-  Trash2
-} from 'lucide-react';
 import { apiFetch, apiRequest, errorMessage } from '../../shared/api';
 import type {
+  AgentProfile,
   AuthMode,
-  HostSkill,
+  RolesResponse,
   SkillDetailResponse,
   SkillEntry,
   SkillListResponse,
-  SkillsHostDiscoverResponse
+  SkillUpdateItem,
+  SkillUpdateJob,
+  SkillUpdatesResponse
 } from '../../shared/types';
+import { askConfirm, notice } from '../../shared/ui';
+import { SkillBatchAssignModal } from './SkillBatchAssignModal';
+import { SkillBatchUpdateModal } from './SkillBatchUpdateModal';
+import { SkillDetailPane } from './SkillDetailPane';
+import { SkillDiscoverModal } from './SkillDiscoverModal';
+import { SkillsShelf } from './SkillsShelf';
 import {
-  EmptyState,
-  MarkdownView,
-  Modal,
-  SearchBox,
-  Spinner,
-  Tabs,
-  askConfirm,
-  notice
-} from '../../shared/ui';
+  NEW_SKILL_TEMPLATE,
+  parseSkillFrontmatter,
+  stripFrontmatter,
+  syncSkillFrontmatter,
+  type SkillFormFields
+} from './skillHelpers';
 
 export interface SkillsPanelProps {
   readonly authMode: AuthMode;
 }
 
-const NEW_SKILL_TEMPLATE = `---
-name: new-skill
-description: 描述这个技能的用途与触发条件
----
-
-# New Skill
-
-在此编写技能说明与操作步骤。
-`;
-
-function sourceLabel(source: SkillEntry['source']): string {
-  if (source === 'managed') return '统一技能仓';
-  if (source === 'external') return '外部登记';
-  if (source === 'host') return '宿主机';
-  return '本地';
+function initialFormFields(markdown: string): SkillFormFields {
+  const parsed = parseSkillFrontmatter(markdown);
+  return {
+    name: parsed.name,
+    description: parsed.description,
+    body: parsed.body
+  };
 }
 
-function stripFrontmatter(markdown: string): string {
-  return markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+function mergeJobs(
+  previous: readonly SkillUpdateJob[],
+  incoming: readonly SkillUpdateJob[]
+): readonly SkillUpdateJob[] {
+  const map = new Map<string, SkillUpdateJob>();
+  for (const job of previous) map.set(job.id, job);
+  for (const job of incoming) map.set(job.id, job);
+  return [...map.values()]
+    .sort((a, b) => b.queuedAt.localeCompare(a.queuedAt))
+    .slice(0, 30);
 }
 
 export function SkillsPanel(props: SkillsPanelProps): React.ReactElement {
   const [skills, setSkills] = React.useState<SkillEntry[]>([]);
+  const [profiles, setProfiles] = React.useState<readonly AgentProfile[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [query, setQuery] = React.useState('');
   const [selectedSlug, setSelectedSlug] = React.useState<string | null>(null);
@@ -63,22 +60,28 @@ export function SkillsPanel(props: SkillsPanelProps): React.ReactElement {
   const [isNew, setIsNew] = React.useState(false);
   const [slugInput, setSlugInput] = React.useState('');
   const [content, setContent] = React.useState('');
+  const [formFields, setFormFields] = React.useState<SkillFormFields>(() =>
+    initialFormFields(NEW_SKILL_TEMPLATE)
+  );
   const [editorTab, setEditorTab] = React.useState<'edit' | 'preview'>('edit');
   const [saving, setSaving] = React.useState(false);
   const [mobileDetailOpen, setMobileDetailOpen] = React.useState(false);
+  const [selectedProfileIds, setSelectedProfileIds] = React.useState<string[]>([]);
+  const [selectedSlugs, setSelectedSlugs] = React.useState<string[]>([]);
+  const [updateItems, setUpdateItems] = React.useState<Record<string, SkillUpdateItem>>({});
+  const [jobs, setJobs] = React.useState<readonly SkillUpdateJob[]>([]);
+  const [checkingUpdates, setCheckingUpdates] = React.useState(false);
+  const [updateBusySlug, setUpdateBusySlug] = React.useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = React.useState(false);
   const [discoverOpen, setDiscoverOpen] = React.useState(false);
-  const [discovering, setDiscovering] = React.useState(false);
-  const [discoverError, setDiscoverError] = React.useState<string | null>(null);
-  const [discovered, setDiscovered] = React.useState<HostSkill[]>([]);
-  const [discoverQuery, setDiscoverQuery] = React.useState('');
-  const [selectedDirs, setSelectedDirs] = React.useState<string[]>([]);
-  const [importing, setImporting] = React.useState(false);
+  const [batchAssignOpen, setBatchAssignOpen] = React.useState(false);
+  const [batchUpdateOpen, setBatchUpdateOpen] = React.useState(false);
 
   const loadSkills = React.useCallback(async (): Promise<void> => {
     setLoading(true);
     try {
       const response = await apiFetch<SkillListResponse>('/api/skills');
-      setSkills(response.skills);
+      setSkills(Array.isArray(response?.skills) ? response.skills : []);
     } catch (error) {
       notice(errorMessage(error), 'bad');
     } finally {
@@ -86,17 +89,62 @@ export function SkillsPanel(props: SkillsPanelProps): React.ReactElement {
     }
   }, []);
 
+  const fetchUpdates = React.useCallback(
+    async (refresh: boolean, silent = false): Promise<void> => {
+      if (!silent) setCheckingUpdates(true);
+      try {
+        const response = await apiFetch<SkillUpdatesResponse>(
+          `/api/skills/updates?refresh=${refresh ? 1 : 0}`
+        );
+        if (response && typeof response.items === 'object' && response.items !== null) {
+          setUpdateItems(response.items);
+        }
+        if (Array.isArray(response?.jobs)) {
+          setJobs((previous) => mergeJobs(previous, response.jobs));
+        }
+      } catch (error) {
+        if (!silent) notice(errorMessage(error), 'bad');
+      } finally {
+        if (!silent) setCheckingUpdates(false);
+      }
+    },
+    []
+  );
+
   React.useEffect(() => {
     void loadSkills();
-  }, [loadSkills]);
+    void fetchUpdates(false, true);
+    void (async () => {
+      try {
+        const response = await apiFetch<RolesResponse>('/api/roles');
+        if (Array.isArray(response?.roles)) setProfiles(response.roles);
+      } catch {
+        // Role list is best-effort for assignment selectors.
+      }
+    })();
+  }, [loadSkills, fetchUpdates]);
+
+  const activeJobSignature = jobs
+    .filter((job) => job.status === 'queued' || job.status === 'running')
+    .map((job) => `${job.id}:${job.status}`)
+    .join('|');
+  React.useEffect(() => {
+    if (activeJobSignature.length === 0) return;
+    const timer = setTimeout(() => {
+      void fetchUpdates(false, true);
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [activeJobSignature, fetchUpdates]);
 
   const loadDetail = async (slug: string): Promise<void> => {
     try {
       const detail = await apiFetch<SkillDetailResponse>(
         `/api/skills/${encodeURIComponent(slug)}`
       );
-      setSkillMeta(detail.skill);
-      setContent(detail.content);
+      if (detail?.skill) setSkillMeta(detail.skill);
+      const markdown = typeof detail?.content === 'string' ? detail.content : '';
+      setContent(markdown);
+      setFormFields(initialFormFields(markdown));
     } catch (error) {
       notice(errorMessage(error), 'bad');
     }
@@ -108,6 +156,7 @@ export function SkillsPanel(props: SkillsPanelProps): React.ReactElement {
     setIsNew(false);
     setSlugInput(skill.slug);
     setEditorTab('edit');
+    setSelectedProfileIds([]);
     setMobileDetailOpen(true);
     void loadDetail(skill.slug);
   };
@@ -118,8 +167,28 @@ export function SkillsPanel(props: SkillsPanelProps): React.ReactElement {
     setIsNew(true);
     setSlugInput('');
     setContent(NEW_SKILL_TEMPLATE);
+    setFormFields(initialFormFields(NEW_SKILL_TEMPLATE));
+    setSelectedProfileIds([]);
     setEditorTab('edit');
     setMobileDetailOpen(true);
+  };
+
+  const applyFormFields = (patch: Partial<SkillFormFields>): void => {
+    setFormFields((previous) => {
+      const next = { ...previous, ...patch };
+      setContent((current) => syncSkillFrontmatter(current, next));
+      return next;
+    });
+  };
+
+  const handleContentChange = (value: string): void => {
+    setContent(value);
+    const parsed = parseSkillFrontmatter(value);
+    setFormFields((previous) => ({
+      name: parsed.name || previous.name,
+      description: parsed.description || previous.description,
+      body: parsed.body
+    }));
   };
 
   const saveSkill = async (): Promise<void> => {
@@ -129,15 +198,22 @@ export function SkillsPanel(props: SkillsPanelProps): React.ReactElement {
     }
     setSaving(true);
     try {
+      const payload: Record<string, unknown> = {
+        content,
+        name: formFields.name || parseSkillFrontmatter(content).name,
+        description: formFields.description || parseSkillFrontmatter(content).description,
+        body: formFields.body || stripFrontmatter(content),
+        ...(selectedProfileIds.length > 0
+          ? { assignToProfileIds: selectedProfileIds }
+          : {})
+      };
+      if (isNew && slugInput.trim().length > 0) payload.slug = slugInput.trim();
       const response = isNew
-        ? await apiRequest<{ readonly skill: SkillEntry }>('POST', '/api/skills', {
-            ...(slugInput.trim().length > 0 ? { slug: slugInput.trim() } : {}),
-            content
-          })
+        ? await apiRequest<{ readonly skill: SkillEntry }>('POST', '/api/skills', payload)
         : await apiRequest<{ readonly skill: SkillEntry }>(
             'PUT',
             `/api/skills/${encodeURIComponent(selectedSlug ?? '')}`,
-            { content }
+            payload
           );
       const saved = response.skill;
       setSkills((previous) => {
@@ -187,298 +263,173 @@ export function SkillsPanel(props: SkillsPanelProps): React.ReactElement {
     }
   };
 
-  const openDiscovery = async (): Promise<void> => {
-    setDiscoverOpen(true);
-    setDiscovering(true);
-    setDiscoverError(null);
-    setSelectedDirs([]);
-    try {
-      const response = await apiFetch<SkillsHostDiscoverResponse>('/api/skills-host/discover');
-      setDiscovered([...response.skills]);
-    } catch (error) {
-      setDiscoverError(errorMessage(error));
-    } finally {
-      setDiscovering(false);
-    }
-  };
-
-  const toggleDir = (sourceDir: string): void => {
-    setSelectedDirs((previous) =>
-      previous.includes(sourceDir)
-        ? previous.filter((entry) => entry !== sourceDir)
-        : [...previous, sourceDir]
+  const toggleProfile = (profileId: string): void => {
+    setSelectedProfileIds((previous) =>
+      previous.includes(profileId)
+        ? previous.filter((entry) => entry !== profileId)
+        : [...previous, profileId]
     );
   };
 
-  const importSelected = async (): Promise<void> => {
-    if (selectedDirs.length === 0) {
-      notice('请先勾选要导入的本机技能', 'warn');
-      return;
-    }
-    setImporting(true);
+  const toggleSelectSlug = (slug: string): void => {
+    setSelectedSlugs((previous) =>
+      previous.includes(slug) ? previous.filter((entry) => entry !== slug) : [...previous, slug]
+    );
+  };
+
+  const updateableSlugs = React.useMemo(
+    () =>
+      Object.keys(updateItems)
+        .filter((slug) => {
+          const item = updateItems[slug];
+          return item
+            ? item.updateAvailable &&
+                item.canOneClickUpdate !== false &&
+                item.channel !== 'local_created'
+            : false;
+        })
+        .sort(),
+    [updateItems]
+  );
+
+  const runSingleUpdate = async (slug: string): Promise<void> => {
+    setUpdateBusySlug(slug);
     try {
-      const response = await apiRequest<{ readonly imported: SkillEntry[] }>(
-        'POST',
-        '/api/skills-host/import',
-        { sourceDirs: selectedDirs }
-      );
-      await loadSkills();
-      setDiscoverOpen(false);
-      notice(`已导入 ${response.imported.length} 个本机技能`, 'ok');
+      const response = await apiRequest<{
+        readonly job?: SkillUpdateJob;
+        readonly jobs?: readonly SkillUpdateJob[];
+      }>('POST', `/api/skills/${encodeURIComponent(slug)}/update`, {});
+      const incoming = [
+        ...(Array.isArray(response?.jobs) ? response.jobs : []),
+        ...(response?.job ? [response.job] : [])
+      ];
+      if (incoming.length > 0) setJobs((previous) => mergeJobs(previous, incoming));
+      notice(`已提交技能「${slug}」更新任务`, 'info');
+      void fetchUpdates(false, true);
     } catch (error) {
       notice(errorMessage(error), 'bad');
     } finally {
-      setImporting(false);
+      setUpdateBusySlug(null);
     }
   };
 
-  const filteredSkills = React.useMemo(() => {
-    const keyword = query.trim().toLowerCase();
-    if (!keyword) return skills;
-    return skills.filter(
-      (skill) =>
-        skill.slug.toLowerCase().includes(keyword) ||
-        skill.name.toLowerCase().includes(keyword) ||
-        skill.description.toLowerCase().includes(keyword)
-    );
-  }, [skills, query]);
+  const confirmBatchUpdate = async (): Promise<void> => {
+    if (updateableSlugs.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const response = await apiRequest<{ readonly jobs?: readonly SkillUpdateJob[] }>(
+        'POST',
+        '/api/skills/updates/batch',
+        { slugs: updateableSlugs }
+      );
+      if (Array.isArray(response?.jobs)) {
+        setJobs((previous) => mergeJobs(previous, response.jobs!));
+      }
+      setBatchUpdateOpen(false);
+      notice(`已提交 ${updateableSlugs.length} 个技能的批量更新任务`, 'ok');
+      void fetchUpdates(false, true);
+    } catch (error) {
+      notice(errorMessage(error), 'bad');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
-  const filteredDiscovered = React.useMemo(() => {
-    const keyword = discoverQuery.trim().toLowerCase();
-    if (!keyword) return discovered;
-    return discovered.filter(
-      (skill) =>
-        skill.name.toLowerCase().includes(keyword) ||
-        skill.slug.toLowerCase().includes(keyword) ||
-        skill.description.toLowerCase().includes(keyword)
-    );
-  }, [discovered, discoverQuery]);
+  const handleCheckUpdates = (): void => {
+    void fetchUpdates(true).then(() => {
+      notice('已完成 4 渠道技能来源与版本检查', 'ok');
+    });
+  };
+
+  const handleImported = async (imported: readonly SkillEntry[]): Promise<void> => {
+    await loadSkills();
+    if (imported.length > 0) {
+      void fetchUpdates(false, true);
+    }
+  };
 
   const hasSelection = isNew || selectedSlug !== null;
+  const selectedUpdateItem = selectedSlug ? (updateItems[selectedSlug] ?? null) : null;
 
   return (
     <>
       <div className={`panel-split ${mobileDetailOpen ? 'mobile-detail-open' : ''}`}>
-        <aside className="panel-shelf">
-          <div className="shelf-head">
-            <div className="shelf-title-row">
-              <h1>技能库</h1>
-              <button type="button" className="btn primary sm" onClick={startNew}>
-                <Plus size={13} aria-hidden="true" />
-                新建技能
-              </button>
-            </div>
-            <SearchBox
-              value={query}
-              onChange={setQuery}
-              placeholder="搜索技能名称 / slug"
-              ariaLabel="搜索技能"
-            />
-            <div className="shelf-actions">
-              <button type="button" className="btn subtle sm" onClick={() => void openDiscovery()}>
-                <ScanLine size={13} aria-hidden="true" />
-                扫描导入本机技能
-              </button>
-            </div>
-          </div>
-          <div className="shelf-list">
-            {loading ? (
-              <Spinner label="读取统一技能仓…" />
-            ) : filteredSkills.length === 0 ? (
-              <EmptyState
-                title="暂无技能"
-                hint="新建一个 SKILL.md，或扫描导入宿主机已有技能。"
-              />
-            ) : (
-              filteredSkills.map((skill) => (
-                <button
-                  key={skill.slug}
-                  type="button"
-                  className={`shelf-item ${selectedSlug === skill.slug && !isNew ? 'active' : ''}`}
-                  onClick={() => selectSkill(skill)}
-                >
-                  <Blocks size={17} aria-hidden="true" style={{ marginTop: 2 }} />
-                  <span className="shelf-item-main">
-                    <span className="shelf-item-title">
-                      <span>{skill.name}</span>
-                      <span className="chip">{sourceLabel(skill.source)}</span>
-                    </span>
-                    <span className="small muted mono truncate">{skill.slug}</span>
-                    <span className="small muted truncate">{skill.description}</span>
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-        </aside>
+        <SkillsShelf
+          skills={skills}
+          loading={loading}
+          query={query}
+          onQueryChange={setQuery}
+          selectedSlug={selectedSlug}
+          isNew={isNew}
+          onSelect={selectSkill}
+          onNew={startNew}
+          onOpenDiscovery={() => setDiscoverOpen(true)}
+          checkingUpdates={checkingUpdates}
+          onCheckUpdates={handleCheckUpdates}
+          updateableCount={updateableSlugs.length}
+          onOpenBatchUpdate={() => {
+            if (updateableSlugs.length > 0) setBatchUpdateOpen(true);
+          }}
+          updateItems={updateItems}
+          selectedSlugs={selectedSlugs}
+          onToggleSelect={toggleSelectSlug}
+          onOpenBatchAssign={() => setBatchAssignOpen(true)}
+        />
 
-        <section className="panel-detail">
-          <div className="detail-head">
-            <div className="detail-title-row">
-              <div className="detail-title-block">
-                <div className="row wrap">
-                  <button
-                    type="button"
-                    className="btn ghost sm mobile-back"
-                    onClick={() => setMobileDetailOpen(false)}
-                  >
-                    ‹ 返回
-                  </button>
-                  <Blocks size={18} aria-hidden="true" />
-                  <h2>{isNew ? '新建技能' : skillMeta?.name ?? selectedSlug ?? '技能工作区'}</h2>
-                  {skillMeta && !isNew ? (
-                    <span className="chip">{sourceLabel(skillMeta.source)}</span>
-                  ) : null}
-                </div>
-                <div className="detail-subtitle">
-                  <span>单源物理技能仓：SKILL.md / YAML frontmatter 校验，角色仅引用 slug</span>
-                </div>
-              </div>
-              <div className="detail-actions">
-                {hasSelection ? (
-                  <button type="button" className="btn danger" onClick={() => void deleteSkill()}>
-                    <Trash2 size={14} aria-hidden="true" />
-                    删除
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="btn primary"
-                  onClick={() => void saveSkill()}
-                  disabled={!hasSelection || saving}
-                >
-                  <Save size={14} aria-hidden="true" />
-                  {saving ? '保存中…' : '保存技能'}
-                </button>
-              </div>
-            </div>
-          </div>
-          <div className="detail-body">
-            {!hasSelection ? (
-              <EmptyState
-                title="选择或新建技能"
-                hint="从左侧选择已有技能查看/编辑 SKILL.md，或点击「新建技能」。"
-              />
-            ) : (
-              <>
-                <div className="card">
-                  <div className="form-grid">
-                    <div className="field">
-                      <label htmlFor="skill-slug">技能 slug</label>
-                      <input
-                        id="skill-slug"
-                        className="input mono"
-                        value={slugInput}
-                        disabled={!isNew}
-                        placeholder="留空则由 frontmatter name 推导"
-                        onChange={(event) => setSlugInput(event.target.value)}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>物理来源目录</label>
-                      <input
-                        className="input mono"
-                        value={skillMeta?.sourceDir ?? '—'}
-                        readOnly
-                      />
-                    </div>
-                  </div>
-                </div>
-                <Tabs
-                  ariaLabel="技能编辑模式"
-                  active={editorTab}
-                  onChange={(next) => setEditorTab(next as 'edit' | 'preview')}
-                  tabs={[
-                    { id: 'edit', label: '编辑 SKILL.md', icon: <Pencil size={13} aria-hidden="true" /> },
-                    { id: 'preview', label: 'Markdown 预览', icon: <Eye size={13} aria-hidden="true" /> }
-                  ]}
-                />
-                {editorTab === 'edit' ? (
-                  <div className="field">
-                    <label htmlFor="skill-content">SKILL.md 内容</label>
-                    <textarea
-                      id="skill-content"
-                      className="textarea skill-textarea"
-                      aria-label="SKILL.md 内容"
-                      value={content}
-                      onChange={(event) => setContent(event.target.value)}
-                    />
-                  </div>
-                ) : (
-                  <div className="card">
-                    <MarkdownView content={stripFrontmatter(content)} />
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        </section>
+        <SkillDetailPane
+          skillMeta={skillMeta}
+          isNew={isNew}
+          selectedSlug={selectedSlug}
+          hasSelection={hasSelection}
+          saving={saving}
+          checkingUpdates={checkingUpdates}
+          jobs={jobs}
+          selectedUpdateItem={selectedUpdateItem}
+          updateBusySlug={updateBusySlug}
+          slugInput={slugInput}
+          content={content}
+          formFields={formFields}
+          editorTab={editorTab}
+          profiles={profiles}
+          selectedProfileIds={selectedProfileIds}
+          onMobileBack={() => setMobileDetailOpen(false)}
+          onSave={() => void saveSkill()}
+          onDelete={() => void deleteSkill()}
+          onSingleUpdate={(slug) => void runSingleUpdate(slug)}
+          onSlugChange={setSlugInput}
+          onContentChange={handleContentChange}
+          onNameChange={(name) => applyFormFields({ name })}
+          onDescriptionChange={(description) => applyFormFields({ description })}
+          onEditorTabChange={setEditorTab}
+          onToggleProfile={toggleProfile}
+        />
       </div>
 
-      <Modal
+      <SkillDiscoverModal
         open={discoverOpen}
-        title="扫描导入本机技能"
+        authMode={props.authMode}
+        profiles={profiles}
         onClose={() => setDiscoverOpen(false)}
-        width={620}
-        footer={
-          <>
-            <button type="button" className="btn ghost" onClick={() => setDiscoverOpen(false)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn primary"
-              disabled={selectedDirs.length === 0 || importing}
-              onClick={() => void importSelected()}
-            >
-              {importing ? '导入中…' : `导入所选 (${selectedDirs.length})`}
-            </button>
-          </>
-        }
-      >
-        <SearchBox
-          value={discoverQuery}
-          onChange={setDiscoverQuery}
-          placeholder="搜索本机技能名称 / 描述"
-          ariaLabel="搜索发现的本机技能"
-        />
-        {props.authMode !== 'local_loopback' ? (
-          <div className="compat-banner bad">
-            仅本机回环业主可导入宿主机野生技能；远端设备可浏览但导入会被服务端拒绝。
-          </div>
-        ) : null}
-        {discovering ? <Spinner label="扫描宿主机技能目录…" /> : null}
-        {discoverError ? <div className="compat-banner bad">{discoverError}</div> : null}
-        {!discovering && !discoverError && filteredDiscovered.length === 0 ? (
-          <EmptyState title="未发现本机技能" hint="会扫描常见 CLI 的 skills 目录。" />
-        ) : (
-          <div className="discovery-list">
-            {filteredDiscovered.map((skill) => (
-              <label className="card soft" key={skill.sourceDir}>
-                <div className="row top">
-                  <input
-                    type="checkbox"
-                    checked={selectedDirs.includes(skill.sourceDir)}
-                    onChange={() => toggleDir(skill.sourceDir)}
-                    aria-label={`选择导入 ${skill.name}`}
-                  />
-                  <div className="col" style={{ gap: 2 }}>
-                    <strong>
-                      {skill.name} <span className="mono small muted">({skill.slug})</span>
-                    </strong>
-                    <span className="small muted">{skill.description}</span>
-                    <span className="small muted mono truncate">{skill.sourceDir}</span>
-                  </div>
-                </div>
-              </label>
-            ))}
-          </div>
-        )}
-        <div className="row">
-          <RefreshCw size={13} aria-hidden="true" />
-          <span className="small muted">导入会复制为统一技能仓中的单份物理目录。</span>
-        </div>
-      </Modal>
+        onImported={handleImported}
+      />
+      <SkillBatchAssignModal
+        open={batchAssignOpen}
+        slugs={selectedSlugs}
+        profiles={profiles}
+        onClose={() => setBatchAssignOpen(false)}
+        onAssigned={() => {
+          setSelectedSlugs([]);
+          void loadSkills();
+        }}
+      />
+      <SkillBatchUpdateModal
+        open={batchUpdateOpen}
+        slugs={updateableSlugs}
+        items={updateItems}
+        busy={batchBusy}
+        onClose={() => setBatchUpdateOpen(false)}
+        onConfirm={() => void confirmBatchUpdate()}
+      />
     </>
   );
 }

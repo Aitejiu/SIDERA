@@ -104,6 +104,8 @@ function sectionLabel(section: WorkbenchSectionId): string {
   return SECTION_ITEMS.find((item) => item.id === section)?.label ?? section;
 }
 
+let rolePrefillSequence = 0;
+
 export function WorkbenchShell(): React.ReactElement {
   const [status, setStatus] = React.useState<RemoteStatus | null>(null);
   const [statusLoading, setStatusLoading] = React.useState(true);
@@ -129,6 +131,11 @@ export function WorkbenchShell(): React.ReactElement {
   const [taskBadgeCount, setTaskBadgeCount] = React.useState(0);
   const [chatCreateNonce, setChatCreateNonce] = React.useState(0);
   const [taskCreateNonce, setTaskCreateNonce] = React.useState(0);
+  const [roleCreateRequest, setRoleCreateRequest] = React.useState<{
+    readonly runtimeId?: string;
+    readonly model?: string;
+    readonly nonce: number;
+  } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState<boolean>(() => {
     try {
       return window.localStorage.getItem('sidera.sidebarCollapsed') === '1';
@@ -347,6 +354,58 @@ export function WorkbenchShell(): React.ReactElement {
   const openNewTaskSpace = React.useCallback((): void => {
     setActiveSection('task-space');
     setTaskCreateNonce((value) => value + 1);
+  }, [setActiveSection]);
+
+  React.useEffect(() => {
+    const onCreateRoleWithModel = (event: Event): void => {
+      const detail = (event as CustomEvent<{ readonly runtimeId?: string; readonly model?: string }>)
+        .detail;
+      rolePrefillSequence += 1;
+      setRoleCreateRequest({
+        ...(typeof detail?.runtimeId === 'string' && detail.runtimeId.length > 0
+          ? { runtimeId: detail.runtimeId }
+          : {}),
+        ...(typeof detail?.model === 'string' && detail.model.length > 0
+          ? { model: detail.model }
+          : {}),
+        nonce: rolePrefillSequence
+      });
+      setActiveSection('roles');
+    };
+    const onStartChatWithRole = (event: Event): void => {
+      const detail = (
+        event as CustomEvent<{ readonly profileId?: string; readonly roleId?: string }>
+      ).detail;
+      const profileId = detail?.profileId ?? detail?.roleId;
+      if (typeof profileId === 'string' && profileId.length > 0) {
+        try {
+          window.localStorage.setItem('sidera.pendingChatProfileId', profileId);
+        } catch {
+          // Best-effort handoff.
+        }
+      }
+      setActiveSection('chats');
+      setChatCreateNonce((value) => value + 1);
+    };
+    const onOpenChatEvent = (event: Event): void => {
+      const detail = (event as CustomEvent<{ readonly chatId?: string }>).detail;
+      if (typeof detail?.chatId === 'string' && detail.chatId.length > 0) {
+        try {
+          window.localStorage.setItem('sidera.pendingChatId', detail.chatId);
+        } catch {
+          // Best-effort handoff.
+        }
+      }
+      setActiveSection('chats');
+    };
+    window.addEventListener('sidera:create-role-with-model', onCreateRoleWithModel);
+    window.addEventListener('sidera:start-chat-with-role', onStartChatWithRole);
+    window.addEventListener('sidera:open-chat', onOpenChatEvent);
+    return () => {
+      window.removeEventListener('sidera:create-role-with-model', onCreateRoleWithModel);
+      window.removeEventListener('sidera:start-chat-with-role', onStartChatWithRole);
+      window.removeEventListener('sidera:open-chat', onOpenChatEvent);
+    };
   }, [setActiveSection]);
 
   if (statusLoading && !status) {
@@ -636,7 +695,7 @@ export function WorkbenchShell(): React.ReactElement {
           {activeSectionState === 'task-space' ? (
             <TaskSpacePanel authMode={status.authMode} openCreateNonce={taskCreateNonce} />
           ) : null}
-          {activeSectionState === 'roles' ? <RolesPanel /> : null}
+          {activeSectionState === 'roles' ? <RolesPanel prefill={roleCreateRequest} /> : null}
           {activeSectionState === 'runtimes' ? <RuntimesPanel authMode={status.authMode} /> : null}
           {activeSectionState === 'connections' ? (
             <ConnectionsPanel authMode={status.authMode} />

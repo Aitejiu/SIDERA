@@ -61,6 +61,10 @@ export interface DirectoryPickerProps {
   readonly initialPath?: string;
 }
 
+export function WorkspaceDirectoryPicker(props: DirectoryPickerProps): React.ReactElement {
+  return <DirectoryPicker {...props} />;
+}
+
 export function DirectoryPicker(props: DirectoryPickerProps): React.ReactElement {
   const [tab, setTab] = React.useState<'recent' | 'browse'>('browse');
   const [recents, setRecents] = React.useState<string[]>(() => readRecentDirectories());

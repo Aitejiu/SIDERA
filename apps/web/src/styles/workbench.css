@@ -4867,3 +4867,497 @@
     animation: none;
   }
 }
+
+/* L4-V2-C: roles, skills update center, connections memories & runtime usage dashboards */
+.role-detail-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  align-items: start;
+  gap: 16px;
+}
+
+.role-editor-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.role-recent-sidebar {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: sticky;
+  top: 0;
+}
+
+.role-preset-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  background: var(--wash);
+}
+
+.role-preset-capsule {
+  border-color: var(--edge);
+  background: var(--panel);
+}
+
+.role-authority-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--soft);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.role-readonly-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.role-compat-fallback {
+  margin-top: 10px;
+}
+
+.role-prompt-card .tabs {
+  margin: 0;
+}
+
+.role-prompt-textarea {
+  min-height: 170px;
+}
+
+.role-prompt-preview {
+  min-height: 150px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.role-mount-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.role-mount-column {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.role-mount-list {
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.role-shelf-ephemeral {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.role-shelf-ephemeral .shelf-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.role-shelf-ephemeral > .btn {
+  align-self: center;
+  flex: 0 0 auto;
+}
+
+.role-ephemeral-toggle {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+
+.role-side-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.role-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.role-recent-item {
+  width: 100%;
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  background: var(--soft);
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+}
+
+.role-recent-item:hover {
+  border-color: var(--accent);
+}
+
+.role-recent-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.role-ai-draft-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.skill-shelf-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.skill-shelf-check {
+  margin-top: 14px;
+  flex: 0 0 auto;
+}
+
+.skill-shelf-row .shelf-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.skill-update-actions .btn {
+  flex: 1 1 auto;
+}
+
+.skill-assign-list {
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.skill-update-band {
+  border-color: var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skill-jobs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skill-jobs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skill-job-row {
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: var(--soft);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.skill-batch-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skill-batch-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mcp-templates-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-template-capsule {
+  gap: 6px;
+}
+
+.mcp-assign-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.memory-studio .detail-body {
+  gap: 12px;
+}
+
+.usage-trend-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.usage-trend-controls {
+  gap: 8px;
+}
+
+.usage-provider-pills {
+  gap: 5px;
+  align-items: center;
+}
+
+.usage-provider-pills .chip[aria-pressed="true"] {
+  background: var(--wash);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.usage-metric-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.usage-metric-card {
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  background: var(--panel);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.usage-metric-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sub);
+}
+
+.usage-metric-value {
+  font-size: 22px;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-chart-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.usage-stacked-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.usage-chart-plot {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 8px 4px 2px;
+  border-bottom: 1px solid var(--edge);
+}
+
+.usage-bar-column {
+  flex: 1 1 0;
+  min-width: 20px;
+  max-width: 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.usage-bar-track {
+  width: 100%;
+  height: 160px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.usage-bar-stack {
+  width: 78%;
+  display: flex;
+  flex-direction: column-reverse;
+  border-radius: 6px 6px 0 0;
+  overflow: hidden;
+  background: var(--soft);
+  cursor: pointer;
+  outline-offset: 2px;
+}
+
+.usage-bar-segment {
+  display: block;
+  width: 100%;
+  min-height: 1px;
+}
+
+.usage-bar-segment.dimmed,
+.usage-tooltip-row.dimmed,
+.usage-legend-btn.dimmed {
+  opacity: 0.28;
+}
+
+.usage-bar-segment.highlighted {
+  outline: 1px solid var(--text);
+  outline-offset: -1px;
+}
+
+.usage-bar-date {
+  font-size: 10.5px;
+  color: var(--sub);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.usage-chart-tooltip {
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--soft);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.usage-tooltip-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.usage-tooltip-row {
+  display: grid;
+  grid-template-columns: 10px minmax(80px, 1.4fr) auto auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.usage-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  display: inline-block;
+  flex: 0 0 auto;
+}
+
+.usage-model-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.usage-legend-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--panel);
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.usage-legend-btn.active {
+  border-color: var(--accent);
+  background: var(--wash);
+}
+
+.usage-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.usage-table-wrap {
+  overflow-x: auto;
+}
+
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.usage-table th,
+.usage-table td {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--edge);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.usage-table th {
+  color: var(--sub);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.training-optin-warning {
+  margin-top: 10px;
+  border-color: var(--warn);
+  background: var(--warn-wash);
+}
+
+.model-effort-details {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.runtime-job-output {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+@media (max-width: 1080px) {
+  .role-detail-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .role-recent-sidebar {
+    position: static;
+  }
+
+  .role-mount-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

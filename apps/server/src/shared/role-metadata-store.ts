@@ -28,6 +28,7 @@ export interface RoleMetadataStore {
       readonly archived?: boolean;
     }
   ): RoleMetadata;
+  clearEphemeral(profileId: string): RoleMetadata;
   archiveEphemeralForDemand(demandId: string): readonly string[];
   unarchiveEphemeralForDemand(demandId: string): readonly string[];
   isEphemeralArchived(profileId: string): boolean;
@@ -137,6 +138,18 @@ export function createRoleMetadataStore(dataDir: string): RoleMetadataStore {
       roles[profileId] = next;
       save();
       return next;
+    },
+
+    clearEphemeral(profileId: string): RoleMetadata {
+      const existing = roles[profileId] ?? {
+        profileId,
+        studioAuthority: profileId === 'manager'
+      };
+      const { ephemeral: _ephemeral, ...rest } = existing;
+      const next: RoleMetadata = { ...rest };
+      roles[profileId] = next;
+      save();
+      return { ...next };
     },
 
     archiveEphemeralForDemand(demandId: string): readonly string[] {

@@ -475,7 +475,7 @@ const RUNTIME_LABELS: Readonly<Record<string, string>> = {
   codebuddy: 'CodeBuddy',
   devin: 'Devin',
   bottega: 'Bottega',
-  muse: 'Muse'
+  muse: 'Muse Code'
 };
 
 export function runtimeDisplayName(runtimeId: string | null | undefined): string {

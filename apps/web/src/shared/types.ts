@@ -153,10 +153,109 @@ export interface RuntimeCheckUpdatesResponse {
   readonly runtimes: Record<string, RuntimeUpdateInfo | null>;
 }
 
+export interface RuntimeUsageTotals {
+  readonly sessions: number;
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+  readonly cacheSavingsUsd: number;
+  readonly unpricedRequests: number;
+  readonly failedRequests: number;
+  readonly completedRequests: number;
+  readonly cacheHitRate: number;
+}
+
+export interface RuntimeUsageModelBucket {
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+}
+
+export interface RuntimeUsageSeriesPoint {
+  readonly date: string;
+  readonly totals: RuntimeUsageTotals;
+  readonly byModel: Readonly<Record<string, RuntimeUsageModelBucket>>;
+  readonly tokens: number;
+  readonly costUsd: number;
+}
+
+export interface RuntimeUsageBreakdownRow extends RuntimeUsageTotals {
+  readonly key: string;
+  readonly label: string;
+  readonly model?: string;
+  readonly provider?: string;
+  readonly runtimeKind?: string;
+  readonly roleId?: string | null;
+  readonly roleName?: string | null;
+}
+
+export interface RuntimeUsageAnalyticsResponse {
+  readonly computedAt: string;
+  readonly days: number;
+  readonly scope: 'all' | 'sidera' | 'local';
+  readonly kind: string;
+  readonly provider: string | null;
+  readonly totals: RuntimeUsageTotals;
+  readonly sourceTotals: {
+    readonly sidera: RuntimeUsageTotals;
+    readonly local: RuntimeUsageTotals;
+  };
+  readonly series: readonly RuntimeUsageSeriesPoint[];
+  readonly byModel: readonly RuntimeUsageBreakdownRow[];
+  readonly byProvider: readonly RuntimeUsageBreakdownRow[];
+  readonly byRuntimeKind: readonly RuntimeUsageBreakdownRow[];
+  readonly byRole: readonly RuntimeUsageBreakdownRow[];
+  readonly availableProviders: readonly string[];
+}
+
+export type RuntimeUpdateJobStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'unsupported';
+
+export interface RuntimeUpdateJob {
+  readonly id: string;
+  readonly runtimeId: string;
+  readonly status: RuntimeUpdateJobStatus;
+  readonly resultKind?: 'upgraded' | 'up_to_date' | 'failed' | 'unsupported';
+  readonly previousVersion?: string;
+  readonly installedVersion?: string;
+  readonly reason?: string;
+  readonly output?: string;
+  readonly error?: string;
+  readonly message?: string;
+  readonly queuedAt: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+}
+
+export interface RuntimeUpdateJobsResponse {
+  readonly jobs: RuntimeUpdateJob[];
+}
+
 export interface RolePermissions {
   readonly mode?: 'full-access' | 'read-only' | 'inherit';
   readonly disallowedTools?: readonly string[];
   readonly writablePaths?: readonly string[];
+}
+
+export interface RoleRecentChatSummary {
+  readonly chatId: string;
+  readonly sessionId: string;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly runtimeId: string;
+  readonly cwd: string | null;
+  readonly running: boolean;
 }
 
 export interface AgentProfile {
@@ -178,6 +277,14 @@ export interface AgentProfile {
   };
   readonly nativeAutoMemory?: 'inherit' | 'off';
   readonly pluginIds?: readonly string[];
+  readonly studioAuthority?: boolean;
+  readonly ephemeral?: EphemeralRoleTag | null;
+  readonly recentChats?: readonly RoleRecentChatSummary[];
+}
+
+export interface RolePresetTemplate extends AgentProfile {
+  readonly templateId?: string;
+  readonly studioAuthority?: boolean;
 }
 
 export interface ProfileIssue {
@@ -194,11 +301,32 @@ export interface ProfileValidation {
 export interface RolesResponse {
   readonly roles: AgentProfile[];
   readonly avatars: string[];
+  readonly presets?: readonly RolePresetTemplate[];
+  readonly ephemeralRoles?: readonly AgentProfile[];
 }
 
 export interface RoleUpsertResponse {
   readonly role: AgentProfile;
   readonly compatibility: ProfileValidation | null;
+}
+
+export interface RolePromoteResponse {
+  readonly promoted: boolean;
+  readonly role: AgentProfile;
+  readonly id?: string;
+}
+
+export interface RoleAiDraft {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly avatar?: string;
+  readonly appendSystemPrompt: string;
+  readonly permissions?: RolePermissions;
+}
+
+export interface RoleAiDraftResponse {
+  readonly draft: RoleAiDraft;
 }
 
 export interface RoleValidateResponse {
@@ -234,6 +362,59 @@ export interface SkillDetailResponse {
 
 export interface SkillsHostDiscoverResponse {
   readonly skills: HostSkill[];
+}
+
+export type SkillSourceChannel =
+  | 'github'
+  | 'well_known'
+  | 'host_directory'
+  | 'local_created';
+
+export interface SkillUpdateItem {
+  readonly slug: string;
+  readonly channel: SkillSourceChannel;
+  readonly installedVersion: string;
+  readonly latestVersion: string;
+  readonly updateAvailable: boolean;
+  readonly canOneClickUpdate: boolean;
+  readonly sourceLabel: string;
+  readonly sourceDir?: string;
+  readonly sourceUrl?: string;
+  readonly installedHash?: string;
+  readonly latestHash?: string;
+  readonly lastCheckedAt?: string;
+  readonly updatedAt?: string;
+}
+
+export interface SkillUpdateJob {
+  readonly id: string;
+  readonly slug: string;
+  readonly batch: boolean;
+  readonly batchId?: string;
+  readonly status: 'queued' | 'running' | 'succeeded' | 'failed';
+  readonly channel?: SkillSourceChannel;
+  readonly sourceLabel?: string;
+  readonly previousVersion?: string;
+  readonly latestVersion?: string;
+  readonly message?: string;
+  readonly error?: string;
+  readonly queuedAt: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+}
+
+export interface SkillUpdatesResponse {
+  readonly checkedAt: string;
+  readonly items: Record<string, SkillUpdateItem>;
+  readonly jobs: readonly SkillUpdateJob[];
+}
+
+export interface SkillAssignResponse {
+  readonly assigned: readonly {
+    readonly profileId: string;
+    readonly skillSlugs: readonly string[];
+  }[];
+  readonly profiles?: readonly AgentProfile[];
 }
 
 export type McpValue =
@@ -293,6 +474,49 @@ export interface McpListResponse {
 
 export interface McpHostDiscoverResponse {
   readonly mcps: DiscoveredHostMcp[];
+}
+
+export interface McpQuickTemplate {
+  readonly id: string;
+  readonly name: string;
+  readonly title?: string;
+  readonly label?: string;
+  readonly description: string;
+  readonly transport: 'stdio' | 'http';
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, McpValue>>;
+  readonly url?: string;
+  readonly headers?: Readonly<Record<string, McpValue>>;
+  readonly suggestedName?: string;
+  readonly icon?: string;
+  readonly category?: string;
+}
+
+export interface McpTemplatesResponse {
+  readonly templates: readonly McpQuickTemplate[];
+}
+
+export type MemoryScope = 'global' | 'project' | 'role';
+
+export interface ManagedMemory {
+  readonly id: string;
+  readonly title: string;
+  readonly content: string;
+  readonly scope: MemoryScope;
+  readonly scopeTarget: string | null;
+  readonly tags: readonly string[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ManagedMemoryListResponse {
+  readonly memories: readonly ManagedMemory[];
+}
+
+export interface ManagedMemoryUpsertResponse {
+  readonly memory: ManagedMemory;
+  readonly id?: string;
 }
 
 export interface SecretKeysResponse {

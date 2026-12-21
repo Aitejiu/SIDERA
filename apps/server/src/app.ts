@@ -56,6 +56,9 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
     return true;
   }
   if (upperMethod === 'POST' && /^\/api\/skills-host\/import\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/skills\/[^/]+\/update\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/skills\/updates\/batch\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/runtimes\/update-jobs\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/chats\/[^/]+\/shell\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/system\/pick-path\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/workspace\/open-local\/?$/.test(pathname)) return true;

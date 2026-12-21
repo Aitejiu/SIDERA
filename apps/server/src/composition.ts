@@ -28,6 +28,20 @@ import { installCliShim, writeDaemonInfo } from './shared/cli-daemon.js';
 import { HttpError } from './shared/http-errors.js';
 import { createOarVersionChecker, type OarVersionCheckerPort } from './shared/oar-version-checker.js';
 import { createRoleMetadataStore, type RoleMetadataStore } from './shared/role-metadata-store.js';
+import type {
+  RoleAiDraft,
+  RoleAiDraftGeneratorPort,
+  RoleAiDraftRequest,
+  RoleRecentChatsPort,
+  RoleRecentChatSummary
+} from './shared/role-ports.js';
+import type { MemoryStore } from './shared/memory-store.js';
+import type {
+  RemoteSkillFetcherPort,
+  SkillSourceStore,
+  SkillUpdateJobStore
+} from './shared/skill-update-ports.js';
+import type { HostUsageScannerPort, SideraUsageReaderPort, SideraUsageRecord } from './shared/usage-ports.js';
 import type { ShareCliPort } from './shared/share-ports.js';
 import type { TerminalChatLookupPort } from './shared/terminal-ports.js';
 import type {
@@ -47,7 +61,11 @@ import {
   createRemoteAccessModule,
   type RemoteAccessModule
 } from './modules/remote-access/index.js';
-import { createRolesModule, type RolesModule } from './modules/roles/index.js';
+import {
+  createEphemeralRoleAiDraftGenerator,
+  createRolesModule,
+  type RolesModule
+} from './modules/roles/index.js';
 import { createRuntimesModule, type RuntimesModule } from './modules/runtimes/index.js';
 import { createSharesModule, type SharesModule } from './modules/shares/index.js';
 import { createSkillsModule, type SkillsModule } from './modules/skills/index.js';
@@ -84,6 +102,20 @@ export interface SideraServerOptions {
   readonly workspaceTerminalPtySpawner?: WorkspaceTerminalPtySpawner;
   readonly workspaceTerminalRingBufferBytes?: number;
   readonly workspaceTerminalExitKillDelayMs?: number;
+  readonly hostHomeDir?: string;
+  readonly roleMetadataStore?: RoleMetadataStore;
+  readonly roleRecentChatsPort?: RoleRecentChatsPort;
+  readonly recentChatsPort?: RoleRecentChatsPort;
+  readonly aiDraftGenerator?:
+    | RoleAiDraftGeneratorPort
+    | ((request: RoleAiDraftRequest) => Promise<RoleAiDraft> | RoleAiDraft);
+  readonly remoteSkillFetcher?: RemoteSkillFetcherPort;
+  readonly skillSourceStore?: SkillSourceStore;
+  readonly skillJobStore?: SkillUpdateJobStore;
+  readonly memoryStore?: MemoryStore;
+  readonly sideraUsageReader?: SideraUsageReaderPort;
+  readonly hostUsageScanner?: HostUsageScannerPort;
+  readonly usageCacheTtlMs?: number;
 }
 
 export interface SideraCompositionModules {
@@ -197,8 +229,132 @@ export async function createSideraComposition(
   const oarVersionChecker =
     options.oarVersionChecker ?? createOarVersionChecker({ cwd: process.cwd() });
   const chatMetadataStore = createChatMetadataStore(dataDir);
-  const roleMetadataStore = createRoleMetadataStore(dataDir);
+  const roleMetadataStore = options.roleMetadataStore ?? createRoleMetadataStore(dataDir);
   const runtimeStatus = createChatRuntimeStatusRegistry();
+
+  const defaultRecentChatsPort: RoleRecentChatsPort = {
+    async listRecentChats(
+      profileId: string,
+      limit = 5
+    ): Promise<readonly RoleRecentChatSummary[]> {
+      const sessions = await workspace.sessionStore.listSessions();
+      const summaries: RoleRecentChatSummary[] = [];
+      for (const state of sessions) {
+        const metadata = chatMetadataStore.get(state.sessionId);
+        if (metadata?.archived === true) continue;
+        const stateProfileId = state.profileId ?? metadata?.baseProfileId ?? 'assistant';
+        const baseProfileId =
+          metadata?.baseProfileId ??
+          (stateProfileId.startsWith('__chat_perm__') ? null : stateProfileId);
+        if (baseProfileId !== profileId) continue;
+        const unbound = metadata?.unbound === true;
+        summaries.push({
+          chatId: state.sessionId,
+          sessionId: state.sessionId,
+          title:
+            metadata?.title && metadata.title.trim().length > 0
+              ? metadata.title
+              : '未命名对话',
+          updatedAt: metadata?.updatedAt ?? state.updatedAt ?? state.createdAt,
+          runtimeId: state.runtimeId,
+          cwd: unbound ? null : (metadata?.workspaceCwd ?? state.cwd ?? null),
+          running: runtimeStatus.isRunning(state.sessionId)
+        });
+      }
+      summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return summaries.slice(0, Math.max(0, limit));
+    }
+  };
+
+  const defaultSideraUsageReader: SideraUsageReaderPort = {
+    async readUsage(): Promise<readonly SideraUsageRecord[]> {
+      const sessions = await workspace.sessionStore.listSessions();
+      const records: SideraUsageRecord[] = [];
+      for (const state of sessions) {
+        let entries: readonly import('@sidera/agent').LedgerEntry[];
+        try {
+          entries = await workspace.sessionStore.readLedgerEntries(state.sessionId, {
+            kinds: ['turn_completed']
+          });
+        } catch {
+          continue;
+        }
+        const metadata = chatMetadataStore.get(state.sessionId);
+        const rawProfileId = state.profileId ?? metadata?.baseProfileId;
+        const profileId =
+          metadata?.baseProfileId ??
+          (rawProfileId && !rawProfileId.startsWith('__chat_perm__') ? rawProfileId : undefined);
+        const profile = profileId ? workspace.profiles.getProfile(profileId) : null;
+        const cumulativeByRuntime = new Map<
+          string,
+          {
+            readonly input: number;
+            readonly output: number;
+            readonly cacheRead: number;
+            readonly cacheWrite: number;
+          }
+        >();
+        for (const entry of entries) {
+          if (entry.kind !== 'turn_completed') continue;
+          const usage = entry.usage;
+          let totals = usage?.total ?? null;
+          if (!totals && usage?.byAgent && usage.byAgent.length > 0) {
+            totals = usage.byAgent.reduce(
+              (acc, item) => ({
+                inputTokens: acc.inputTokens + item.tokens.inputTokens,
+                outputTokens: acc.outputTokens + item.tokens.outputTokens,
+                cacheReadTokens:
+                  (acc.cacheReadTokens ?? 0) + (item.tokens.cacheReadTokens ?? 0),
+                cacheWriteTokens:
+                  (acc.cacheWriteTokens ?? 0) + (item.tokens.cacheWriteTokens ?? 0)
+              }),
+              { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+            );
+          }
+          if (!totals) continue;
+          const runtimeId = entry.runtimeId ?? state.runtimeId;
+          const cumInput = totals.inputTokens;
+          const cumOutput = totals.outputTokens;
+          const cumCacheRead = totals.cacheReadTokens ?? 0;
+          const cumCacheWrite = totals.cacheWriteTokens ?? 0;
+          const previous = cumulativeByRuntime.get(runtimeId);
+          const deltaInput =
+            previous && cumInput >= previous.input ? cumInput - previous.input : cumInput;
+          const deltaOutput =
+            previous && cumOutput >= previous.output ? cumOutput - previous.output : cumOutput;
+          const deltaCacheRead =
+            previous && cumCacheRead >= previous.cacheRead
+              ? cumCacheRead - previous.cacheRead
+              : cumCacheRead;
+          const deltaCacheWrite =
+            previous && cumCacheWrite >= previous.cacheWrite
+              ? cumCacheWrite - previous.cacheWrite
+              : cumCacheWrite;
+          cumulativeByRuntime.set(runtimeId, {
+            input: cumInput,
+            output: cumOutput,
+            cacheRead: cumCacheRead,
+            cacheWrite: cumCacheWrite
+          });
+          records.push({
+            sessionId: state.sessionId,
+            requestId: entry.turnId,
+            runtimeId,
+            model: entry.model ?? state.model ?? 'unknown',
+            ...(profileId ? { profileId } : {}),
+            ...(profile?.name ? { roleName: profile.name } : {}),
+            timestamp: entry.timestamp,
+            inputTokens: deltaInput,
+            outputTokens: deltaOutput,
+            cacheReadTokens: deltaCacheRead,
+            cacheWriteTokens: deltaCacheWrite,
+            outcome: 'completed'
+          });
+        }
+      }
+      return records;
+    }
+  };
 
   const resolveRuntimeCapabilities = async (runtimeId: string) => {
     if (!runtimePort.getDescriptor(runtimeId)) return { exists: false };
@@ -238,18 +394,54 @@ export async function createSideraComposition(
     runtimeEngine,
     dataDir,
     runtimeHostEnv,
-    oarVersionChecker
+    oarVersionChecker,
+    ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
+    ...(options.sideraUsageReader !== undefined
+      ? { sideraUsageReader: options.sideraUsageReader }
+      : { sideraUsageReader: defaultSideraUsageReader }),
+    ...(options.hostUsageScanner !== undefined
+      ? { hostUsageScanner: options.hostUsageScanner }
+      : {}),
+    ...(options.usageCacheTtlMs !== undefined
+      ? { usageCacheTtlMs: options.usageCacheTtlMs }
+      : {})
   });
+  const recentChatsPort =
+    options.roleRecentChatsPort ?? options.recentChatsPort ?? defaultRecentChatsPort;
+  const aiDraftGenerator =
+    options.aiDraftGenerator ??
+    createEphemeralRoleAiDraftGenerator({
+      runtimePort,
+      profileRoot: path.join(dataDir, 'l4', 'role-drafts'),
+      cwd: defaultWorkspaceCwd,
+      defaultRuntimeId: 'claude'
+    });
   const rolesModule = createRolesModule({
     profiles: workspace.profiles,
-    resolveRuntimeCapabilities
+    resolveRuntimeCapabilities,
+    roleMetadataStore,
+    recentChatsPort,
+    aiDraftGenerator
   });
   const skillsModule = createSkillsModule({
-    skills: workspace.skills
+    skills: workspace.skills,
+    profiles: workspace.profiles,
+    dataDir,
+    ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
+    ...(options.remoteSkillFetcher !== undefined
+      ? { remoteSkillFetcher: options.remoteSkillFetcher }
+      : {}),
+    ...(options.skillSourceStore !== undefined
+      ? { sourceStore: options.skillSourceStore }
+      : {}),
+    ...(options.skillJobStore !== undefined ? { jobStore: options.skillJobStore } : {})
   });
   const connectionsModule = createConnectionsModule({
     mcps: workspace.mcps,
-    secretStore: workspace.secretStore
+    secretStore: workspace.secretStore,
+    profiles: workspace.profiles,
+    dataDir,
+    ...(options.memoryStore !== undefined ? { memoryStore: options.memoryStore } : {})
   });
   const chatsModule = createChatsModule({
     workspace,
@@ -363,6 +555,16 @@ export async function createSideraComposition(
     dispose(): Promise<void> {
       if (disposePromise !== null) return disposePromise;
       disposePromise = (async () => {
+        try {
+          modules.runtimes.dispose();
+        } catch {
+          // Best-effort pending update-job timer cleanup.
+        }
+        try {
+          modules.skills.dispose();
+        } catch {
+          // Best-effort pending skill update timer cleanup.
+        }
         try {
           await modules.workspaceTerminal.dispose();
         } catch {
