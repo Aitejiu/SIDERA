@@ -887,15 +887,24 @@ describe('L4-UI-U8 Stage 2 UI/UX polish', () => {
       '.workspace .toolbar .composeSettings>.anchor:has([aria-label="选择模型"])',
       'container(max-width:600px)'
     );
-    expect(modelAnchor.get('max-width')).toBe('32%');
+    expect(modelAnchor.get('max-width')).toBe('24%');
     expect(modelAnchor.get('flex')).toBe('0 1 auto');
+    expect(modelAnchor.get('min-width')).toBe('0');
+    const permissionAnchor = declarations(
+      css,
+      '.workspace .toolbar .composeSettings>.anchor:has([aria-label="权限模式"])',
+      'container(max-width:600px)'
+    );
+    expect(permissionAnchor.get('flex')).toBe('0 1 auto');
+    expect(permissionAnchor.get('min-width')).toBe('0');
     const autonomyAnchor = declarations(
       css,
       '.workspace .toolbar .composeSettings>.anchor:has(.autonomyPick)',
       'container(max-width:600px)'
     );
-    expect(autonomyAnchor.get('max-width')).toBe('36%');
+    expect(autonomyAnchor.get('max-width')).toBe('28%');
     expect(autonomyAnchor.get('flex')).toBe('0 1 auto');
+    expect(autonomyAnchor.get('min-width')).toBe('0');
     const settingsRow = declarations(
       css,
       '.workspace .toolbar .composeSettings:has(.autonomyPick)',
@@ -908,12 +917,14 @@ describe('L4-UI-U8 Stage 2 UI/UX polish', () => {
       'container(max-width:600px)'
     );
     expect(modelPill.get('border-radius')).toBe('999px');
-    expect(modelPill.get('padding')).toBe('3px 8px');
-    expect(
-      declarations(css, '.workspace .toolbar [aria-label="权限模式"]', 'container(max-width:600px)').get(
-        'border-radius'
-      )
-    ).toBe('999px');
+    expect(modelPill.get('padding')).toBe('3px 6px');
+    const permissionPill = declarations(
+      css,
+      '.workspace .toolbar [aria-label="权限模式"]',
+      'container(max-width:600px)'
+    );
+    expect(permissionPill.get('border-radius')).toBe('999px');
+    expect(permissionPill.get('padding')).toBe('3px 6px');
     expect(readFileSync(join(import.meta.dirname, 'Composer.tsx'), 'utf8')).toContain(
       'className="welcomeDirBtn"'
     );

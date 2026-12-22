@@ -264,11 +264,12 @@
  .workspace .toolbar .composeTools .anchor{max-width:none}
  .workspace .toolbar .composeTools .roleName{display:block;max-width:110px}
  .workspace .toolbar .composeSettings>.anchor{max-width:none;flex:none}
- .workspace .toolbar .composeSettings>.anchor:has([aria-label="选择模型"]){max-width:32%;flex:0 1 auto}
+ .workspace .toolbar .composeSettings>.anchor:has([aria-label="选择模型"]){max-width:24%;flex:0 1 auto;min-width:0}
+ .workspace .toolbar .composeSettings>.anchor:has([aria-label="权限模式"]){flex:0 1 auto;min-width:0}
  .workspace .toolbar .composeSettings:has(.autonomyPick){flex-wrap:wrap;row-gap:4px}
- .workspace .toolbar .composeSettings>.anchor:has(.autonomyPick){max-width:36%;flex:0 1 auto;min-width:0}
+ .workspace .toolbar .composeSettings>.anchor:has(.autonomyPick){max-width:28%;flex:0 1 auto;min-width:0}
  .workspace .toolbar .autonomyPick{min-height:36px;padding:4px 10px}
- .workspace .toolbar [aria-label="选择模型"],.workspace .toolbar [aria-label="权限模式"]{border-radius:999px;padding:3px 8px}
+ .workspace .toolbar [aria-label="选择模型"],.workspace .toolbar [aria-label="权限模式"]{border-radius:999px;padding:3px 6px}
  .workspace .author .authorTime{display:none}
  .workspace .dock progress{display:none}
  .workspace .compose textarea{min-height:48px;font-size:16px;padding-top:7px}
