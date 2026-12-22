@@ -3,7 +3,7 @@
  * Standalone Tarball (`npm pack`) & External Consumer Verification Gate for `@sidera/agent` (L2).
  *
  * Verifies:
- * 1. Locked L1 Freeze Gate: `git diff a42806ef81adde765f74b843a70d581019abd960 -- packages/runtime` === 0 bytes.
+ * 1. Locked L1 Freeze Gate: `git diff 411e91412073511e220e22d840581af530a71bb4 -- packages/runtime` === 0 bytes.
  * 2. Workspace build (`npm run build`).
  * 3. Packs BOTH `@sidera/runtime` and `@sidera/agent` into real `.tgz` tarballs via `npm pack`.
  * 4. Validates `@sidera/agent` tarball (`package/dist/index.js` and `package/dist/index.d.ts`, 0 `src/` or `test/` leaks).
@@ -22,8 +22,8 @@ const repoRoot = path.resolve(__dirname, '..');
 const runtimePkgDir = path.join(repoRoot, 'packages', 'runtime');
 const agentPkgDir = path.join(repoRoot, 'packages', 'agent');
 const tscBin = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
-// Re-locked L1 freeze commit for the L4 seam expansion (feat/lower-layers-l4-seams commit 1).
-const LOCKED_L1_COMMIT = 'a42806ef81adde765f74b843a70d581019abd960';
+// Re-locked L1 freeze commit for the Step 2 R2 repair round (feat/lower-layers-l4-seams fix(l1) commit).
+const LOCKED_L1_COMMIT = '411e91412073511e220e22d840581af530a71bb4';
 
 function run(cmd, args, cwd) {
   return execFileSync(cmd, args, {

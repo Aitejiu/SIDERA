@@ -3,8 +3,8 @@
  * Standalone Tarball (`npm pack`) & External Consumer Verification Gate for `@sidera/orchestration` (L3).
  *
  * Verifies:
- * 1. Locked L1 Freeze Gate: `git diff a42806ef81adde765f74b843a70d581019abd960 -- packages/runtime` === 0 bytes.
- * 2. Locked L2 Freeze Gate: `git diff f4a074c9380d589a77d0a1129e2f0e451ea011b2 -- packages/agent` === 0 bytes.
+ * 1. Locked L1 Freeze Gate: `git diff 411e91412073511e220e22d840581af530a71bb4 -- packages/runtime` === 0 bytes.
+ * 2. Locked L2 Freeze Gate: `git diff 4ae3ccef83cf2dcc1ad1b16a295493dd3e229b24 -- packages/agent` === 0 bytes.
  * 3. Workspace build (`npm run build`).
  * 4. Packs `@sidera/runtime`, `@sidera/agent`, and `@sidera/orchestration` into real `.tgz` tarballs via `npm pack`.
  * 5. Validates `@sidera/orchestration` tarball (`package/dist/index.js` and `package/dist/index.d.ts`, 0 `src/` or `test/` leaks).
@@ -24,9 +24,9 @@ const runtimePkgDir = path.join(repoRoot, 'packages', 'runtime');
 const agentPkgDir = path.join(repoRoot, 'packages', 'agent');
 const orchPkgDir = path.join(repoRoot, 'packages', 'orchestration');
 const tscBin = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
-// Re-locked L1 and L2 freeze commits for the L4 seam expansion (feat/lower-layers-l4-seams commits 1 and 2).
-const LOCKED_L1_COMMIT = 'a42806ef81adde765f74b843a70d581019abd960';
-const LOCKED_L2_COMMIT = 'f4a074c9380d589a77d0a1129e2f0e451ea011b2';
+// Re-locked L1 and L2 freeze commits for the Step 2 R2 repair round (feat/lower-layers-l4-seams fix(l1)/fix(l2) commits).
+const LOCKED_L1_COMMIT = '411e91412073511e220e22d840581af530a71bb4';
+const LOCKED_L2_COMMIT = '4ae3ccef83cf2dcc1ad1b16a295493dd3e229b24';
 
 function run(cmd, args, cwd) {
   return execFileSync(cmd, args, {

@@ -31,8 +31,8 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const LOCKED_L1_COMMIT = 'a42806ef81adde765f74b843a70d581019abd960';
-const LOCKED_L2_COMMIT = 'f4a074c9380d589a77d0a1129e2f0e451ea011b2';
+const LOCKED_L1_COMMIT = '411e91412073511e220e22d840581af530a71bb4';
+const LOCKED_L2_COMMIT = '4ae3ccef83cf2dcc1ad1b16a295493dd3e229b24';
 const LOCKED_L3_COMMIT = '3e00ab13221cb6adcff8b15dac47f226dc899365';
 
 const LAYER_RANK = new Map([
