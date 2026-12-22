@@ -33,6 +33,7 @@ export interface BeforeMountPluginContext {
   readonly secretStore: SecretStorePort;
   readonly sessionStore: SessionStorePort;
   readonly runtimeCapabilities?: RuntimeStaticCapabilities;
+  readonly env: Record<string, string | null>;
   readonly appendSystemPrompts: string[];
   readonly mcpServers: RuntimeMcpServerConfig[];
   readonly skills: RuntimeSkillMountEntry[];
@@ -46,6 +47,7 @@ export interface BeforeMountPluginContext {
   appendSystemPrompt(text: string): void;
   addMcpServer(server: RuntimeMcpServerConfig): void;
   addSkill(entry: RuntimeSkillMountEntry): void;
+  setEnv(key: string, value: string | null): void;
   setNativeAutoMemory(value: 'off'): void;
   setCompaction(compaction: RuntimeCompactionMountConfig): void;
   waitForUserQuestion?(input: {

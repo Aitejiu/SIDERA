@@ -20,6 +20,7 @@ import {
   type CreateTaskInput,
   type DecisionGate,
   type DispatchLease,
+  type EnqueueWakeInput,
   type GateAndWakeManager,
   type MailMessage,
   type MessagingBus,
@@ -35,8 +36,11 @@ import {
   type RecoverAfterRestartResult,
   type SeatDefinition,
   type SeatManager,
+  type SeatWakePromptContext,
+  type SeatWakePromptFormatter,
   type SendMailInput,
   type SendMailResult,
+  type SetSeatHoldOptions,
   type SettleInboxOptions,
   type SettledInboxResult,
   type TaskBoard,
@@ -44,6 +48,7 @@ import {
   type TaskReviewInput,
   type TaskStatus,
   type WakeItem,
+  type WakePromptResult,
   type WaitForIdleOptions,
   type WorkspaceLease,
   type WorkspaceManager
@@ -65,6 +70,14 @@ import {
   type CoordinationMcpContext,
   type CoordinationMcpServer
 } from './coordination-mcp-server.js';
+
+function normalizeWakeQuietWindowMs(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new OrchestrationValidationError('defaultWakeQuietWindowMs must be a finite number >= 0');
+  }
+  return value;
+}
 
 function normalizeState(raw: OrchestrationRunState): OrchestrationRunState {
   return {
@@ -119,6 +132,11 @@ class OrchestrationRunImpl implements OrchestrationRun {
   private readonly subscribers = new Set<(event: OrchestrationEvent) => void>();
   private readonly inFlightTurns = new Map<string, InFlightTurn>();
   private readonly idleWaiters = new Set<IdleWaiter>();
+  private readonly quietTimers = new Map<string, NodeJS.Timeout>();
+  private readonly holdTimers = new Map<string, NodeJS.Timeout>();
+  private explicitWakeDepth = 0;
+  private runWakeQuietWindowMs: number;
+  private formatSeatWakePrompt: SeatWakePromptFormatter | undefined;
   private stateValue: OrchestrationRunState;
   private eventSeq: number;
   private persistChain: Promise<void> = Promise.resolve();
@@ -137,11 +155,15 @@ class OrchestrationRunImpl implements OrchestrationRun {
     readonly store: OrchestrationStorePort;
     readonly worktreesRoot: string;
     readonly actorHost: ActorPort;
+    readonly runWakeQuietWindowMs?: number;
+    readonly formatSeatWakePrompt?: SeatWakePromptFormatter;
   }) {
     this.id = params.runId;
     this.runId = params.runId;
     this.store = params.store;
     this.actorHost = params.actorHost;
+    this.runWakeQuietWindowMs = params.runWakeQuietWindowMs ?? 0;
+    this.formatSeatWakePrompt = params.formatSeatWakePrompt;
     this.stateValue = normalizeState(params.initialState);
     this.eventLog = [...params.initialEvents];
     this.eventSeq = this.eventLog.reduce((max, event) => Math.max(max, event.seq), 0);
@@ -269,6 +291,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
     this.tasks = this.buildTasksFacade();
     this.worktrees = this.buildWorktreesFacade();
     this.gates = this.buildGatesFacade();
+    this.syncAllHoldTimers();
   }
 
   get state(): OrchestrationRunState {
@@ -283,24 +306,173 @@ class OrchestrationRunImpl implements OrchestrationRun {
     await this.replaceState({ defaultCwd: path.resolve(defaultCwd) });
   }
 
+  applyWakeOptions(options: {
+    readonly defaultWakeQuietWindowMs?: number;
+    readonly formatSeatWakePrompt?: SeatWakePromptFormatter;
+  }): void {
+    if (options.defaultWakeQuietWindowMs !== undefined) {
+      this.runWakeQuietWindowMs =
+        normalizeWakeQuietWindowMs(options.defaultWakeQuietWindowMs) ?? 0;
+    }
+    if (options.formatSeatWakePrompt !== undefined) {
+      this.formatSeatWakePrompt = options.formatSeatWakePrompt;
+    }
+  }
+
+  private effectiveWakeQuietWindowMs(seat: SeatDefinition | undefined): number {
+    if (!seat) return 0;
+    const configured = seat.wakeQuietWindowMs ?? this.runWakeQuietWindowMs;
+    return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+      ? configured
+      : 0;
+  }
+
+  private clearQuietTimer(seatId: string): void {
+    const timer = this.quietTimers.get(seatId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.quietTimers.delete(seatId);
+  }
+
+  private clearAllQuietTimers(): void {
+    for (const timer of this.quietTimers.values()) clearTimeout(timer);
+    this.quietTimers.clear();
+  }
+
+  private armQuietTimer(seatId: string): void {
+    if (!this.running || this.disposed || this.explicitWakeDepth > 0) return;
+    const seat = this.stateValue.seats[seatId];
+    if (!seat || seat.onHold) return;
+    const quietMs = this.effectiveWakeQuietWindowMs(seat);
+    if (quietMs <= 0) return;
+    this.clearQuietTimer(seatId);
+    const timer = setTimeout(() => {
+      this.quietTimers.delete(seatId);
+      if (!this.running || this.disposed) {
+        this.checkIdle();
+        return;
+      }
+      const current = this.stateValue.seats[seatId];
+      if (current?.onHold) {
+        this.checkIdle();
+        return;
+      }
+      this.scheduleReactive();
+    }, quietMs);
+    timer.unref?.();
+    this.quietTimers.set(seatId, timer);
+  }
+
+  private clearHoldTimer(seatId: string): void {
+    const timer = this.holdTimers.get(seatId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.holdTimers.delete(seatId);
+  }
+
+  private clearAllHoldTimers(): void {
+    for (const timer of this.holdTimers.values()) clearTimeout(timer);
+    this.holdTimers.clear();
+  }
+
+  private syncHoldTimerForSeat(seat: SeatDefinition): void {
+    this.clearHoldTimer(seat.seatId);
+    if (!seat.onHold || !seat.holdExpiresAt) return;
+    const expiresAt = Date.parse(seat.holdExpiresAt);
+    if (!Number.isFinite(expiresAt)) return;
+    const delay = Math.max(0, expiresAt - Date.now());
+    const timer = setTimeout(() => {
+      this.holdTimers.delete(seat.seatId);
+      if (this.disposed) return;
+      void this.expireSeatHold(seat.seatId).catch(() => {});
+    }, delay);
+    timer.unref?.();
+    this.holdTimers.set(seat.seatId, timer);
+  }
+
+  private syncAllHoldTimers(): void {
+    for (const seat of Object.values(this.stateValue.seats)) {
+      this.syncHoldTimerForSeat(seat);
+    }
+  }
+
+  private async expireSeatHold(seatId: string): Promise<void> {
+    this.clearHoldTimer(seatId);
+    if (this.disposed) return;
+    const seat = this.stateValue.seats[seatId];
+    if (!seat || !seat.onHold) return;
+    if (seat.holdExpiresAt) {
+      const expiresAt = Date.parse(seat.holdExpiresAt);
+      if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+        this.syncHoldTimerForSeat(seat);
+        return;
+      }
+    }
+    this.clearQuietTimer(seatId);
+    await this.seatsPrimitive.setHold(seatId, false);
+    await this.emitEvent('seat_hold_expired', {
+      seatId,
+      ...(seat.holdReason !== undefined ? { reason: seat.holdReason } : {}),
+      ...(seat.holdExpiresAt !== undefined ? { expiredAt: seat.holdExpiresAt } : {})
+    });
+    if (this.running) {
+      await this.handleSeatMayBeRunnable(seatId);
+      this.scheduleReactive();
+    }
+  }
+
+  private async applySeatHold(
+    seatId: string,
+    onHold: boolean,
+    holdOptions: SetSeatHoldOptions | undefined,
+    triggerScheduler: boolean
+  ): Promise<SeatDefinition> {
+    const seat = await this.seatsPrimitive.setHold(seatId, onHold, holdOptions);
+    this.clearQuietTimer(seatId);
+    this.syncHoldTimerForSeat(seat);
+    if (triggerScheduler && this.running) {
+      await this.handleSeatMayBeRunnable(seatId);
+    }
+    return seat;
+  }
+
+  private async enqueueWakeWithQuiet(input: EnqueueWakeInput): Promise<WakeItem> {
+    const item = await this.gatesPrimitive.enqueueWake(input);
+    if (this.running && this.explicitWakeDepth === 0) {
+      const seat = this.stateValue.seats[item.seatId];
+      if (seat && !seat.onHold && this.effectiveWakeQuietWindowMs(seat) > 0) {
+        this.armQuietTimer(item.seatId);
+      } else {
+        this.scheduleReactive();
+      }
+    }
+    return item;
+  }
+
   private buildSeatsFacade(): SeatManager {
     return {
       registerSeat: async (input) => {
         const seat = await this.seatsPrimitive.registerSeat(input);
+        this.syncHoldTimerForSeat(seat);
+        if (seat.onHold || this.effectiveWakeQuietWindowMs(seat) <= 0) {
+          this.clearQuietTimer(seat.seatId);
+        }
         if (this.running) await this.handleSeatMayBeRunnable(seat.seatId);
         return seat;
       },
       updateSeat: async (seatId, patch) => {
         const seat = await this.seatsPrimitive.updateSeat(seatId, patch);
+        this.syncHoldTimerForSeat(seat);
+        if (seat.onHold || this.effectiveWakeQuietWindowMs(seat) <= 0) {
+          this.clearQuietTimer(seat.seatId);
+        }
         if (this.running) await this.handleSeatMayBeRunnable(seatId);
         return seat;
       },
       getSeat: (seatId) => this.seatsPrimitive.getSeat(seatId),
       listSeats: () => this.seatsPrimitive.listSeats(),
-      setHold: async (seatId, onHold) => {
-        const seat = await this.seatsPrimitive.setHold(seatId, onHold);
-        if (this.running) await this.handleSeatMayBeRunnable(seatId);
-        return seat;
+      setHold: async (seatId, onHold, holdOptions) => {
+        return this.applySeatHold(seatId, onHold, holdOptions, true);
       }
     };
   }
@@ -396,6 +568,11 @@ class OrchestrationRunImpl implements OrchestrationRun {
       releaseWorkspace: (leaseId, options) =>
         this.worktreesPrimitive.releaseWorkspace(leaseId, options),
       inspectWorkspaceDiff: (leaseId) => this.worktreesPrimitive.inspectWorkspaceDiff(leaseId),
+      reattachWorkspace: (leaseId) => this.worktreesPrimitive.reattachWorkspace(leaseId),
+      inspectWorkspacePatch: (leaseId, options) =>
+        this.worktreesPrimitive.inspectWorkspacePatch(leaseId, options),
+      mergeWorkspaceBranch: (leaseId, options) =>
+        this.worktreesPrimitive.mergeWorkspaceBranch(leaseId, options),
       getWorkspaceLease: (leaseId) => this.worktreesPrimitive.getWorkspaceLease(leaseId),
       listWorkspaceLeases: () => this.worktreesPrimitive.listWorkspaceLeases()
     };
@@ -417,9 +594,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
       getGate: (gateId) => this.gatesPrimitive.getGate(gateId),
       listGates: () => this.gatesPrimitive.listGates(),
       enqueueWake: async (input) => {
-        const item = await this.gatesPrimitive.enqueueWake(input);
-        if (this.running) this.scheduleReactive();
-        return item;
+        return this.enqueueWakeWithQuiet(input);
       },
       drainWakeBatch: (seatId) => this.gatesPrimitive.drainWakeBatch(seatId),
       listWakeItems: (seatId) => this.gatesPrimitive.listWakeItems(seatId)
@@ -513,7 +688,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
       const targetSeatId =
         gate.requestedBySeatId ?? activeDispatch?.seatId ?? task?.assigneeSeatId;
       if (targetSeatId) {
-        await this.gatesPrimitive.enqueueWake({
+        await this.enqueueWakeWithQuiet({
           seatId: targetSeatId,
           reason: 'gate_resolved',
           sourceId: gate.gateId,
@@ -545,7 +720,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
         (item.sourceId === sourceId || item.sourceIds?.includes(sourceId) === true)
     );
     if (existing) return null;
-    return this.gatesPrimitive.enqueueWake({
+    return this.enqueueWakeWithQuiet({
       seatId,
       reason,
       sourceId,
@@ -720,7 +895,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
     )
       ? 2
       : 3;
-    await this.gatesPrimitive.enqueueWake({
+    await this.enqueueWakeWithQuiet({
       seatId,
       reason: 'direct_mail',
       sourceId: unread[0]!.messageId,
@@ -964,9 +1139,18 @@ class OrchestrationRunImpl implements OrchestrationRun {
   private async runSchedulerPass(): Promise<void> {
     if (!this.running) return;
     const seats = Object.values(this.stateValue.seats);
-    for (const seat of seats) {
+    for (const rawSeat of seats) {
       if (!this.running) return;
+      let seat = this.stateValue.seats[rawSeat.seatId] ?? rawSeat;
+      if (seat.onHold && seat.holdExpiresAt) {
+        const expiresAt = Date.parse(seat.holdExpiresAt);
+        if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+          await this.expireSeatHold(seat.seatId);
+          seat = this.stateValue.seats[rawSeat.seatId] ?? seat;
+        }
+      }
       if (seat.onHold) continue;
+      if (this.quietTimers.has(seat.seatId)) continue;
       if (this.inFlightCountForSeat(seat.seatId) >= seat.maxConcurrent) continue;
       const hasPending = this.stateValue.wakeItems.some(
         (item) => item.seatId === seat.seatId
@@ -1154,7 +1338,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
     ) {
       return null;
     }
-    const promptResult = buildWakePrompt({
+    const defaultPrompt = buildWakePrompt({
       runId: this.runId,
       objective: this.stateValue.objective,
       seat,
@@ -1167,6 +1351,29 @@ class OrchestrationRunImpl implements OrchestrationRun {
       ...(resolvedGates.length > 0 ? { resolvedGates } : {}),
       cwd
     });
+    let promptResult: WakePromptResult = defaultPrompt;
+    if (this.formatSeatWakePrompt) {
+      const context: SeatWakePromptContext = {
+        runId: this.runId,
+        objective: this.stateValue.objective,
+        seat,
+        wakeBatch,
+        inboxMessages,
+        unreadChannelPosts,
+        ...(activeDispatch ? { activeDispatch } : {}),
+        ...(latestDispatch ? { latestDispatch } : {}),
+        ...(activeTask ? { activeTask } : {}),
+        resolvedGates,
+        cwd,
+        defaultPrompt
+      };
+      const formatted = this.formatSeatWakePrompt(context);
+      if (typeof formatted === 'string') {
+        promptResult = { ...defaultPrompt, prompt: formatted };
+      } else if (formatted !== null && formatted !== undefined) {
+        promptResult = formatted;
+      }
+    }
 
     const server = await this.ensureMcpServer();
     const mcpConfig = server.getSeatMcpConfig(seat.seatId);
@@ -1216,11 +1423,15 @@ class OrchestrationRunImpl implements OrchestrationRun {
       runId: this.runId,
       seatId: seat.seatId,
       sessionKey: entry.sessionKey,
+      ...(seat.boundSessionId !== undefined ? { sessionId: seat.boundSessionId } : {}),
       cwd,
       runtimeId: seat.runtimeId,
       ...(seat.profileId !== undefined ? { profileId: seat.profileId } : {}),
+      ...(seat.providerId !== undefined ? { providerId: seat.providerId } : {}),
       ...(seat.model !== undefined ? { model: seat.model } : {}),
       ...(seat.effort !== undefined ? { effort: seat.effort } : {}),
+      ...(seat.env !== undefined ? { env: seat.env } : {}),
+      ...(seat.wakeDeliveryMode !== undefined ? { deliveryMode: seat.wakeDeliveryMode } : {}),
       prompt: options?.prompt ?? promptResult.prompt,
       appendSystemPrompt: briefing,
       mcpServers: [mcpConfig],
@@ -1262,7 +1473,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
     }
     const outcome = result.outcome ?? 'completed';
 
-    if (outcome === 'completed') {
+    if (outcome === 'completed' || outcome === 'queued') {
       if (promptResult.autoFiledMessageIds.length > 0) {
         await this.busPrimitive.settleInbox(seat.seatId, {
           beforeTimestamp: cutoffTimestamp,
@@ -1287,14 +1498,27 @@ class OrchestrationRunImpl implements OrchestrationRun {
         nextCursors[seat.seatId] = current;
         await this.replaceState({ channelCursors: nextCursors });
       }
-      await this.emitEvent('seat_turn_completed', {
-        seatId: seat.seatId,
-        sessionKey: entry.sessionKey,
-        outcome,
-        assistantText: result.assistantText,
-        ...(activeDispatch ? { dispatchId: activeDispatch.dispatchId } : {}),
-        ...(activeTask ? { taskId: activeTask.taskId } : {})
-      });
+      if (outcome === 'queued') {
+        await this.emitEvent('seat_turn_queued', {
+          seatId: seat.seatId,
+          sessionKey: entry.sessionKey,
+          ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}),
+          ...(result.queuedInputId !== undefined
+            ? { queuedInputId: result.queuedInputId }
+            : {}),
+          ...(activeDispatch ? { dispatchId: activeDispatch.dispatchId } : {}),
+          ...(activeTask ? { taskId: activeTask.taskId } : {})
+        });
+      } else {
+        await this.emitEvent('seat_turn_completed', {
+          seatId: seat.seatId,
+          sessionKey: entry.sessionKey,
+          outcome,
+          assistantText: result.assistantText,
+          ...(activeDispatch ? { dispatchId: activeDispatch.dispatchId } : {}),
+          ...(activeTask ? { taskId: activeTask.taskId } : {})
+        });
+      }
     } else {
       await this.emitEvent('seat_turn_failed', {
         seatId: seat.seatId,
@@ -1310,10 +1534,19 @@ class OrchestrationRunImpl implements OrchestrationRun {
     return result;
   }
 
+  private hasActiveQuietTimer(): boolean {
+    for (const seatId of this.quietTimers.keys()) {
+      const seat = this.stateValue.seats[seatId];
+      if (!seat || !seat.onHold) return true;
+    }
+    return false;
+  }
+
   private hasEligiblePendingWake(): boolean {
     if (!this.running) return false;
     for (const seat of Object.values(this.stateValue.seats)) {
       if (seat.onHold) continue;
+      if (this.quietTimers.has(seat.seatId)) continue;
       if (this.inFlightCountForSeat(seat.seatId) >= seat.maxConcurrent) continue;
       if (this.stateValue.wakeItems.some((item) => item.seatId === seat.seatId)) {
         return true;
@@ -1325,6 +1558,8 @@ class OrchestrationRunImpl implements OrchestrationRun {
   private isIdleNow(): boolean {
     if (this.inFlightTurns.size > 0) return false;
     if (!this.running) return true;
+    if (this.schedulerActive) return false;
+    if (this.hasActiveQuietTimer()) return false;
     return !this.hasEligiblePendingWake();
   }
 
@@ -1340,6 +1575,18 @@ class OrchestrationRunImpl implements OrchestrationRun {
     }
   }
 
+  private armQuietTimersForPendingWakes(): void {
+    if (!this.running) return;
+    const pendingSeatIds = new Set(this.stateValue.wakeItems.map((item) => item.seatId));
+    for (const seatId of pendingSeatIds) {
+      const seat = this.stateValue.seats[seatId];
+      if (!seat || seat.onHold) continue;
+      if (this.effectiveWakeQuietWindowMs(seat) > 0) {
+        this.armQuietTimer(seatId);
+      }
+    }
+  }
+
   async start(options?: { readonly defaultCwd?: string }): Promise<void> {
     if (this.disposed) throw new OrchestrationValidationError('Run is disposed');
     if (options?.defaultCwd !== undefined) {
@@ -1347,14 +1594,18 @@ class OrchestrationRunImpl implements OrchestrationRun {
     }
     if (this.running) return;
     this.running = true;
+    this.syncAllHoldTimers();
     await this.ensureMcpServer();
     await this.scanUnreadInboxWakes(false);
+    this.armQuietTimersForPendingWakes();
     this.scheduleReactive();
     this.checkIdle();
   }
 
   async stop(): Promise<void> {
     this.running = false;
+    this.clearAllHoldTimers();
+    this.clearAllQuietTimers();
     if (this.schedulerPromise) {
       try {
         await this.schedulerPromise;
@@ -1408,32 +1659,71 @@ class OrchestrationRunImpl implements OrchestrationRun {
     }
   ): Promise<ActorTurnResult | null> {
     if (this.disposed) throw new OrchestrationValidationError('Run is disposed');
+    this.clearQuietTimer(seatId);
+    const seat = this.stateValue.seats[seatId];
+    if (!seat) {
+      this.checkIdle();
+      return null;
+    }
+    if (seat.onHold) {
+      this.checkIdle();
+      return null;
+    }
+    if (this.inFlightCountForSeat(seatId) >= seat.maxConcurrent) {
+      this.checkIdle();
+      return null;
+    }
+    let batch: readonly WakeItem[] = [];
+    this.explicitWakeDepth += 1;
+    try {
+      await this.ensureMcpServer();
+      batch = await this.gatesPrimitive.drainWakeBatch(seatId);
+      if (batch.length === 0) {
+        await this.ensureUnreadInboxWake(seatId, { includeHeld: false });
+        if (await this.ensureChannelWake(seatId)) {
+          // wake item queued for unread channel posts
+        }
+        const readyTask = (await this.tasksPrimitive.listTasks()).find(
+          (task) => task.status === 'ready' && task.assigneeSeatId === seatId
+        );
+        if (readyTask) {
+          await this.enqueueWakeIfMissing(
+            seatId,
+            'task_assigned',
+            readyTask.taskId,
+            2
+          );
+        }
+        batch = await this.gatesPrimitive.drainWakeBatch(seatId);
+      }
+    } finally {
+      this.explicitWakeDepth -= 1;
+    }
+    if (batch.length === 0 && options?.prompt === undefined) {
+      this.checkIdle();
+      return null;
+    }
+    return this.startSeatTurn(seat, batch, options);
+  }
+
+  async flushSeatWake(
+    seatId: string,
+    options?: {
+      readonly prompt?: string;
+      readonly cwd?: string;
+      readonly parentPermissions?: PermissionPolicy;
+      readonly releaseHold?: boolean;
+    }
+  ): Promise<ActorTurnResult | null> {
+    if (this.disposed) throw new OrchestrationValidationError('Run is disposed');
+    this.clearQuietTimer(seatId);
     const seat = this.stateValue.seats[seatId];
     if (!seat) return null;
-    if (seat.onHold) return null;
-    if (this.inFlightCountForSeat(seatId) >= seat.maxConcurrent) return null;
-    await this.ensureMcpServer();
-    let batch = await this.gatesPrimitive.drainWakeBatch(seatId);
-    if (batch.length === 0) {
-      await this.ensureUnreadInboxWake(seatId, { includeHeld: false });
-      if (await this.ensureChannelWake(seatId)) {
-        // wake item queued for unread channel posts
-      }
-      const readyTask = (await this.tasksPrimitive.listTasks()).find(
-        (task) => task.status === 'ready' && task.assigneeSeatId === seatId
-      );
-      if (readyTask) {
-        await this.enqueueWakeIfMissing(
-          seatId,
-          'task_assigned',
-          readyTask.taskId,
-          2
-        );
-      }
-      batch = await this.gatesPrimitive.drainWakeBatch(seatId);
+    if (options?.releaseHold === true && seat.onHold) {
+      await this.applySeatHold(seatId, false, undefined, false);
     }
-    if (batch.length === 0 && options?.prompt === undefined) return null;
-    return this.startSeatTurn(seat, batch, options);
+    const { releaseHold: _releaseHold, ...wakeOptions } = options ?? {};
+    return this.wakeSeat(seatId, wakeOptions);
   }
 
   private async ensureChannelWake(seatId: string): Promise<boolean> {
@@ -1483,7 +1773,11 @@ class OrchestrationRunImpl implements OrchestrationRun {
         isolation: input.isolation,
         access,
         ...(input.branchName !== undefined ? { branchName: input.branchName } : {}),
-        ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {})
+        ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
+        ...(input.reuseExistingBranch !== undefined
+          ? { reuseExistingBranch: input.reuseExistingBranch }
+          : {}),
+        ...(input.worktreeSlug !== undefined ? { worktreeSlug: input.worktreeSlug } : {})
       });
       worktreeLeaseId = lease.leaseId;
       acquiredLeaseId = lease.leaseId;
@@ -1508,7 +1802,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
       }
       throw err;
     }
-    await this.gatesPrimitive.enqueueWake({
+    await this.enqueueWakeWithQuiet({
       seatId: input.seatId,
       reason: 'task_assigned',
       sourceId: dispatch.dispatchId,
@@ -1606,6 +1900,7 @@ export function createOrchestrationHub(
   const store = options.store ?? createFsOrchestrationStore({ dataDir });
   const actorHost: ActorPort = options.actorHost ?? createFakeActorHost();
   const worktreesRoot = options.worktreesRoot ?? path.join(dataDir, 'worktrees');
+  const hubDefaultWakeQuietWindowMs = normalizeWakeQuietWindowMs(options.defaultWakeQuietWindowMs);
   const activeRuns = new Map<string, OrchestrationRunImpl>();
   let disposed = false;
 
@@ -1658,7 +1953,16 @@ export function createOrchestrationHub(
         initialEvents: [],
         store,
         worktreesRoot,
-        actorHost
+        actorHost,
+        runWakeQuietWindowMs:
+          normalizeWakeQuietWindowMs(input.defaultWakeQuietWindowMs) ??
+          hubDefaultWakeQuietWindowMs ??
+          0,
+        ...(input.formatSeatWakePrompt !== undefined
+          ? { formatSeatWakePrompt: input.formatSeatWakePrompt }
+          : options.formatSeatWakePrompt !== undefined
+            ? { formatSeatWakePrompt: options.formatSeatWakePrompt }
+            : {})
       });
       activeRuns.set(runId, run);
       if (input.autoStart === true) {
@@ -1673,6 +1977,19 @@ export function createOrchestrationHub(
       if (active) {
         if (openOptions?.defaultCwd !== undefined) {
           await active.setDefaultCwd(openOptions.defaultCwd);
+        }
+        if (
+          openOptions?.defaultWakeQuietWindowMs !== undefined ||
+          openOptions?.formatSeatWakePrompt !== undefined
+        ) {
+          active.applyWakeOptions({
+            ...(openOptions?.defaultWakeQuietWindowMs !== undefined
+              ? { defaultWakeQuietWindowMs: openOptions.defaultWakeQuietWindowMs }
+              : {}),
+            ...(openOptions?.formatSeatWakePrompt !== undefined
+              ? { formatSeatWakePrompt: openOptions.formatSeatWakePrompt }
+              : {})
+          });
         }
         if (openOptions?.recover === true) {
           await active.recoverAfterRestart();
@@ -1699,7 +2016,16 @@ export function createOrchestrationHub(
         initialEvents: events,
         store,
         worktreesRoot,
-        actorHost
+        actorHost,
+        runWakeQuietWindowMs:
+          normalizeWakeQuietWindowMs(openOptions?.defaultWakeQuietWindowMs) ??
+          hubDefaultWakeQuietWindowMs ??
+          0,
+        ...(openOptions?.formatSeatWakePrompt !== undefined
+          ? { formatSeatWakePrompt: openOptions.formatSeatWakePrompt }
+          : options.formatSeatWakePrompt !== undefined
+            ? { formatSeatWakePrompt: options.formatSeatWakePrompt }
+            : {})
       });
       activeRuns.set(runId, run);
       if (openOptions?.recover === true) {

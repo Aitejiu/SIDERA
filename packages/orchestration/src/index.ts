@@ -12,8 +12,13 @@ export {
 } from './adapters/fs-orchestration-store.js';
 export {
   createL2ActorHost,
+  createL3ActorMountPlugin,
+  L3_MOUNT_PLUGIN_SYMBOL,
   type L2ActorHost,
-  type L2ActorHostOptions
+  type L2ActorHostOptions,
+  type L3ActorMountPlugin,
+  type L3MountOverride,
+  type L3MountOverrideController
 } from './adapters/l2-actor.js';
 
 export {
@@ -47,9 +52,7 @@ export {
   buildWakePrompt,
   sanitizeAgentText,
   type BuildSeatSystemBriefingInput,
-  type BuildWakePromptInput,
-  type DeferredMessageMetadata,
-  type WakePromptResult
+  type BuildWakePromptInput
 } from './core/wake-prompt.js';
 export {
   createCoordinationMcpServer,

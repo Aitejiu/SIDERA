@@ -7,6 +7,7 @@ import {
   type RegisterSeatInput,
   type SeatDefinition,
   type SeatManager,
+  type SetSeatHoldOptions,
   type UpdateSeatPatch
 } from '../../contracts/index.js';
 
@@ -98,6 +99,7 @@ export function narrowPermissions(
 function cloneSeat(seat: SeatDefinition): SeatDefinition {
   return {
     ...seat,
+    ...(seat.env !== undefined ? { env: { ...seat.env } } : {}),
     ...(seat.permissions
       ? {
           permissions: {
@@ -129,6 +131,59 @@ function validateMetadataInput(
 function validateMaxConcurrent(value: number): number {
   if (!Number.isInteger(value) || value < 1) {
     throw new OrchestrationValidationError('maxConcurrent must be an integer >= 1');
+  }
+  return value;
+}
+
+function validateWakeDeliveryMode(value: unknown): 'send' | 'enqueue_if_busy' | undefined {
+  if (value === undefined) return undefined;
+  if (value !== 'send' && value !== 'enqueue_if_busy') {
+    throw new OrchestrationValidationError(
+      `wakeDeliveryMode must be "send" or "enqueue_if_busy" (received ${String(value)})`
+    );
+  }
+  return value;
+}
+
+function validateWakeQuietWindowMs(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new OrchestrationValidationError('wakeQuietWindowMs must be a finite number >= 0');
+  }
+  return value;
+}
+
+function validateEnv(value: unknown): Readonly<Record<string, string | null>> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new OrchestrationValidationError('env must be a plain object');
+  }
+  const normalized: Record<string, string | null> = {};
+  for (const [rawKey, rawValue] of Object.entries(value as Record<string, unknown>)) {
+    const key = rawKey.trim();
+    if (key.length === 0 || key.includes('=') || key.includes('\0')) {
+      throw new OrchestrationValidationError(`Invalid env key: "${rawKey}"`);
+    }
+    if (rawValue !== null && (typeof rawValue !== 'string' || rawValue.includes('\0'))) {
+      throw new OrchestrationValidationError(`Invalid env value for "${key}"`);
+    }
+    normalized[key] = rawValue;
+  }
+  return normalized;
+}
+
+function validateHoldExpiresAt(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
+    throw new OrchestrationValidationError('holdExpiresAt must be a valid ISO timestamp');
+  }
+  return value;
+}
+
+function validateTtlMs(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new OrchestrationValidationError('ttlMs must be a finite number >= 0');
   }
   return value;
 }
@@ -186,21 +241,67 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
       patch.maxConcurrent !== undefined
         ? validateMaxConcurrent(patch.maxConcurrent)
         : existing.maxConcurrent;
-    const seat: SeatDefinition = {
-      ...existing,
-      ...(patch.name !== undefined ? { name: patch.name } : {}),
-      ...(patch.roleTitle !== undefined ? { roleTitle: patch.roleTitle } : {}),
-      ...(patch.runtimeId !== undefined ? { runtimeId: patch.runtimeId } : {}),
-      ...(patch.profileId !== undefined ? { profileId: patch.profileId } : {}),
-      ...(patch.model !== undefined ? { model: patch.model } : {}),
-      ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
-      maxConcurrent,
-      onHold: patch.onHold ?? existing.onHold,
-      ...(patch.permissions !== undefined ? { permissions: patch.permissions } : {}),
-      ...(patch.authority !== undefined ? { authority: patch.authority } : {}),
-      ...(patchMetadata !== undefined ? { metadata: patchMetadata } : {}),
-      updatedAt: new Date().toISOString()
+    const nextWakeDeliveryMode =
+      patch.wakeDeliveryMode !== undefined
+        ? validateWakeDeliveryMode(patch.wakeDeliveryMode)
+        : existing.wakeDeliveryMode;
+    const nextWakeQuietWindowMs =
+      patch.wakeQuietWindowMs === null
+        ? undefined
+        : patch.wakeQuietWindowMs !== undefined
+          ? validateWakeQuietWindowMs(patch.wakeQuietWindowMs)
+          : existing.wakeQuietWindowMs;
+    const nextEnv =
+      patch.env === null
+        ? undefined
+        : patch.env !== undefined
+          ? validateEnv(patch.env)
+          : existing.env !== undefined
+            ? { ...existing.env }
+            : undefined;
+    const nullableString = (
+      value: string | null | undefined,
+      fallback: string | undefined
+    ): string | undefined => (value === null ? undefined : value !== undefined ? value : fallback);
+    const nextProviderId = nullableString(patch.providerId, existing.providerId);
+    const nextBoundSessionId = nullableString(patch.boundSessionId, existing.boundSessionId);
+    const nextModel = nullableString(patch.model, existing.model);
+    const nextEffort = nullableString(patch.effort, existing.effort);
+    const nextHoldReason = nullableString(patch.holdReason, existing.holdReason);
+    const nextHoldExpiresAt =
+      patch.holdExpiresAt === null
+        ? undefined
+        : patch.holdExpiresAt !== undefined
+          ? validateHoldExpiresAt(patch.holdExpiresAt)
+          : existing.holdExpiresAt;
+    const seatRecord: Record<string, unknown> = { ...existing };
+    const setOptional = (key: string, value: unknown): void => {
+      if (value === undefined) {
+        delete seatRecord[key];
+      } else {
+        seatRecord[key] = value;
+      }
     };
+    if (patch.name !== undefined) seatRecord.name = patch.name;
+    if (patch.roleTitle !== undefined) setOptional('roleTitle', patch.roleTitle);
+    if (patch.runtimeId !== undefined) seatRecord.runtimeId = patch.runtimeId;
+    if (patch.profileId !== undefined) setOptional('profileId', patch.profileId);
+    setOptional('providerId', nextProviderId);
+    setOptional('boundSessionId', nextBoundSessionId);
+    setOptional('model', nextModel);
+    setOptional('effort', nextEffort);
+    setOptional('wakeDeliveryMode', nextWakeDeliveryMode);
+    setOptional('wakeQuietWindowMs', nextWakeQuietWindowMs);
+    setOptional('env', nextEnv);
+    seatRecord.maxConcurrent = maxConcurrent;
+    seatRecord.onHold = patch.onHold ?? existing.onHold;
+    setOptional('holdReason', nextHoldReason);
+    setOptional('holdExpiresAt', nextHoldExpiresAt);
+    if (patch.permissions !== undefined) seatRecord.permissions = patch.permissions;
+    if (patch.authority !== undefined) seatRecord.authority = patch.authority;
+    if (patchMetadata !== undefined) seatRecord.metadata = patchMetadata;
+    seatRecord.updatedAt = new Date().toISOString();
+    const seat = seatRecord as unknown as SeatDefinition;
     seats[id] = seat;
     await saveSeats(seats);
     await emit('seat_updated', { seatId: id, seat });
@@ -215,6 +316,10 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
       const maxConcurrent = validateMaxConcurrent(input.maxConcurrent ?? 1);
       const onHold = input.onHold ?? false;
       const inputMetadata = validateMetadataInput(input.metadata);
+      const inputWakeDeliveryMode = validateWakeDeliveryMode(input.wakeDeliveryMode);
+      const inputWakeQuietWindowMs = validateWakeQuietWindowMs(input.wakeQuietWindowMs);
+      const inputEnv = validateEnv(input.env);
+      const inputHoldExpiresAt = validateHoldExpiresAt(input.holdExpiresAt);
       const seats = await loadSeats();
       const existing = seats[seatId];
       const now = new Date().toISOString();
@@ -232,6 +337,16 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
           : existing?.profileId !== undefined
             ? { profileId: existing.profileId }
             : {}),
+        ...(input.providerId !== undefined
+          ? { providerId: input.providerId }
+          : existing?.providerId !== undefined
+            ? { providerId: existing.providerId }
+            : {}),
+        ...(input.boundSessionId !== undefined
+          ? { boundSessionId: input.boundSessionId }
+          : existing?.boundSessionId !== undefined
+            ? { boundSessionId: existing.boundSessionId }
+            : {}),
         ...(input.model !== undefined
           ? { model: input.model }
           : existing?.model !== undefined
@@ -242,8 +357,37 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
           : existing?.effort !== undefined
             ? { effort: existing.effort }
             : {}),
+        ...(inputWakeDeliveryMode !== undefined
+          ? { wakeDeliveryMode: inputWakeDeliveryMode }
+          : existing?.wakeDeliveryMode !== undefined
+            ? { wakeDeliveryMode: existing.wakeDeliveryMode }
+            : {}),
+        ...(inputWakeQuietWindowMs !== undefined
+          ? { wakeQuietWindowMs: inputWakeQuietWindowMs }
+          : existing?.wakeQuietWindowMs !== undefined
+            ? { wakeQuietWindowMs: existing.wakeQuietWindowMs }
+            : {}),
+        ...(inputEnv !== undefined
+          ? { env: inputEnv }
+          : existing?.env !== undefined
+            ? { env: { ...existing.env } }
+            : {}),
         maxConcurrent,
         onHold,
+        ...(onHold
+          ? {
+              ...(input.holdReason !== undefined
+                ? { holdReason: input.holdReason }
+                : existing?.holdReason !== undefined
+                  ? { holdReason: existing.holdReason }
+                  : {}),
+              ...(inputHoldExpiresAt !== undefined
+                ? { holdExpiresAt: inputHoldExpiresAt }
+                : existing?.holdExpiresAt !== undefined
+                  ? { holdExpiresAt: existing.holdExpiresAt }
+                  : {})
+            }
+          : {}),
         ...(input.permissions !== undefined
           ? { permissions: input.permissions }
           : existing?.permissions !== undefined
@@ -283,8 +427,23 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
       return Object.values(seats).map(cloneSeat);
     },
 
-    async setHold(seatId: string, onHold: boolean): Promise<SeatDefinition> {
-      return updateSeatImpl(seatId, { onHold });
+    async setHold(
+      seatId: string,
+      onHold: boolean,
+      holdOptions?: SetSeatHoldOptions
+    ): Promise<SeatDefinition> {
+      const ttlMs = validateTtlMs(holdOptions?.ttlMs);
+      const patch: UpdateSeatPatch = onHold
+        ? {
+            onHold: true,
+            holdReason: holdOptions?.reason !== undefined ? holdOptions.reason : null,
+            holdExpiresAt:
+              ttlMs !== undefined && ttlMs > 0
+                ? new Date(Date.now() + ttlMs).toISOString()
+                : null
+          }
+        : { onHold: false, holdReason: null, holdExpiresAt: null };
+      return updateSeatImpl(seatId, patch);
     }
   };
 }

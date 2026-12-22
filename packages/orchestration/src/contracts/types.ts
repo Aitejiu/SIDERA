@@ -26,10 +26,17 @@ export interface SeatDefinition {
   readonly roleTitle?: string;
   readonly runtimeId: string;
   readonly profileId?: string;
+  readonly providerId?: string;
+  readonly boundSessionId?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly wakeDeliveryMode?: 'send' | 'enqueue_if_busy';
+  readonly wakeQuietWindowMs?: number;
+  readonly env?: Readonly<Record<string, string | null>>;
   readonly maxConcurrent: number;
   readonly onHold: boolean;
+  readonly holdReason?: string;
+  readonly holdExpiresAt?: string;
   readonly permissions?: PermissionPolicy;
   readonly authority?: AuthorityPolicy;
   readonly metadata?: Readonly<Record<string, unknown>>;
@@ -43,16 +50,46 @@ export interface RegisterSeatInput {
   readonly roleTitle?: string;
   readonly runtimeId: string;
   readonly profileId?: string;
+  readonly providerId?: string;
+  readonly boundSessionId?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly wakeDeliveryMode?: 'send' | 'enqueue_if_busy';
+  readonly wakeQuietWindowMs?: number;
+  readonly env?: Readonly<Record<string, string | null>>;
   readonly maxConcurrent?: number;
   readonly onHold?: boolean;
+  readonly holdReason?: string;
+  readonly holdExpiresAt?: string;
   readonly permissions?: PermissionPolicy;
   readonly authority?: AuthorityPolicy;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-export type UpdateSeatPatch = Partial<RegisterSeatInput>;
+export type UpdateSeatPatch = Partial<
+  Omit<
+    RegisterSeatInput,
+    | 'providerId'
+    | 'boundSessionId'
+    | 'model'
+    | 'effort'
+    | 'wakeDeliveryMode'
+    | 'wakeQuietWindowMs'
+    | 'env'
+    | 'holdReason'
+    | 'holdExpiresAt'
+  >
+> & {
+  readonly boundSessionId?: string | null;
+  readonly providerId?: string | null;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly wakeDeliveryMode?: 'send' | 'enqueue_if_busy';
+  readonly wakeQuietWindowMs?: number | null;
+  readonly env?: Readonly<Record<string, string | null>> | null;
+  readonly holdReason?: string | null;
+  readonly holdExpiresAt?: string | null;
+};
 
 export type MessageAct =
   | 'request'
@@ -294,6 +331,10 @@ export interface AcquireWorkspaceInput {
   readonly access: WorkspaceAccess;
   readonly branchName?: string;
   readonly baseBranch?: string;
+  /** When true and `branchName` already exists in git, check out that branch (or reuse/reattach its worktree) instead of failing `-b`. */
+  readonly reuseExistingBranch?: boolean;
+  /** Optional relative directory slug under `worktreesRoot` (validated strictly within `worktreesRoot`, no `..` or symlink escape). */
+  readonly worktreeSlug?: string;
 }
 
 export interface WorkspaceLease {
@@ -305,6 +346,7 @@ export interface WorkspaceLease {
   readonly access: WorkspaceAccess;
   readonly branchName?: string;
   readonly baseBranch?: string;
+  readonly baseCommit?: string;
   readonly worktreeDir?: string;
   readonly status: 'active' | 'released';
   readonly worktreeFate?: 'removed' | 'kept' | 'kept_dirty';
@@ -326,6 +368,40 @@ export interface WorkspaceDiffSummary {
   readonly totalAdditions: number;
   readonly totalDeletions: number;
   readonly clean: boolean;
+}
+
+export interface InspectWorkspacePatchOptions {
+  readonly maxBytes?: number;
+  /** When true (default for worktrees with baseBranch/baseCommit), diff against merge-base(HEAD, baseBranch) ?? baseCommit ?? HEAD including untracked files; falls back to baseCommit...branchName in baseDir if worktree directory has already been removed. */
+  readonly includeCommittedBranchChanges?: boolean;
+}
+
+export interface WorkspacePatchSummary {
+  readonly leaseId: string;
+  readonly cwd: string | null;
+  readonly branchName?: string;
+  readonly baseBranch?: string;
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+  readonly mergeBase: string | null;
+  readonly diffStat: WorkspaceDiffSummary;
+  readonly patch: string;
+  readonly patchTruncated: boolean;
+}
+
+export interface MergeWorkspaceBranchOptions {
+  readonly targetBranch?: string;
+  readonly commitMessage?: string;
+  readonly authorName?: string;
+  readonly authorEmail?: string;
+}
+
+export interface WorkspaceMergeResult {
+  readonly leaseId: string;
+  readonly branchName: string;
+  readonly targetBranch: string;
+  readonly merged: boolean;
+  readonly mergeCommit: string | null;
 }
 
 export interface ReleaseWorkspaceOptions {

@@ -27,19 +27,26 @@ export interface ActorStreamEvent {
   readonly timestamp: string;
 }
 
+export type ActorDeliveryMode = 'send' | 'enqueue_if_busy';
+
 export interface ActorTurnRequest {
   readonly runId: string;
   readonly seatId: string;
   readonly sessionKey: string;
+  /** Optional explicit target session ID (e.g. an existing L2 Manager or Peer chat ID). */
+  readonly sessionId?: string;
   readonly cwd: string;
   readonly runtimeId: string;
   readonly profileId?: string;
+  readonly providerId?: string;
   readonly model?: string;
   readonly effort?: string;
   readonly prompt: string;
   readonly appendSystemPrompt?: string;
   readonly mcpServers?: readonly ActorMcpServerConfig[];
   readonly effectivePermissions?: PermissionPolicy;
+  readonly env?: Readonly<Record<string, string | null>>;
+  readonly deliveryMode?: ActorDeliveryMode;
   readonly inputId?: string;
   readonly barrierId?: string;
   readonly signal?: AbortSignal;
@@ -48,11 +55,12 @@ export interface ActorTurnRequest {
 
 export interface ActorTurnResult {
   readonly assistantText: string;
-  readonly outcome?: 'completed' | 'aborted' | 'failed';
+  readonly outcome?: 'completed' | 'aborted' | 'failed' | 'queued';
   readonly errorMessage?: string;
   readonly sessionKey?: string;
   readonly sessionId?: string;
   readonly turnId?: string;
+  readonly queuedInputId?: string;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 

@@ -1,11 +1,13 @@
 import type {
   ChannelMessage,
   DecisionGate,
+  DeferredMessageMetadata,
   DispatchLease,
   MailMessage,
   SeatDefinition,
   TaskRecord,
-  WakeItem
+  WakeItem,
+  WakePromptResult
 } from '../contracts/index.js';
 
 export const WAKE_BODY_MAX = 4_000;
@@ -33,23 +35,6 @@ export interface BuildWakePromptInput {
   readonly activeTask?: TaskRecord;
   readonly resolvedGates?: readonly DecisionGate[];
   readonly cwd?: string;
-}
-
-export interface DeferredMessageMetadata {
-  readonly messageId: string;
-  readonly fromSeatId: string;
-  readonly act: string;
-  readonly subject: string;
-  readonly charLength: number;
-}
-
-export interface WakePromptResult {
-  readonly prompt: string;
-  readonly autoFiledMessageIds: readonly string[];
-  readonly deferredMessageIds: readonly string[];
-  readonly deferredMessages: readonly DeferredMessageMetadata[];
-  readonly wakeCutoffTimestamp: number;
-  readonly channelCursorUpdates: Readonly<Record<string, number>>;
 }
 
 export interface BuildSeatSystemBriefingInput {

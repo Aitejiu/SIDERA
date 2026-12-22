@@ -228,6 +228,10 @@ class AgentSessionImpl implements AgentSession {
     return this.stateValue.profileId;
   }
 
+  get isBusy(): boolean {
+    return this.busy || this.currentTurnActive;
+  }
+
   get state(): SessionState {
     return this.snapshotState();
   }
@@ -380,6 +384,7 @@ class AgentSessionImpl implements AgentSession {
     const runtimeCapabilities = await this.resolveRuntimeCapabilities(runtimeId);
     this.activeRuntimeCapabilities = runtimeCapabilities;
     this.activePlugins = [];
+    const pluginEnv: Record<string, string | null> = {};
     const appendSystemPrompts: string[] = [];
     const pluginMcpServers: RuntimeMcpServerConfig[] = [];
     const pluginSkills: RuntimeSkillMountEntry[] = [];
@@ -407,6 +412,7 @@ class AgentSessionImpl implements AgentSession {
       secretStore: this.secretStore,
       sessionStore: this.sessionStore,
       ...(runtimeCapabilities !== undefined ? { runtimeCapabilities } : {}),
+      env: pluginEnv,
       appendSystemPrompts,
       mcpServers: pluginMcpServers,
       skills: pluginSkills,
@@ -421,6 +427,16 @@ class AgentSessionImpl implements AgentSession {
       },
       addSkill(entry: RuntimeSkillMountEntry) {
         pluginSkills.push(entry);
+      },
+      setEnv(key: string, value: string | null) {
+        const trimmed = typeof key === 'string' ? key.trim() : '';
+        if (trimmed.length === 0 || trimmed.includes('=') || trimmed.includes('\0')) {
+          throw new AgentValidationError(`Invalid environment variable key: "${String(key)}"`);
+        }
+        if (value !== null && (typeof value !== 'string' || value.includes('\0'))) {
+          throw new AgentValidationError(`Invalid environment variable value for "${trimmed}"`);
+        }
+        pluginEnv[trimmed] = value;
       },
       setNativeAutoMemory(value: 'off') {
         nativeAutoMemory = value;
@@ -569,6 +585,7 @@ class AgentSessionImpl implements AgentSession {
         ...(this.stateValue.model ? { model: this.stateValue.model } : {}),
         ...(this.stateValue.effort ? { effort: this.stateValue.effort } : {}),
         ...(canResume && cursor ? { resume: cursor.nativeSessionId } : {}),
+        ...(Object.keys(pluginEnv).length > 0 ? { env: { ...pluginEnv } } : {}),
         ...(Object.keys(instructions).length > 0 ? { instructions } : {}),
         ...(skillEntries.length > 0 ? { skills: { entries: skillEntries } } : {}),
         ...(mcpServers.length > 0 ? { mcp: { servers: mcpServers } } : {}),

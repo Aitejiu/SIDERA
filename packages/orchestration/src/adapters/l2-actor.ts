@@ -23,62 +23,55 @@ import {
 } from '../contracts/index.js';
 import { narrowPermissions } from '../primitives/seats/index.js';
 
-export interface L2ActorHostOptions {
-  readonly workspace?: AgentWorkspace;
-  readonly dataDir?: string;
-  readonly runtime?: RuntimePort;
-  readonly plugins?: readonly AgentPlugin[];
-  readonly handoff?: boolean;
-}
-
-export interface L2ActorHost extends ActorPort {
-  readonly workspace: AgentWorkspace;
-  getWorkspace(): AgentWorkspace;
-  getSession(sessionKey: string): AgentSession | undefined;
-}
-
-interface MountOverride {
+export interface L3MountOverride {
   readonly mcpServers?: readonly ActorMcpServerConfig[];
   readonly appendSystemPrompt?: string;
   readonly effectivePermissions?: PermissionPolicy;
+  readonly env?: Readonly<Record<string, string | null>>;
 }
 
-function sessionIdForKey(sessionKey: string, resolvedCwd: string): string {
-  const digest = createHash('sha256')
-    .update(sessionKey)
-    .update('\0')
-    .update(resolvedCwd)
-    .digest('hex')
-    .slice(0, 24);
-  return `l2-${digest}`;
+export interface L3MountOverrideController {
+  setOverride(sessionId: string, override: L3MountOverride): void;
+  deleteOverride(sessionId: string): void;
+  markFired(sessionId: string): void;
+  hasFired(sessionId: string): boolean;
+  clearFired(sessionId: string): void;
 }
 
-function overrideHasContent(override: MountOverride | undefined): boolean {
-  if (!override) return false;
-  return (
-    (override.mcpServers !== undefined && override.mcpServers.length > 0) ||
-    (override.appendSystemPrompt !== undefined &&
-      override.appendSystemPrompt.trim().length > 0) ||
-    override.effectivePermissions !== undefined
-  );
+export const L3_MOUNT_PLUGIN_SYMBOL: unique symbol = Symbol.for('sidera.l3.actorMountPlugin');
+
+export interface L3ActorMountPlugin extends AgentPlugin {
+  readonly id: 'sidera-l3-actor-mount';
+  /** Internal capability brand so createL2ActorHost can bind to an externally registered plugin instance. */
+  readonly [L3_MOUNT_PLUGIN_SYMBOL]: L3MountOverrideController;
 }
 
-function overrideSignature(override: MountOverride | undefined): string {
-  if (!override) return '';
-  return JSON.stringify({
-    mcpServers: override.mcpServers ?? [],
-    appendSystemPrompt: override.appendSystemPrompt ?? '',
-    effectivePermissions: override.effectivePermissions ?? null
-  });
-}
+export function createL3ActorMountPlugin(): L3ActorMountPlugin {
+  const overrides = new Map<string, L3MountOverride>();
+  const firedSessions = new Set<string>();
+  const controller: L3MountOverrideController = {
+    setOverride(sessionId: string, override: L3MountOverride): void {
+      overrides.set(sessionId, override);
+    },
+    deleteOverride(sessionId: string): void {
+      overrides.delete(sessionId);
+    },
+    markFired(sessionId: string): void {
+      firedSessions.add(sessionId);
+    },
+    hasFired(sessionId: string): boolean {
+      return firedSessions.has(sessionId);
+    },
+    clearFired(sessionId: string): void {
+      firedSessions.delete(sessionId);
+    }
+  };
 
-export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost {
-  const overrides = new Map<string, MountOverride>();
-  const pluginFiredSessions = new Set<string>();
-  const mountPlugin: AgentPlugin = {
+  return {
     id: 'sidera-l3-actor-mount',
+    [L3_MOUNT_PLUGIN_SYMBOL]: controller,
     onBeforeMount(ctx) {
-      pluginFiredSessions.add(ctx.sessionId);
+      controller.markFired(ctx.sessionId);
       const override = overrides.get(ctx.sessionId);
       if (!override) return;
       if (override.appendSystemPrompt && override.appendSystemPrompt.trim().length > 0) {
@@ -86,6 +79,9 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       }
       for (const server of override.mcpServers ?? []) {
         ctx.addMcpServer(server as RuntimeMcpServerConfig);
+      }
+      for (const [key, value] of Object.entries(override.env ?? {})) {
+        ctx.setEnv(key, value);
       }
       const permissions = override.effectivePermissions;
       if (permissions) {
@@ -114,7 +110,67 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       }
     }
   };
+}
 
+export interface L2ActorHostOptions {
+  readonly workspace?: AgentWorkspace;
+  readonly mountPlugin?: L3ActorMountPlugin;
+  readonly dataDir?: string;
+  readonly runtime?: RuntimePort;
+  readonly plugins?: readonly AgentPlugin[];
+  readonly handoff?: boolean;
+}
+
+export interface L2ActorHost extends ActorPort {
+  readonly workspace: AgentWorkspace;
+  readonly mountPlugin: L3ActorMountPlugin;
+  getWorkspace(): AgentWorkspace;
+  getSession(sessionKey: string): AgentSession | undefined;
+  bindSession(sessionKey: string, sessionId: string | null): void;
+  getBoundSessionId(sessionKey: string): string | undefined;
+}
+
+function sessionIdForKey(sessionKey: string, resolvedCwd: string): string {
+  const digest = createHash('sha256')
+    .update(sessionKey)
+    .update('\0')
+    .update(resolvedCwd)
+    .digest('hex')
+    .slice(0, 24);
+  return `l2-${digest}`;
+}
+
+function overrideHasContent(override: L3MountOverride | undefined): boolean {
+  if (!override) return false;
+  return (
+    (override.mcpServers !== undefined && override.mcpServers.length > 0) ||
+    (override.appendSystemPrompt !== undefined &&
+      override.appendSystemPrompt.trim().length > 0) ||
+    override.effectivePermissions !== undefined ||
+    (override.env !== undefined && Object.keys(override.env).length > 0)
+  );
+}
+
+function overrideSignature(override: L3MountOverride | undefined): string {
+  if (!override) return '';
+  return JSON.stringify({
+    mcpServers: override.mcpServers ?? [],
+    appendSystemPrompt: override.appendSystemPrompt ?? '',
+    effectivePermissions: override.effectivePermissions ?? null,
+    env: override.env ?? {}
+  });
+}
+
+function isBusyError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const code = (err as { readonly code?: unknown }).code;
+  const name = (err as { readonly name?: unknown }).name;
+  return code === 'turn_active' || code === 'session_busy' || name === 'AgentBusyError';
+}
+
+export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost {
+  const mountPlugin = options.mountPlugin ?? createL3ActorMountPlugin();
+  const controller = mountPlugin[L3_MOUNT_PLUGIN_SYMBOL];
   const ownsWorkspace = options.workspace === undefined;
   let workspace: AgentWorkspace;
   if (options.workspace) {
@@ -131,13 +187,15 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
   }
 
   const sessions = new Map<string, AgentSession>();
+  const boundSessionIds = new Map<string, string>();
+  const ownedSessions = new Set<string>();
   const mountedSessions = new Set<string>();
   const appliedOverrideSignatures = new Map<string, string>();
 
-  const assertMountPluginAvailable = (profileId: string | undefined): void => {
-    if (!ownsWorkspace) {
+  const assertOverrideMountSupported = (profileId: string | undefined): void => {
+    if (!ownsWorkspace && !options.mountPlugin) {
       throw new OrchestrationValidationError(
-        'L3 mount overrides require an L2 workspace created by createL2ActorHost; external workspace does not register sidera-l3-actor-mount'
+        'L3 mount overrides require L3ActorMountPlugin registered on the external L2 workspace; pass the registered mountPlugin option to createL2ActorHost'
       );
     }
     const activeProfileId = profileId ?? 'assistant';
@@ -162,8 +220,26 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
     }
   };
 
+  const enqueueQueuedTurn = async (
+    request: ActorTurnRequest,
+    session: AgentSession
+  ): Promise<ActorTurnResult> => {
+    const queued = await session.enqueue(
+      request.prompt,
+      request.inputId !== undefined ? { inputId: request.inputId } : undefined
+    );
+    return {
+      assistantText: '',
+      outcome: 'queued',
+      sessionKey: request.sessionKey,
+      sessionId: session.id,
+      queuedInputId: queued.queueId
+    };
+  };
+
   return {
     workspace,
+    mountPlugin,
 
     getWorkspace(): AgentWorkspace {
       return workspace;
@@ -171,6 +247,22 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
 
     getSession(sessionKey: string): AgentSession | undefined {
       return sessions.get(sessionKey);
+    },
+
+    bindSession(sessionKey: string, sessionId: string | null): void {
+      if (typeof sessionKey !== 'string' || sessionKey.trim().length === 0) {
+        throw new OrchestrationValidationError('sessionKey must be a non-empty string');
+      }
+      const trimmed = typeof sessionId === 'string' ? sessionId.trim() : '';
+      if (sessionId === null || trimmed.length === 0) {
+        boundSessionIds.delete(sessionKey);
+        return;
+      }
+      boundSessionIds.set(sessionKey, trimmed);
+    },
+
+    getBoundSessionId(sessionKey: string): string | undefined {
+      return boundSessionIds.get(sessionKey);
     },
 
     async runTurn(request: ActorTurnRequest): Promise<ActorTurnResult> {
@@ -188,71 +280,143 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       }
       const resolvedCwd = path.resolve(request.cwd);
       const targetRuntimeId = request.runtimeId as RuntimeId;
+      const explicitSessionId = request.sessionId?.trim() || boundSessionIds.get(request.sessionKey);
       let session = sessions.get(request.sessionKey);
-      if (session && path.resolve(session.state.cwd) !== resolvedCwd) {
+
+      if (
+        session &&
+        explicitSessionId !== undefined &&
+        session.id !== explicitSessionId
+      ) {
         const previous = session;
         sessions.delete(request.sessionKey);
         mountedSessions.delete(previous.id);
         appliedOverrideSignatures.delete(previous.id);
-        pluginFiredSessions.delete(previous.id);
-        await previous.dispose();
+        controller.clearFired(previous.id);
+        if (ownedSessions.has(previous.id)) {
+          ownedSessions.delete(previous.id);
+          await previous.dispose();
+        }
         session = undefined;
       }
-      const override: MountOverride = {
+
+      if (
+        session &&
+        explicitSessionId === undefined &&
+        path.resolve(session.state.cwd) !== resolvedCwd
+      ) {
+        const previous = session;
+        sessions.delete(request.sessionKey);
+        mountedSessions.delete(previous.id);
+        appliedOverrideSignatures.delete(previous.id);
+        controller.clearFired(previous.id);
+        if (ownedSessions.has(previous.id)) {
+          ownedSessions.delete(previous.id);
+          await previous.dispose();
+        }
+        session = undefined;
+      }
+
+      const override: L3MountOverride = {
         ...(request.mcpServers !== undefined ? { mcpServers: request.mcpServers } : {}),
         ...(request.appendSystemPrompt !== undefined
           ? { appendSystemPrompt: request.appendSystemPrompt }
           : {}),
         ...(request.effectivePermissions !== undefined
           ? { effectivePermissions: request.effectivePermissions }
-          : {})
+          : {}),
+        ...(request.env !== undefined ? { env: request.env } : {})
       };
       const signature = overrideSignature(override);
       let needsFreshMount = false;
 
       try {
         if (!session) {
+          const openSessionId =
+            explicitSessionId ?? sessionIdForKey(request.sessionKey, resolvedCwd);
           session = await workspace.openSession({
-            sessionId: sessionIdForKey(request.sessionKey, resolvedCwd),
+            sessionId: openSessionId,
             cwd: resolvedCwd,
             runtimeId: targetRuntimeId,
             ...(request.profileId !== undefined ? { profileId: request.profileId } : {}),
+            ...(request.providerId !== undefined ? { providerId: request.providerId } : {}),
             ...(request.model !== undefined ? { model: request.model } : {}),
             ...(request.effort !== undefined ? { effort: request.effort } : {})
           });
           sessions.set(request.sessionKey, session);
+          if (explicitSessionId === undefined) {
+            ownedSessions.add(session.id);
+          }
           needsFreshMount = true;
-        } else {
-          if (request.profileId !== undefined && session.profileId !== request.profileId) {
-            await session.setProfile(request.profileId);
-            needsFreshMount = true;
+        }
+
+        if (request.deliveryMode === 'enqueue_if_busy' && session.isBusy) {
+          if (overrideHasContent(override)) {
+            assertOverrideMountSupported(session.profileId ?? request.profileId);
+            if (!controller.hasFired(session.id)) {
+              throw new OrchestrationValidationError(
+                `sidera-l3-actor-mount plugin did not fire for L2 session ${session.id}; refusing to queue with unmounted L3 overrides`
+              );
+            }
           }
-          if (session.runtimeId !== targetRuntimeId) {
-            await session.switchRuntime(targetRuntimeId, {
-              ...(request.model !== undefined ? { model: request.model } : {}),
-              ...(request.effort !== undefined ? { effort: request.effort } : {})
-            });
-            needsFreshMount = true;
-          } else if (
-            (request.model !== undefined && request.model !== (session.state.model ?? undefined)) ||
-            (request.effort !== undefined && request.effort !== (session.state.effort ?? undefined))
-          ) {
-            await session.switchRuntime(targetRuntimeId, {
-              ...(request.model !== undefined ? { model: request.model } : {}),
-              ...(request.effort !== undefined ? { effort: request.effort } : {})
-            });
-          }
+          return await enqueueQueuedTurn(request, session);
+        }
+
+        if (
+          explicitSessionId !== undefined &&
+          path.resolve(session.state.cwd) !== resolvedCwd
+        ) {
+          await session.setCwd(resolvedCwd);
+          needsFreshMount = true;
+        }
+
+        if (request.profileId !== undefined && session.profileId !== request.profileId) {
+          await session.setProfile(request.profileId);
+          needsFreshMount = true;
+        }
+
+        if (
+          request.providerId !== undefined &&
+          (session.state.providerId ?? undefined) !== request.providerId
+        ) {
+          await session.updateSettings({ providerId: request.providerId });
+          needsFreshMount = true;
+        }
+
+        if (session.runtimeId !== targetRuntimeId) {
+          await session.switchRuntime(targetRuntimeId, {
+            ...(request.model !== undefined ? { model: request.model } : {}),
+            ...(request.effort !== undefined ? { effort: request.effort } : {})
+          });
+          needsFreshMount = true;
+        } else if (
+          (request.model !== undefined && request.model !== (session.state.model ?? undefined)) ||
+          (request.effort !== undefined && request.effort !== (session.state.effort ?? undefined))
+        ) {
+          await session.switchRuntime(targetRuntimeId, {
+            ...(request.model !== undefined ? { model: request.model } : {}),
+            ...(request.effort !== undefined ? { effort: request.effort } : {})
+          });
         }
 
         const sessionId = session.id;
         if (overrideHasContent(override)) {
-          assertMountPluginAvailable(session.profileId ?? request.profileId);
+          assertOverrideMountSupported(session.profileId ?? request.profileId);
         }
         const previousSignature = appliedOverrideSignatures.get(sessionId);
+        const mountedBefore = mountedSessions.has(sessionId);
         if (
-          mountedSessions.has(sessionId) &&
+          mountedBefore &&
           previousSignature !== undefined &&
           previousSignature !== signature
+        ) {
+          await session.setProfile(session.profileId ?? 'assistant');
+          needsFreshMount = true;
+        }
+        if (
+          !mountedBefore &&
+          overrideHasContent(override) &&
+          controller.hasFired(sessionId)
         ) {
           await session.setProfile(session.profileId ?? 'assistant');
           needsFreshMount = true;
@@ -261,9 +425,9 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
           needsFreshMount = true;
         }
         if (needsFreshMount) {
-          pluginFiredSessions.delete(sessionId);
+          controller.clearFired(sessionId);
         }
-        overrides.set(sessionId, override);
+        controller.setOverride(sessionId, override);
 
         const unsubscribe = request.onEvent
           ? session.events((event) => {
@@ -304,10 +468,23 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
         };
         request.signal?.addEventListener('abort', onSignalAbort, { once: true });
         try {
-          const turn = await session.send(request.prompt, {
-            ...(request.inputId !== undefined ? { inputId: request.inputId } : {})
-          });
-          if (overrideHasContent(override) && !pluginFiredSessions.has(sessionId)) {
+          let turn: Awaited<ReturnType<AgentSession['send']>>;
+          try {
+            turn = await session.send(request.prompt, {
+              ...(request.inputId !== undefined ? { inputId: request.inputId } : {})
+            });
+          } catch (err) {
+            if (request.deliveryMode === 'enqueue_if_busy' && isBusyError(err)) {
+              if (overrideHasContent(override) && !controller.hasFired(sessionId)) {
+                throw new OrchestrationValidationError(
+                  `sidera-l3-actor-mount plugin did not fire for L2 session ${sessionId}; refusing to queue with unmounted L3 overrides`
+                );
+              }
+              return await enqueueQueuedTurn(request, session);
+            }
+            throw err;
+          }
+          if (overrideHasContent(override) && !controller.hasFired(sessionId)) {
             throw new OrchestrationValidationError(
               `sidera-l3-actor-mount plugin did not fire for L2 session ${sessionId}; refusing to run with unmounted L3 overrides`
             );
@@ -325,7 +502,7 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
         } finally {
           request.signal?.removeEventListener('abort', onSignalAbort);
           unsubscribe();
-          overrides.delete(sessionId);
+          controller.deleteOverride(sessionId);
         }
       } catch (err) {
         if (err instanceof OrchestrationValidationError) throw err;
@@ -356,8 +533,11 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       sessions.delete(sessionKey);
       mountedSessions.delete(session.id);
       appliedOverrideSignatures.delete(session.id);
-      pluginFiredSessions.delete(session.id);
-      await session.dispose();
+      controller.clearFired(session.id);
+      if (ownedSessions.has(session.id)) {
+        ownedSessions.delete(session.id);
+        await session.dispose();
+      }
     },
 
     async dispose(): Promise<void> {
@@ -365,14 +545,18 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       sessions.clear();
       mountedSessions.clear();
       appliedOverrideSignatures.clear();
-      pluginFiredSessions.clear();
       for (const session of activeSessions) {
-        try {
-          await session.dispose();
-        } catch {
-          // Continue disposing remaining sessions.
+        controller.clearFired(session.id);
+        if (ownedSessions.has(session.id)) {
+          ownedSessions.delete(session.id);
+          try {
+            await session.dispose();
+          } catch {
+            // Continue disposing remaining sessions.
+          }
         }
       }
+      ownedSessions.clear();
       if (ownsWorkspace) {
         await workspace.dispose();
       }

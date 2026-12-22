@@ -10,7 +10,9 @@ import type {
   DecisionGate,
   DispatchLease,
   EnqueueWakeInput,
+  InspectWorkspacePatchOptions,
   MailMessage,
+  MergeWorkspaceBranchOptions,
   OpenGateInput,
   PostChannelInput,
   PutBlackboardInput,
@@ -30,15 +32,27 @@ import type {
   UpdateTaskPatch,
   WakeItem,
   WorkspaceDiffSummary,
-  WorkspaceLease
+  WorkspaceLease,
+  WorkspaceMergeResult,
+  WorkspacePatchSummary
 } from './types.js';
+
+export interface SetSeatHoldOptions {
+  readonly reason?: string | null;
+  /** Optional auto-release TTL in milliseconds. When elapsed, hold automatically clears and pending wakes run. */
+  readonly ttlMs?: number;
+}
 
 export interface SeatManager {
   registerSeat(input: RegisterSeatInput): Promise<SeatDefinition>;
   updateSeat(seatId: string, patch: UpdateSeatPatch): Promise<SeatDefinition>;
   getSeat(seatId: string): Promise<SeatDefinition | null>;
   listSeats(): Promise<readonly SeatDefinition[]>;
-  setHold(seatId: string, onHold: boolean): Promise<SeatDefinition>;
+  setHold(
+    seatId: string,
+    onHold: boolean,
+    options?: SetSeatHoldOptions
+  ): Promise<SeatDefinition>;
 }
 
 export interface MessagingBus {
@@ -99,6 +113,18 @@ export interface WorkspaceManager {
     options?: ReleaseWorkspaceOptions
   ): Promise<WorkspaceLease>;
   inspectWorkspaceDiff(leaseId: string): Promise<WorkspaceDiffSummary>;
+  reattachWorkspace(leaseId: string): Promise<{
+    readonly lease: WorkspaceLease;
+    readonly recreated: boolean;
+  }>;
+  inspectWorkspacePatch(
+    leaseId: string,
+    options?: InspectWorkspacePatchOptions
+  ): Promise<WorkspacePatchSummary>;
+  mergeWorkspaceBranch(
+    leaseId: string,
+    options?: MergeWorkspaceBranchOptions
+  ): Promise<WorkspaceMergeResult>;
   getWorkspaceLease(leaseId: string): Promise<WorkspaceLease | null>;
   listWorkspaceLeases(): Promise<readonly WorkspaceLease[]>;
 }

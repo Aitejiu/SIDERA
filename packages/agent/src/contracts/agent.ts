@@ -198,6 +198,7 @@ export interface AgentSession {
   readonly id: string;
   readonly runtimeId: RuntimeId;
   readonly profileId?: string;
+  readonly isBusy: boolean;
   readonly state: SessionState;
   send(input: AgentSendInput, options?: AgentSendOptions): Promise<TurnExecutionResult>;
   enqueue(input: AgentSendInput, options?: AgentSendOptions): Promise<QueuedAgentInput>;
