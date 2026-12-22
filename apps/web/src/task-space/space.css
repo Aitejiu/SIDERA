@@ -3,6 +3,7 @@
 .crumb .shareBtn{white-space:nowrap;flex:none}
 .projectNav{margin:2px 0 4px 14px;color:var(--sub);width:calc(100% - 14px);padding:6px var(--row-end) 6px 9px}
 .projectNav small,.cat{border-radius:5px;background:var(--hover);padding:1px 5px;font-size:11px}
+.cat:empty{display:none}
 .projectNav svg,.taskRow small svg{width:14px;height:14px}
 .projectNav[aria-pressed=true],.cat.feature,.running,.projectNav small:has(svg){background:var(--wash);color:var(--accent,#465bb3)}
 
@@ -76,6 +77,8 @@ main.space{flex:1;gap:0;background:var(--paper)}
 .focusTitleBtn{padding:0;min-height:24px;text-align:left}
 .focusTitleBtn:hover:not(:disabled){background:transparent;color:var(--accent)}
 .focusTask p,.turnText{white-space:pre-wrap;overflow-wrap:anywhere}
+.focusTask button.border{background:var(--panel);border-color:var(--warn-edge);color:var(--ink)}
+.focusTask button.border:hover:not(:disabled){background:var(--hover)}
 .attnCount{background:color-mix(in srgb,var(--warn-edge) 28%,var(--paper));color:var(--warn-ink);font-weight:600}
 .gateKindPill{padding:2px 7px;border-radius:5px;background:color-mix(in srgb,var(--warn-edge) 24%,var(--paper));color:var(--warn-ink);font-size:11px;font-weight:600;flex:none}
 .demandRefChip{background:var(--panel);border:1px solid var(--warn-edge);color:var(--ink);font-weight:550;max-width:200px}

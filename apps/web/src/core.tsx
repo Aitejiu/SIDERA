@@ -27,6 +27,8 @@ export const base = (s = '') => s.split('/').pop() || s,
     month: 'numeric',
     day: 'numeric'
   });
+export const canonWorkspacePath = (raw = '') =>
+  raw.replace(/\/+$/, '').replace(/^\/private\/(var|tmp)(\/|$)/, '/$1$2');
 export const matches = (q: string, ...s: any[]) => s.join(' ').toLowerCase().includes(q.trim().toLowerCase());
 export const active = (x: Row) => !x.archived;
 export const by = (xs: Row[], k: string, v: any) => xs.find(x => x[k] === v);

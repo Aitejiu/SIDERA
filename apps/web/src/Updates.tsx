@@ -210,7 +210,7 @@ export function useUpdates(rt:Row[]){
    detail:x.displayCommand&&<pre>{x.displayCommand}</pre>}))void submit([x.runtimeId],true,refresh,go)
  }
  return {item,count,failed,update,errors,busy,jobs,offline,
-  button:<button disabled={checking||offline} onClick={()=>{if(!offline)void readUpdates(true)}}><RefreshCw className={checking?'spin':''}/>{checking?'检查中…':offline?'离线快照只读':'检查更新'}</button>,
+  button:<button type="button" className="border" disabled={checking||offline} onClick={()=>{if(!offline)void readUpdates(true)}}><RefreshCw className={checking?'spin':''}/>{checking?'检查中…':offline?'离线快照只读':'检查更新'}</button>,
   batch:<button className="primary" disabled={!count||failed||offline} onClick={batch}><ArrowUp/>全部更新 ({count})</button>}
 }
 const strip=s=>s.replace(/\x1b\[[\d;?]*[ -/]*[@-~]/g,'').replace(/\x1b\][^\x07]*\x07/g,'')

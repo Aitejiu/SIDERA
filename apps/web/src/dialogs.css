@@ -65,7 +65,7 @@
 .popup .preferences{gap:7px}
 .preferences b{font-size:12px;color:var(--sub)}
 .preferences .seg+b{margin-top:6px}
-.preferences .seg button{flex:1;justify-content:center}
+.preferences .seg button{flex:1;justify-content:center;min-height:32px}
 .usagePop{padding:9px;display:grid;gap:8px}
 .usagePop progress{width:100%;height:6px;accent-color:var(--accent,#465bb3)}
 .usagePop button,.avatarGrid button:last-child{margin-top:5px;justify-content:center;border-top:1px solid var(--edge);border-top-left-radius:0;border-top-right-radius:0;padding-top:10px}
@@ -94,6 +94,7 @@
  .choiceList .choiceRow{padding:9px;gap:7px}
  .commandSearch{padding-inline:11px}
  .footLeft:has(small){flex:1}
+ .preferences .seg button{min-height:40px}
 }
 @media(max-width:560px){
  .modal .twocol{grid-template-columns:1fr}

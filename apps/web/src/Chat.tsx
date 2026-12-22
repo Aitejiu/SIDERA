@@ -8,7 +8,7 @@ import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRe
 import {ProjectNav,TaskSpace} from './task-space/TaskSpace'
 import {ShareTrigger,openShare} from './task-space/Sharing'
 import { Directory } from './Directory';
-import { ctx,id,api,apiUrl,useGet,notice, useApp, by, base, date, run, saved, Modal, SearchBox, Icon, Pop, Menu, Avatar, matches, Field, Empty } from './core';
+import { ctx,id,api,apiUrl,useGet,notice, useApp, by, base, date, run, saved, Modal, SearchBox, Icon, Pop, Menu, Avatar, matches, Field, Empty, canonWorkspacePath } from './core';
 import { Composer } from './Composer';
 import { Drawer } from './Drawer';
 import {Trace} from './Trace'
@@ -676,9 +676,16 @@ function Side(){
    })}
    </Group>)})
   const coveredPaths=new Set<string>()
-  for(const c of all)coveredPaths.add(topics(app,c).path)
+  for(const c of all){
+   const p=canonWorkspacePath(topics(app,c).path)
+   if(p)coveredPaths.add(p)
+   if(c?.directory)coveredPaths.add(canonWorkspacePath(c.directory))
+  }
   const extraEntries=!arch?extraProjects
-   .filter(p=>!coveredPaths.has(p.projectKey)&&(!quickChatFilter||Number(p.needsMeCount||0)>0))
+   .filter(p=>{
+    const dir=p.directory?canonWorkspacePath(p.directory):''
+    return !coveredPaths.has(canonWorkspacePath(p.projectKey))&&(!dir||!coveredPaths.has(dir))&&(!quickChatFilter||Number(p.needsMeCount||0)>0)
+   })
    .map(p=>{
     const projectPath=p.directory||p.projectKey
     const mainFoldKey='main:'+JSON.stringify([projectPath,p.displayName])

@@ -101,7 +101,7 @@ function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
  ])
  const long=question.length>180||question.split('\n').length>4
  return <article>
- <div className="bubble" tabIndex={0} {...menu(plain)} style={wakeup?{background:'none',padding:0,width:'min(480px, 92%)'}:undefined}>
+ <div className="bubble" tabIndex={0} {...menu(plain)}>
  {wakeup&&<DispatchWakeupCard wakeup={wakeup}/>}
  {card&&<ShareCard card={card}/>}
  {question&&<div className={'ask '+(full||!long?'unfold':'')}><Rich text={question.replace(/(^|\s)@([\w./-]+\.\w+(?::\d+(?:-\d+)?)?)/g,'$1\x60@$2\x60')} preview={preview}/></div>}
@@ -109,7 +109,7 @@ function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
  <div className="line askTools"><small>{clock(x.createdAt)}</small><Clip text={plain}/><Icon label="复用提问" i={Pencil} doIt={()=>{stage(c.chatId,card?.envelope);write(question);focus()}}/></div>
  </div>
  <div tabIndex={0} {...menu(reply)}>
- <div className="line author"><Avatar role={role}/><b>{role?.name||'智能体'}</b><small className="cut">{model?.modelId}</small><small>{clock(x.updatedAt)}</small></div>
+ <div className="line author"><Avatar role={role}/><b>{role?.name||'智能体'}</b>{model?.modelId&&<small className="cut authorModel">{model.modelId}</small>}<small className="authorTime">{clock(x.updatedAt)}</small></div>
  <Steps live={!settled&&!reply} preview={preview} show={()=>trace(x.executionId)} records={records} change={change} diff={file=>diff(x.executionId,file)}/>
  {reply?<Rich text={reply} preview={preview}/>:failed&&<div role="alert" className="turnFailure line"><AlertCircle/>{failure(term?.reasonCode||x.reasonCode)}</div>}
  {settled&&<div className="line meta">{reply&&<Clip text={reply} />}<Icon label="重试本轮" i={RotateCcw} doIt={() => run(async () => {

@@ -1027,7 +1027,7 @@ export function Composer({
     return () => document.removeEventListener('pointerdown', hide);
   }, []);
   useEffect(()=>{document.querySelector<HTMLElement>('.suggest [aria-selected=true]')?.scrollIntoView({block:'nearest'})},[index])
-  const directoryButton = <button onClick={editDir}><FolderOpen/>{base(dir)||'选择工作目录'}{currentBranch&&<><GitBranch/>{currentBranch}</>}<ChevronDown/></button>;
+  const directoryButton = <button className="welcomeDirBtn" onClick={editDir}><FolderOpen/>{base(dir)||'选择工作目录'}{currentBranch&&<><GitBranch/>{currentBranch}</>}<ChevronDown/></button>;
   return <div className={'foot ' + (k ? '' : 'new scroll')}>
 
  {!k&&<div className="welcome"><Orbit/><h1>从哪里开始？</h1>

@@ -302,10 +302,10 @@ function Library({skill}){
  {skill&&<button type="button" className="border" onClick={openScanSkills}><Scan/>从本机导入</button>}
  {skill&&skillUpdates.button}
  {skill&&skillUpdates.batch}
- {!item.archived&&(skill?<button type="button" className="primary" onClick={()=>assign([item])}><UsersRound/>分配给智能体</button>:<button type="button" className="primary" onClick={()=>fresh(item.roleId)}><MessageSquare/>开始对话</button>)}
  {!item.archived
   ?<button type="button" className="border" onClick={()=>run(()=>archive(item))}><Archive/>归档</button>
   :<><button type="button" className="border" onClick={()=>run(()=>unarchive(item))}><ArchiveRestore/>恢复</button><button type="button" className="border" onClick={()=>run(()=>removeForever(item))}><Trash2/>永久删除</button></>}
+ {!item.archived&&(skill?<button type="button" className="primary" onClick={()=>assign([item])}><UsersRound/>分配给智能体</button>:<button type="button" className="primary" onClick={()=>fresh(item.roleId)}><MessageSquare/>开始对话</button>)}
 
  </Head>
  {skill&&skillUpdates.errors.batch&&<p role="alert" className="minus skillBatchError">{skillUpdates.errors.batch}</p>}
@@ -487,9 +487,9 @@ export function Editor({
             credentialIds: v ? [v] : [],
             authSource: v ? 'workbench_credential' : 'native_current'
           })} /></label>
- <label className="line choiceRow" style={{border:'1px solid var(--edge)',borderRadius:8,padding:'10px 12px',cursor:item?.archived?'not-allowed':'pointer',color:'var(--ink)',alignItems:'flex-start',gap:10,opacity:item?.archived?.65:1}}>
-   <input type="checkbox" style={{marginTop:2,flex:'none'}} checked={!!x.studioAuthority} disabled={item?.archived} onChange={e=>patch({studioAuthority:e.target.checked})}/>
-   <span className="grow"><b style={{display:'block',fontSize:13,fontWeight:550}}>允许管理工作台与编排角色（Manager 全权限）</b><small style={{display:'block',color:'var(--sub)',marginTop:2}}>开启后，该智能体可在顶级会话中通过 CLI 创建、更新或归档角色，并挂载技能与 MCP（受 plan 只读与子任务深度限制保护）。</small></span>
+ <label className="line authorityChoice">
+   <input type="checkbox" checked={!!x.studioAuthority} disabled={item?.archived} onChange={e=>patch({studioAuthority:e.target.checked})}/>
+   <span className="grow"><b>允许管理工作台与编排角色（Manager 全权限）</b><small>开启后，该智能体可在顶级会话中通过 CLI 创建、更新或归档角色，并挂载技能与 MCP（受 plan 只读与子任务深度限制保护）。</small></span>
  </label>
  </>}
  {tab === 1 && <><div className="line"><Tabs items={['编辑', '预览']} value={prev} on={V} /><button onClick={() => patch({
@@ -498,11 +498,11 @@ export function Editor({
         multi: true,
         rows: 12
       })}</>}
- {tab >= 2 && <><div className="line wrap"><SearchBox q={q} set={Q} hint={'搜索'+(tab===2?'技能':'MCP 服务')}/><Tabs items={['全部', '已启用']} value={attached} on={A} /></div><small style={{color:'var(--sub)'}}>按需隔离挂载：智能体运行时仅可见已启用项</small>{choices.map(o => {
+ {tab >= 2 && <><div className="line wrap"><SearchBox q={q} set={Q} hint={'搜索'+(tab===2?'技能':'MCP 服务')}/><Tabs items={['全部', '已启用']} value={attached} on={A} /></div><small className="resourceIsoHint">按需隔离挂载：智能体运行时仅可见已启用项</small>{choices.map(o => {
         const mounted = by(x.resources, 'resourceId', o.resourceId);
-        return <div className="line" key={o.resourceId} style={{gap:6}}><button type="button" className="grow choiceRow" aria-pressed={!!mounted} disabled={item?.archived} onClick={() => patch({
+        return <div className="line resourceMountRow" key={o.resourceId}><button type="button" className="grow resourceMountBtn" aria-pressed={!!mounted} disabled={item?.archived} onClick={() => patch({
           resources: mounted ? x.resources.filter(r => r !== mounted) : [...x.resources, trim(o, 'resourceId revision')]
-        })} style={{justifyContent:'flex-start',textAlign:'left',border:'1px solid '+(mounted?'var(--accent)':'var(--edge)'),background:mounted?'var(--wash)':'var(--panel)',borderRadius:7,padding:'8px 10px'}}>{mounted && <Check style={{flex:'none',color:'var(--accent)'}}/>}<span className="grow cut"><b style={{display:'block',fontSize:13,fontWeight:550}}>{o.name}</b>{o.description&&<small className="cut" style={{display:'block',color:'var(--sub)'}}>{o.description}</small>}</span><small style={{flex:'none',color:mounted?'var(--accent)':'var(--sub)'}}>{mounted?'已启用':'未启用'}</small></button>{item&&<button type="button" title={'查看 '+o.name} aria-label={'查看 '+o.name} onClick={() => go(tab === 2 ? 'skills/' + o.resourceId : 'connections')}><ChevronRight /></button>}</div>;
+        })}>{mounted && <Check className="resourceMountCheck"/>}<span className="grow cut"><b>{o.name}</b>{o.description&&<small className="cut">{o.description}</small>}</span><small className="resourceMountState">{mounted?'已启用':'未启用'}</small></button>{item&&<button type="button" className="resourceJumpBtn" title={'查看 '+o.name} aria-label={'查看 '+o.name} onClick={() => go(tab === 2 ? 'skills/' + o.resourceId : 'connections')}><ChevronRight /></button>}</div>;
       })}{!choices.length&&<Empty>{attached?'暂未启用任何'+(tab===2?'技能':'MCP 服务'):'暂无匹配的'+(tab===2?'技能':'MCP 服务')}</Empty>}<div className="line wrap"><button type="button" onClick={() => go(tab === 2 ? 'skills' : 'connections')}>管理{tab === 2 ? '技能' : 'MCP 服务'}<ChevronRight /></button>{tab === 2 && !item?.archived && <button type="button" className="border" onClick={() => setScanOpen(true)}><Scan />从本机导入技能</button>}</div></>}
  <footer className={item?"line wrap":"modalFoot"}><div className="grow" />{!item && <button onClick={close}>取消</button>}<Save disabled={!x.name?.trim()||!runtime||item?.archived} on={() => save()}>{item ? '保存修改' : x.model?'创建':'保存草稿'}</Save>{!item && <Save disabled={!x.name?.trim()||!runtime||!x.model} on={() => save(true)}>创建并开始对话</Save>}</footer></>;
   return <>{item?<div className="roleGrid"><div className="form editor">{form}</div>

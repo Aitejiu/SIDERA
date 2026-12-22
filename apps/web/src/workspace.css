@@ -76,9 +76,26 @@
 .bubble .readMore{min-height:20px;padding:0;margin-top:5px;font-size:12px;color:var(--sub)}
 .askTools{position:absolute;top:100%;right:0;gap:3px;opacity:0;transition:opacity .16s;color:var(--sub)}
 .bubble:is(:hover,:focus-within) .askTools{opacity:1}
+.bubble:has(.dispatchWakeupCard){background:none;padding:0;width:min(480px,92%)}
+.dispatchWakeupCard{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;width:100%;max-width:100%;border:1px solid var(--edge);border-radius:8px;background:var(--panel);padding:12px 14px;text-align:left;color:var(--ink)}
+.wakeupHead{gap:8px;align-items:center}
+.wakeupHead>svg{width:15px;height:15px;color:var(--accent);flex:none}
+.wakeupHead b{font-size:13px;font-weight:600}
+.wakeupItem{display:grid;gap:6px;padding-top:9px;border-top:1px solid var(--edge);min-width:0}
+.wakeupItemHead{gap:6px;align-items:center}
+.wakeupItemHead b{font-size:13px;font-weight:600;color:var(--ink)}
+.wakeupBranchChip{max-width:180px}
+.wakeupDetail{font-size:12px;line-height:1.55;color:var(--sub);white-space:pre-wrap;overflow-wrap:anywhere}
+.wakeupDetail.isEscalated{color:var(--bad)}
+.wakeupFoot{gap:8px}
+.wakeupToggleBtn{font-size:11px;padding:2px 6px;color:var(--sub)}
+.wakeupToggleBtn svg{width:12px;height:12px;transition:transform .14s}
+.wakeupToggleBtn[aria-expanded="true"] svg{transform:rotate(180deg)}
+.wakeupOpenBtn{font-size:12px;padding:3px 8px;color:var(--accent)}
+.wakeupOpenBtn svg{width:13px;height:13px}
 .workspace .author{margin:4px 0 10px;gap:9px}
-.workspace .author small:first-of-type{font-size:11px;color:var(--sub);background:var(--soft);border-radius:5px;padding:2px 6px}
-.workspace .author small:last-child{color:var(--quiet)}
+.workspace .author .authorModel{font-size:11px;color:var(--sub);background:var(--soft);border-radius:5px;padding:2px 6px}
+.workspace .author .authorTime{color:var(--quiet)}
 .workspace .author .avatar{border-radius:50%;width:26px;height:26px}
 .workspace .rich{font-size:15px;line-height:1.82}
 .workspace .rich p+p{margin-top:12px}
@@ -93,6 +110,8 @@
 .snippet,.output{border-radius:8px;background:var(--soft);padding:5px 11px}
 .snippet>.line,.output>.line{font-size:12px;color:var(--sub)}
 .snippet pre,.output pre{padding:4px 0;white-space:pre;overflow:auto}
+.workspace .snippet > .line{padding:3px 2px 5px;border-bottom:1px solid var(--edge);margin-bottom:4px}
+.workspace .snippet > .line > code{background:none;padding:0;font-size:11px;font-weight:550;color:var(--sub);text-transform:lowercase}
 .workspace .rich table{overflow-x:auto;width:fit-content;max-width:100%}
 .workspace .rich th{background:var(--soft)}
 .process{margin:0 0 14px}
@@ -148,6 +167,7 @@
 .welcome>svg{width:36px;height:36px;margin-bottom:14px;stroke-width:1.5}
 .welcome h1{font-size:26px;font-weight:560;margin:0 0 10px}
 .welcome button{color:var(--sub)}
+.welcome .welcomeDirBtn{min-height:34px;padding:4px 11px;border-radius:9px;border:1px solid var(--edge);background:var(--panel);color:var(--text);font-size:13px;font-weight:500}
 .workspace .new .compose textarea{min-height:96px}
 .ideas{margin:19px auto;display:flex;gap:9px;justify-content:center;flex-wrap:wrap}
 .ideas button{font-size:12px;color:var(--sub);padding:8px 12px;border:1px solid var(--edge);border-radius:18px}
@@ -163,6 +183,7 @@
 .workspace .drawer .mono i{user-select:none;flex:none;margin-right:5px}
 .workspace .drawer .pair>div{line-height:1.8}
 .workspace .drawer .tree svg{color:var(--quiet)}
+.heavyEntry{opacity:.62}
 .peerRecallHint{background:var(--soft);border:1px solid var(--edge);border-radius:8px;padding:8px 11px;font-size:12px;line-height:1.55;color:var(--sub)}
 .choiceList .peerRecallRow{cursor:default;gap:8px}
 .peerPick{cursor:pointer;min-width:0;gap:10px}
@@ -212,6 +233,11 @@
  .workspace .crumb{margin:env(safe-area-inset-top) 0 0 48px;padding-left:0}
  .workspace .crumb>.icon{display:none}
  .workspace .groupHead>.icon{opacity:1}
+ .welcome .welcomeDirBtn{min-height:44px}
+}
+@container(max-width:880px){
+ .crumb .traceToggle span,.crumb .shareBtn span{display:none}
+ .crumb .project,.crumb .gitTag{max-width:16%}
 }
 @container(max-width:710px){
  .workspace .toolbar .roleName{display:none}
@@ -238,11 +264,12 @@
  .workspace .toolbar .composeTools .anchor{max-width:none}
  .workspace .toolbar .composeTools .roleName{display:block;max-width:110px}
  .workspace .toolbar .composeSettings>.anchor{max-width:none;flex:none}
- .workspace .toolbar .composeSettings>.anchor:has([aria-label="选择模型"]){max-width:43%;flex:0 1 auto}
+ .workspace .toolbar .composeSettings>.anchor:has([aria-label="选择模型"]){max-width:32%;flex:0 1 auto}
  .workspace .toolbar .composeSettings:has(.autonomyPick){flex-wrap:wrap;row-gap:4px}
- .workspace .toolbar .composeSettings>.anchor:has(.autonomyPick){max-width:100%;flex:1 1 auto;min-width:0}
+ .workspace .toolbar .composeSettings>.anchor:has(.autonomyPick){max-width:36%;flex:0 1 auto;min-width:0}
  .workspace .toolbar .autonomyPick{min-height:36px;padding:4px 10px}
- .workspace .author small:last-child{display:none}
+ .workspace .toolbar [aria-label="选择模型"],.workspace .toolbar [aria-label="权限模式"]{border-radius:999px;padding:3px 8px}
+ .workspace .author .authorTime{display:none}
  .workspace .dock progress{display:none}
  .workspace .compose textarea{min-height:48px;font-size:16px;padding-top:7px}
  .workspace .history>summary span:nth-child(4){display:none}
@@ -271,6 +298,7 @@
  .peerOneBtn{min-height:36px;padding:4px 10px}
  .modelScopeHead{flex-wrap:wrap;row-gap:6px}
  .modelResetBtn{min-height:36px;padding:4px 10px}
+ .workspace .bubble:has(.dispatchWakeupCard){width:92%}
 }
 @media(prefers-reduced-motion:reduce){.workspace *{animation:none!important;transition:none!important}}
 
@@ -412,4 +440,4 @@ button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:
 .bannerBtn.primaryAction:hover:not(:disabled){filter:brightness(.94)}
 .bannerBtn.stopNow,.bannerBtn.stopNow:hover:not(:disabled){border-color:color-mix(in srgb,var(--bad) 36%,var(--edge));color:var(--bad)}
 .bannerBtn:disabled{opacity:.55;cursor:not-allowed}
-@media(prefers-reduced-motion:reduce){.phase i,.stepSpin,.runBanner .pulse{animation:none}.inboxFlushBtn,.modelResetBtn{transition:none}}
+@media(prefers-reduced-motion:reduce){.phase i,.stepSpin,.runBanner .pulse{animation:none}.inboxFlushBtn,.modelResetBtn{transition:none}.wakeupToggleBtn svg{transition:none}}

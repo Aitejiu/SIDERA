@@ -668,6 +668,8 @@ export function PeerMachineModal({
             const dropActive = dropTargetId === machine.machineId;
             const showScopeSwitch =
               !isActiveScope && (isSelf || machine.online || machine.hasSnapshot);
+            const canDisconnect = isSelf && canDisconnectCurrentLink(fed?.status);
+            const hasActions = onlineRemote || !isSelf || showScopeSwitch || canDisconnect;
             const scopeSwitchLabel = isSelf
               ? '切回本机'
               : machine.online
@@ -768,149 +770,111 @@ export function PeerMachineModal({
                   </div>
                 </div>
 
-                {onlineRemote && (
+                {hasActions && (
                   <div className="line wrap peerMachineActions">
-                    <button
-                      type="button"
-                      className="primary peerSendFileBtn"
-                      onClick={() => fileInputs.current[machine.machineId]?.click()}
-                    >
-                      <Upload aria-hidden="true" />
-                      发送文件
-                    </button>
-                    <input
-                      ref={(el) => {
-                        fileInputs.current[machine.machineId] = el;
-                      }}
-                      className="peerFileInput"
-                      type="file"
-                      multiple
-                      aria-label={`空投文件到 ${label}`}
-                      onChange={(event) => {
-                        const input = event.currentTarget;
-                        const files = Array.from(input.files || []);
-                        input.value = '';
-                        if (files.length > 0) void airdropFiles(machine, files);
-                      }}
-                    />
-                    {confirmRemoveId === machine.machineId ? (
-                      <div
-                        className="peerInlineConfirm line wrap"
-                        role="region"
-                        aria-label={`确认移除 ${label}`}
-                      >
-                        <span className="grow">确认移除「{label}」？</span>
-                        <button
-                          type="button"
-                          className="peerConfirmDanger"
-                          disabled={removingId === machine.machineId}
-                          onClick={() => void removeMachine(machine)}
-                        >
-                          确认移除
-                        </button>
-                        <button type="button" onClick={() => setConfirmRemoveId('')}>
-                          取消
-                        </button>
-                      </div>
-                    ) : (
+                    {showScopeSwitch && (
                       <button
                         type="button"
-                        className="peerDangerBtn"
+                        className="primary peerScopeSwitchBtn"
                         onClick={() => {
-                          setConfirmRemoveId(machine.machineId);
-                          setError('');
+                          fed?.selectMachine(isSelf ? null : machine.machineId);
+                          close();
                         }}
                       >
-                        移除
+                        {scopeSwitchLabel}
                       </button>
                     )}
-                  </div>
-                )}
-
-                {!onlineRemote && !isSelf && (
-                  <div className="line wrap peerMachineActions">
-                    {confirmRemoveId === machine.machineId ? (
-                      <div
-                        className="peerInlineConfirm line wrap"
-                        role="region"
-                        aria-label={`确认移除 ${label}`}
-                      >
-                        <span className="grow">确认移除「{label}」？</span>
+                    {onlineRemote && (
+                      <>
                         <button
                           type="button"
-                          className="peerConfirmDanger"
-                          disabled={removingId === machine.machineId}
-                          onClick={() => void removeMachine(machine)}
+                          className={`${showScopeSwitch ? 'peerSmallBtn' : 'primary'} peerSendFileBtn`}
+                          onClick={() => fileInputs.current[machine.machineId]?.click()}
                         >
-                          确认移除
+                          <Upload aria-hidden="true" />
+                          发送文件
                         </button>
-                        <button type="button" onClick={() => setConfirmRemoveId('')}>
-                          取消
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="peerDangerBtn"
-                        onClick={() => {
-                          setConfirmRemoveId(machine.machineId);
-                          setError('');
-                        }}
-                      >
-                        移除
-                      </button>
+                        <input
+                          ref={(el) => {
+                            fileInputs.current[machine.machineId] = el;
+                          }}
+                          className="peerFileInput"
+                          type="file"
+                          multiple
+                          aria-label={`空投文件到 ${label}`}
+                          onChange={(event) => {
+                            const input = event.currentTarget;
+                            const files = Array.from(input.files || []);
+                            input.value = '';
+                            if (files.length > 0) void airdropFiles(machine, files);
+                          }}
+                        />
+                      </>
                     )}
-                  </div>
-                )}
-
-                {showScopeSwitch && (
-                  <div className="line wrap peerMachineActions peerScopeActions">
-                    <button
-                      type="button"
-                      className="primary peerScopeSwitchBtn"
-                      onClick={() => {
-                        fed?.selectMachine(isSelf ? null : machine.machineId);
-                        close();
-                      }}
-                    >
-                      {scopeSwitchLabel}
-                    </button>
-                  </div>
-                )}
-
-                {isSelf && canDisconnectCurrentLink(fed?.status) && (
-                  <div className="line wrap peerMachineActions">
-                    {confirmRemoveId === machine.machineId ? (
-                      <div
-                        className="peerInlineConfirm line wrap"
-                        role="region"
-                        aria-label="确认断开互联"
-                      >
-                        <span className="grow">确认断开当前互联？</span>
+                    {!isSelf &&
+                      (confirmRemoveId === machine.machineId ? (
+                        <div
+                          className="peerInlineConfirm line wrap"
+                          role="region"
+                          aria-label={`确认移除 ${label}`}
+                        >
+                          <span className="grow">确认移除「{label}」？</span>
+                          <button
+                            type="button"
+                            className="peerConfirmDanger"
+                            disabled={removingId === machine.machineId}
+                            onClick={() => void removeMachine(machine)}
+                          >
+                            确认移除
+                          </button>
+                          <button type="button" onClick={() => setConfirmRemoveId('')}>
+                            取消
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
-                          className="peerConfirmDanger"
-                          disabled={removingId === selfId}
-                          onClick={() => void disconnectSelf()}
+                          className="peerDangerBtn"
+                          onClick={() => {
+                            setConfirmRemoveId(machine.machineId);
+                            setError('');
+                          }}
                         >
-                          确认断开
+                          移除
                         </button>
-                        <button type="button" onClick={() => setConfirmRemoveId('')}>
-                          取消
+                      ))}
+                    {canDisconnect &&
+                      (confirmRemoveId === machine.machineId ? (
+                        <div
+                          className="peerInlineConfirm line wrap"
+                          role="region"
+                          aria-label="确认断开互联"
+                        >
+                          <span className="grow">确认断开当前互联？</span>
+                          <button
+                            type="button"
+                            className="peerConfirmDanger"
+                            disabled={removingId === selfId}
+                            onClick={() => void disconnectSelf()}
+                          >
+                            确认断开
+                          </button>
+                          <button type="button" onClick={() => setConfirmRemoveId('')}>
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="peerDangerGhost"
+                          onClick={() => {
+                            setConfirmRemoveId(machine.machineId);
+                            setError('');
+                          }}
+                        >
+                          断开互联
                         </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="peerDangerGhost"
-                        onClick={() => {
-                          setConfirmRemoveId(machine.machineId);
-                          setError('');
-                        }}
-                      >
-                        断开互联
-                      </button>
-                    )}
+                      ))}
                   </div>
                 )}
               </li>

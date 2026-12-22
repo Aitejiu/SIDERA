@@ -2,6 +2,8 @@ import {useState} from 'react'
 import {api,base,by,date,notice,useApp} from '../core'
 
 export const categories={feature:'功能',maintenance:'维护',bugfix:'缺陷',research:'调研'}
+const extraCategoryLabels:Record<string,string>={ui:'界面',ux:'体验',docs:'文档',refactor:'重构',test:'测试',chore:'工程'}
+export const categoryLabel=(cat?:string|null):string=>cat?(categories[cat as keyof typeof categories]||extraCategoryLabels[cat]||cat):''
 export const states={backlog:'待规划',in_progress:'推进中',done:'已完成',needs_me:'需要我处理'}
 export const reasons={question:'待答复',review:'待验收',blocked:'遇到阻塞',manual:'待处理'}
 export const branchPolicies={

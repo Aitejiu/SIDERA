@@ -319,6 +319,17 @@
 
 .peerMachineActions {
   gap: 8px;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.peerMachineActions .peerDangerBtn,
+.peerMachineActions .peerDangerGhost {
+  margin-left: auto;
+}
+
+.peerMachineActions .peerInlineConfirm {
+  flex: 1 1 100%;
 }
 
 .peerSmallBtn,
@@ -906,6 +917,13 @@
   .peerMachineActions > button {
     flex: 1 1 auto;
     justify-content: center;
+    margin-left: 0;
+  }
+
+  .peerMachineActions > .peerDangerBtn,
+  .peerMachineActions > .peerDangerGhost {
+    flex: 0 0 auto;
+    margin-left: 0;
   }
 
   .peerCodeForm {

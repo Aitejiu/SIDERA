@@ -129,7 +129,7 @@ export function Drawer({
         run(refresh);
       }} /><Icon label={full?'退出全屏':'全屏'} i={full?Minimize2:Maximize2} doIt={()=>setFull(!full)}/><Icon label="收起工作区" i={X} doIt={() => open(null)} /></header>
 
- {tab === 0 && !file && <><div className="peerTreeTools"><SearchBox q={q} set={Q} hint="搜索工作区文件" /><WorkspaceDirectoryUpload chatId={k} targetSubdir={folders.length ? folders[folders.length - 1] : ''} onUploaded={() => { T(tick + 1); run(refresh); }} /></div><div className="scroll tree">{tree.filter(x => matches(q, x.path)).map(x => <button key={x.path} {...fileMenu(x.path,x.kind==='directory')} style={{
+ {tab === 0 && !file && <><div className="peerTreeTools"><SearchBox q={q} set={Q} hint="搜索工作区文件" /><WorkspaceDirectoryUpload chatId={k} targetSubdir={folders.length ? folders[folders.length - 1] : ''} onUploaded={() => { T(tick + 1); run(refresh); }} /></div><div className="scroll tree">{tree.filter(x => matches(q, x.path) && (q.trim().includes('.git') || (x.path !== '.git' && !x.path.startsWith('.git/')))).map(x => <button key={x.path} className={x.ignoredOrHeavy ? 'heavyEntry' : ''} {...fileMenu(x.path,x.kind==='directory')} style={{
           paddingLeft: q ? 12 : 14 * x.path.split('/').length
         }} onClick={() => x.kind === 'directory' ? D(folders.includes(x.path) ? folders.filter(v => v !== x.path && !v.startsWith(x.path + '/')) : [...folders, x.path]) : preview(x.path)}>{x.kind === 'directory' ? <Folder /> : <FileCode />}<span className="grow cut">{q ? x.path : x.name}</span><small>{x.sizeBytes != null ? x.sizeBytes + ' B' : ''}</small></button>)}</div></>}
  {tab === 0 && file && <><div className="line strip"><Icon i={ArrowLeft} label="返回文件树" doIt={() => open({

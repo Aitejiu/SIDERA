@@ -271,6 +271,7 @@ export function App() {
   });
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#16171b' : '#fdfcfb');
   }, [dark]);
   if (remote.claiming || (remote.ready && remote.status && !remote.status.authenticated)) {
     return <><RemotePairingGate status={remote.status} claiming={remote.claiming} initialError={remote.claimError} onClaim={remote.claimWithCode}/>{toast && <div role="status" className="toast">{toast}</div>}</>;
@@ -281,12 +282,16 @@ export function App() {
     }
     return (
       <ctx.Provider value={{ federation, pop, close: () => pop(null), refresh, mob, remote: remote.status, remoteAccess: remote }}>
-        <div className="empty">
-          <p>{error}</p>
-          <div className="line wrap" style={{ justifyContent: 'center', marginTop: 12 }}>
-            <button type="button" className="primary" onClick={() => { err(''); refresh().catch(e => { if (e?.code !== 'remote_auth_required') err(e.message); }); }}>重试连接</button>
-            {federation.isRemoteMachine && <button type="button" className="border" onClick={() => federation.selectMachine(null)}>切回本机</button>}
-            {federation.supported && <button type="button" className="border" onClick={() => federation.openModal(0)}>机器管理</button>}
+        <div className="empty recoveryScreen">
+          <div className="recoveryCard">
+            <Server aria-hidden="true" />
+            <b>{federation.isRemoteMachine ? `无法连接「${federation.activeMachine?.label || '远程机器'}」` : '工作台连接失败'}</b>
+            <p>{error}</p>
+            <div className="line wrap recoveryCardActions">
+              <button type="button" className="primary" onClick={() => { err(''); refresh().catch(e => { if (e?.code !== 'remote_auth_required') err(e.message); }); }}>重试连接</button>
+              {federation.isRemoteMachine && <button type="button" className="border" onClick={() => federation.selectMachine(null)}>切回本机</button>}
+              {federation.supported && <button type="button" className="border" onClick={() => federation.openModal(0)}>机器管理</button>}
+            </div>
           </div>
         </div>
         <ContextHost/><ConfirmHost/>{popup === 'cmd' ? null : popup}

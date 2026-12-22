@@ -3,7 +3,7 @@ import {Activity,AlertCircle,Archive,ArrowRight,CheckCircle2,Circle,CircleDashed
 import {askConfirm,Avatar,api,base,by,clock,date,Empty,Field,Icon,id,Modal,ModalFoot,notice,Pick,run,Tabs,useApp,useGet} from '../core'
 import {contextMenu,copyText} from '../ContextMenu'
 import {Rich} from '../Stream'
-import {Action,categories,chatOptions,findWorkstreamForTask,isRoleAllowedInPool,options,poolRoleOptions,pulseLabel,reasons,rootOf,states,verificationStatuses} from './shared'
+import {Action,categories,categoryLabel,chatOptions,findWorkstreamForTask,isRoleAllowedInPool,options,poolRoleOptions,pulseLabel,reasons,rootOf,states,verificationStatuses} from './shared'
 import {Packets} from './Sharing'
 
 export const tasksPath='task-space/tasks'
@@ -52,9 +52,9 @@ export function FocusTask({t,open,demand,onOpenDemand}:any){
  {q?.options?.length>0&&<div className="line wrap">{q.options.map((x:string)=><button type="button" key={x} aria-pressed={note===x} onClick={()=>N(x)}>{x}</button>)}</div>}
  <Field label="" placeholder={q?'回复提问…':'处理意见…'} value={note} on={N}/>
  <div className="line wrap">
- <Action submit={()=>handoff(t,'human_takeover',note)}>我来接管</Action><span className="grow"/>
+ <Action className="border compactBtn" submit={()=>handoff(t,'human_takeover',note)}>我来接管</Action><span className="grow"/>
  {q?<Action className="primary" disabled={!note.trim()} submit={()=>handoff(t,'human_reply',note,{dispatchId:q.dispatchId,questionId:q.questionId})}>回复并继续</Action>:<>
- {rework&&<Action submit={()=>handoff(t,'review_verdict',note,{verdict:'rework'})}>{t.pulse?.runState==='paused_error'?'唤醒重试':'退回修改'}</Action>}
+ {rework&&<Action className="border compactBtn" submit={()=>handoff(t,'review_verdict',note,{verdict:'rework'})}>{t.pulse?.runState==='paused_error'?'唤醒重试':'退回修改'}</Action>}
  <Action className="primary" submit={()=>handoff(t,'review_verdict',note,{verdict:'approve'})}>验收通过</Action></>}</div></div>
 }
 
@@ -292,7 +292,7 @@ export function Details({task,tasks=[],demand,pool,close,onSelectTask}:any){
  {t?<>
   <div className="detailHero stack">
    <div className="line wrap detailHeroTop">
-    <span className={'cat '+t.category}>{categories[t.category as keyof typeof categories]}</span>
+    {categoryLabel(t.category)&&<span className={'cat '+t.category}>{categoryLabel(t.category)}</span>}
     <span className={'statusPill st-'+t.effectiveStatus}>{states[t.effectiveStatus as keyof typeof states]}</span>
     <VerificationBadge status={t.verificationStatus}/>
     {demand&&<span className="chip subtopicChip cut">{demand.title}</span>}

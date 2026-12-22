@@ -1,14 +1,14 @@
 import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import {Activity,Archive,ArrowLeft,ArrowRightLeft,BookOpen,ChevronDown,ChevronUp,Columns3,Compass,Eye,FileText,Flag,FlaskConical,GitBranch,GitCommitHorizontal,Inbox,Link2,List,Lock,MessagesSquare,PanelLeft,Pencil,Plus,RotateCcw,Send,Share2,ShieldAlert,SlidersHorizontal,Tag,Trash2,UserPlus,UserRound,UsersRound} from 'lucide-react'
-import {api,askConfirm,Avatar,base,by,date,Empty,Field,Icon,id,matches,Modal,ModalFoot,notice,permissions,Pick,run,saved,SearchBox,Tabs,useApp,useGet} from '../core'
+import {api,askConfirm,Avatar,base,by,canonWorkspacePath,date,Empty,Field,Icon,id,matches,Modal,ModalFoot,notice,permissions,Pick,run,saved,SearchBox,Tabs,useApp,useGet} from '../core'
 import {Rich} from '../Stream'
 import {Packets} from './Sharing'
-import {Action,type AgentRecruitingPolicy,agentRecruitingPolicies,autonomyModeOptions,autonomyModes,boardPath,branchPolicies,categories,chatOptions,DEFAULT_AUTONOMY_MODE,type DemandNextStepOwner,demandNextStepOwners,type DemandParticipantSessionView,type DemandParticipantView,demandStatuses,EMPTY_OVERVIEW,fetchBranchPeers,formatRelativeTime,milestoneStatuses,needsMeLaneBadge,normalizeBoardDemands,type NormalizedDemand,options,participantStateLabels,poolRoleOptions,pulseLabel,recallPeerSessions,resolveAgentPool,type ResolvedAgentPool,reviewPolicies,rootOf} from './shared'
+import {Action,type AgentRecruitingPolicy,agentRecruitingPolicies,autonomyModeOptions,autonomyModes,boardPath,branchPolicies,categories,categoryLabel,chatOptions,DEFAULT_AUTONOMY_MODE,type DemandNextStepOwner,demandNextStepOwners,type DemandParticipantSessionView,type DemandParticipantView,demandStatuses,EMPTY_OVERVIEW,fetchBranchPeers,formatRelativeTime,milestoneStatuses,needsMeLaneBadge,normalizeBoardDemands,type NormalizedDemand,options,participantStateLabels,poolRoleOptions,pulseLabel,recallPeerSessions,resolveAgentPool,type ResolvedAgentPool,reviewPolicies,rootOf} from './shared'
 import {ChatLink,Details,endpoint,FocusTask,taskActions,TaskEditor,tasksPath} from './Details'
 import {contextMenu,copyText,RowMenu} from '../ContextMenu'
 
 export function ProjectNav({path}:{path:string}){
- const app=useApp(),s=by(app.summaries||[],'projectKey',path)||{}
+ const app=useApp(),s=(app.summaries||[]).find((x:any)=>canonWorkspacePath(x.projectKey)===canonWorkspacePath(path))||{}
  return <button type="button" className="projectNav" aria-pressed={path===app.project} title={path} onClick={()=>{app.openProject(path);app.mob(false)}}>
  <Columns3/><span className="grow">任务空间</span>
  {s?.needsMe>0&&<small className="attn">{s.needsMe} 待处理</small>}
@@ -100,7 +100,7 @@ function Card({t,open,archived=false}:any){
  return <div ref={el} className={'taskRow'+(attnBadge?' isNeedsMe':'')} {...contextMenu(menuOpts)}>
  <button type="button" onClick={()=>open()} className="taskBody">
  <div className="line wrap cardChips">
-  <small className={'cat '+t.category}>{categories[t.category as keyof typeof categories]}</small>
+  {categoryLabel(t.category)&&<small className={'cat '+t.category}>{categoryLabel(t.category)}</small>}
   {attnBadge&&<small className="chip attnBadge">{attnBadge}</small>}
   {t.subtopic&&<small className="chip subtopicChip cut"><Tag/>{t.subtopic}</small>}
   {t.verificationStatus==='passed'&&<small className="chip verifyPassed">✓ 已核验</small>}
@@ -205,9 +205,9 @@ function DemandGateCard({demand,managerTarget,inWorkspace=false,onOpenDemand,onR
   </div>}
   {!isPlan&&<Field label="" placeholder="返工说明（退回时可选）…" value={note} on={setNote}/>}
   <div className="line wrap gateActions">
-   {isPlan&&managerTarget&&<button type="button" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/>跳 Manager 对话讨论</button>}
-   {!isPlan&&!inWorkspace&&<button type="button" onClick={()=>onOpenDemand?.(demand.demandId)}><Eye/>查看需求与证据</button>}
-   <button type="button" onClick={()=>onRework(demand,note)}><RotateCcw/>{isPlan?'退回调整':'退回返工'}</button>
+   {isPlan&&managerTarget&&<button type="button" className="border compactBtn" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/>跳 Manager 对话讨论</button>}
+   {!isPlan&&!inWorkspace&&<button type="button" className="border compactBtn" onClick={()=>onOpenDemand?.(demand.demandId)}><Eye/>查看需求与证据</button>}
+   <button type="button" className="border compactBtn" onClick={()=>onRework(demand,note)}><RotateCcw/>{isPlan?'退回调整':'退回返工'}</button>
    <span className="grow"/>
    <Action className="primary" submit={approve}>{isPlan?'批准开干':'批准合入并归档'}</Action>
   </div>

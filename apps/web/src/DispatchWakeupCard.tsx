@@ -406,73 +406,46 @@ function WakeupItemRow({
         : AlertTriangle;
 
   return (
-    <div
-      style={{
-        display: 'grid',
-        gap: 6,
-        paddingTop: 9,
-        borderTop: '1px solid var(--edge)',
-        minWidth: 0
-      }}
-    >
-      <div className="line wrap" style={{ gap: 6, alignItems: 'center' }}>
+    <div className="wakeupItem">
+      <div className="line wrap wakeupItemHead">
         <small className={badgeClass}>
           <StatusIcon />
           {statusLabel(item.status)}
         </small>
         {item.autoReadonly && <small className="chip">只读自动收口</small>}
-        <b className="grow cut" style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink)' }}>
+        <b className="grow cut">
           {matchedChat?.title || stripUuidNoise(item.title) || item.title}
         </b>
         {item.branch && (
-          <small className="chip cut" title={item.branch} style={{ maxWidth: 180 }}>
+          <small className="chip cut wakeupBranchChip" title={item.branch}>
             <GitBranch />
             <span className="cut">{item.branch}</span>
           </small>
         )}
       </div>
       {detail && (
-        <div
-          style={{
-            fontSize: 12,
-            lineHeight: 1.55,
-            color: item.status === 'escalated' ? 'var(--bad)' : 'var(--sub)',
-            whiteSpace: 'pre-wrap',
-            overflowWrap: 'anywhere'
-          }}
-        >
+        <div className={`wakeupDetail${item.status === 'escalated' ? ' isEscalated' : ''}`}>
           {item.status === 'ask' ? `待答复：${shownDetail}` : shownDetail}
         </div>
       )}
       {(isLong || (matchedChat && onOpen)) && (
-        <div className="line wrap" style={{ gap: 8 }}>
+        <div className="line wrap wakeupFoot">
           {isLong && (
             <button
               type="button"
+              className="wakeupToggleBtn"
               aria-expanded={expanded}
               onClick={() => setExpanded((v) => !v)}
-              style={{ fontSize: 11, padding: '2px 6px', color: 'var(--sub)' }}
             >
               {expanded ? '收起摘要' : '展开摘要'}
-              <ChevronDown
-                style={{
-                  width: 12,
-                  height: 12,
-                  transform: expanded ? 'rotate(180deg)' : 'none',
-                  transition: 'transform .14s'
-                }}
-              />
+              <ChevronDown />
             </button>
           )}
           <div className="grow" />
           {matchedChat && onOpen && (
-            <button
-              type="button"
-              onClick={onOpen}
-              style={{ fontSize: 12, padding: '3px 8px', color: 'var(--accent)' }}
-            >
+            <button type="button" className="wakeupOpenBtn" onClick={onOpen}>
               查看子对话
-              <ArrowUpRight style={{ width: 13, height: 13 }} />
+              <ArrowUpRight />
             </button>
           )}
         </div>
@@ -488,26 +461,10 @@ export function DispatchWakeupCard({ wakeup }: { readonly wakeup: ParsedDispatch
   const go: ((path: string) => void) | undefined = app?.go;
 
   return (
-    <section
-      className="dispatchWakeupCard"
-      aria-label="子任务回调通知"
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'minmax(0, 1fr)',
-        gap: 8,
-        width: '100%',
-        maxWidth: '100%',
-        border: '1px solid var(--edge)',
-        borderRadius: 8,
-        background: 'var(--panel)',
-        padding: '12px 14px',
-        textAlign: 'left',
-        color: 'var(--ink)'
-      }}
-    >
-      <div className="line wrap" style={{ gap: 8, alignItems: 'center' }}>
-        <Bell style={{ width: 15, height: 15, color: 'var(--accent)', flex: 'none' }} />
-        <b className="grow" style={{ fontSize: 13, fontWeight: 600 }}>
+    <section className="dispatchWakeupCard" aria-label="子任务回调通知">
+      <div className="line wrap wakeupHead">
+        <Bell aria-hidden="true" />
+        <b className="grow">
           子任务回调 · {wakeup.eventCount} 项更新
         </b>
         {wakeup.stillRunning > 0 && (

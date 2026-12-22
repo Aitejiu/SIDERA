@@ -1020,7 +1020,7 @@
 
 .fedNameTail {
   flex: none;
-  white-space: nowrap;
+  white-space: pre;
 }
 
 .fedCollisionCode {

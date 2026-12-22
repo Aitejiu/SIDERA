@@ -1,5 +1,6 @@
 .studio .heading{border-bottom:1px solid var(--edge);padding-bottom:19px;margin-bottom:20px}
 .studio .heading h1{font-size:21px}
+.studio .heading button.border{padding:6px 12px}
 .studio .row{padding-block:12px}
 .studio .row:hover{background:var(--soft)}
 .studio .row .grow.line{gap:12px}
@@ -16,8 +17,14 @@
 .copyUpgrade{font-size:12px;padding:4px 0 0;color:var(--sub)}
 @media(max-width:760px){
  .studio .heading{gap:6px;padding:0 0 14px}
- .studio .heading .grow{padding-left:32px}
- .studio .heading button{font-size:12px;padding:6px}
+ .studio .heading button,.studio .heading button.border{font-size:12px;padding:6px 11px;min-height:36px}
+}
+@media(max-width:800px){
+ .management .hamb{width:40px;height:40px;top:calc(8px + env(safe-area-inset-top))}
+ .management .studio > :first-child:is(.heading,.runtimeTitle) .grow{padding-left:38px}
+ .management .studio > :first-child:is(.fedAssetInstanceWrap,.fedOutOfRange,.fedSystemsDetailHead){margin-left:38px}
+ .app.workspace.management .studio > :first-child:is(.fedAssetInstanceWrap,.fedOutOfRange,.fedSystemsDetailHead){margin-left:38px}
+ .management .studio > .heading:not(:first-child) .grow{padding-left:0}
 }
 
 .workspace{--rail-width:64px}
@@ -39,8 +46,10 @@
 .shelfTitle{margin:7px 3px 0;font-size:15px}
 .shelfTitle button{color:var(--sub)}
 .shelfList{margin:0 -6px}
-.shelfItem{gap:4px;margin-bottom:4px}
+.shelfItem{gap:4px;margin-bottom:4px;border-radius:8px;padding-right:4px}
+.shelfItem:hover{background:var(--hover)}
 .shelfItem>button{padding:11px 9px;gap:10px}
+.shelfItem>button:hover:not([aria-pressed=true]){background:none}
 .shelfItem>button[aria-pressed=true]{background:var(--veil);color:var(--ink)}
 .shelfItem b{font-size:13px;font-weight:550}
 .shelfItem small{font-size:11px;margin-top:3px}
@@ -73,6 +82,23 @@
 .form label input,.form label textarea,.form label .pick{color:var(--ink)}
 .editor textarea{line-height:1.65}
 .editor footer,.skillDocument footer{position:sticky;bottom:-1px;background:var(--paper);border-top:1px solid var(--edge);padding:12px 0}
+.authorityChoice{border:1px solid var(--edge);border-radius:8px;padding:10px 12px;align-items:flex-start;gap:10px;color:var(--ink);cursor:pointer}
+.authorityChoice input{margin-top:2px;flex:none}
+.authorityChoice b{display:block;font-size:13px;font-weight:550}
+.authorityChoice small{display:block;color:var(--sub);margin-top:2px}
+.authorityChoice:has(:checked){background:var(--wash);border-color:color-mix(in srgb,var(--accent) 38%,var(--edge))}
+.authorityChoice:has(:disabled){opacity:.65;cursor:not-allowed}
+.resourceIsoHint{color:var(--sub);font-size:12px}
+.resourceMountRow{gap:6px;align-items:stretch}
+.resourceMountBtn{justify-content:flex-start;text-align:left;background:var(--panel);border:1px solid var(--edge);border-radius:8px;padding:9px 11px;font-weight:500}
+.resourceMountBtn:hover:not(:disabled){background:var(--soft)}
+.resourceMountBtn[aria-pressed="true"]{border-color:var(--accent);background:var(--wash)}
+.resourceMountCheck{flex:none;color:var(--accent)}
+.resourceMountBtn b{display:block;font-size:13px;font-weight:550}
+.resourceMountBtn small{display:block;color:var(--sub)}
+.resourceMountState{flex:none;color:var(--sub)}
+.resourceMountBtn[aria-pressed="true"] .resourceMountState{color:var(--accent);font-weight:550}
+.resourceJumpBtn{border:1px solid var(--edge);background:var(--panel);padding:0 8px;border-radius:8px;justify-content:center;color:var(--sub)}
 .skillDocument>p{color:var(--sub);font-size:14px}
 .skillDocument textarea,.skillDocument pre{font:12px/1.75 Menlo,monospace;white-space:pre-wrap}
 .skillDocument .rich{font-size:14px}
@@ -92,7 +118,6 @@
 @media(max-width:760px){
  .management .studio{padding:17px 15px 40px}
  .compactTypes{display:block}
- .management .heading .grow{padding-left:32px}
  .management .heading h1{font-size:17px}
  .management .heading .grow small{font-size:11px}
  .management .heading .grow{margin-bottom:4px}
@@ -121,6 +146,7 @@
 .runtimeTitle .pick{font-size:12px;padding:4px 8px;color:var(--sub);background:var(--soft)}
 .runtimeTitle small{margin-top:3px}
 .runtimeActions>button:first-child{border:1px solid var(--edge)}
+.runtimeActions > button{min-height:32px;padding:6px 12px}
 .runtimePage .versionBand{background:none;padding:12px 0 16px;min-height:47px;color:var(--sub);font-size:12px}
 .runtimePage .versionBand .line>svg{width:15px;height:15px}
 .runtimePage .versionBand b{font-weight:500;color:var(--ink)}
@@ -262,14 +288,19 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
 .mcpStatusImported{background:var(--soft);color:var(--sub)}
 .mcpStatusDisabled{background:color-mix(in srgb,var(--bad) 8%,var(--panel));color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 22%,var(--edge))}
 .mcpImportRow small.mcpEnvHint{color:var(--accent,#465bb3);margin-top:2px;white-space:normal;display:block;overflow-wrap:anywhere}
+.studio .connectionRow{gap:8px}
+.studio .connectionRow>svg:first-child{color:var(--sub);margin-right:4px}
+.studio .connectionRow>button{border:1px solid var(--edge);background:var(--panel);padding:4px 10px;min-height:30px;font-size:12px;border-radius:7px;white-space:nowrap}
+.studio .connectionRow>button:hover:not(:disabled){background:var(--hover)}
+.studio .connectionRow>button.connDanger:hover:not(:disabled){color:var(--bad-ink);background:var(--bad-bg);border-color:var(--bad-edge)}
 @media(max-width:600px){
  .choiceList label.mcpImportRow{flex-wrap:wrap}
  .choiceList .mcpImportRow>.grow{flex:1 1 calc(100% - 28px);max-width:100%}
  .choiceList .mcpImportMeta{width:100%;padding-left:24px;flex-wrap:wrap}
- .studio .connectionRow{gap:10px 8px}
+ .studio .connectionRow{gap:10px 8px;padding-left:2px}
  .studio .connectionRow>svg:first-child{flex:none}
  .studio .connectionRow>.grow{flex:1 1 calc(100% - 36px);min-width:0}
- .studio .connectionRow>button{min-height:36px}
+ .studio .connectionRow>button{min-height:36px;min-width:48px;padding:5px 10px;justify-content:center}
  .studio .connectionRow>.grow+button{margin-left:24px}
 }
 
@@ -277,7 +308,6 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
 @keyframes studioSpin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.spin{animation:none}}
 
-.studio .heading button.border{padding:6px 12px}
 .skillUpdatesBand{margin-bottom:18px}
 .skillUpdatesBand.failed .line>svg{color:var(--bad)}
 .skillUpdatesTitle{gap:8px;margin-bottom:2px}

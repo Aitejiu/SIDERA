@@ -241,9 +241,9 @@ export function Connections() {
  {!arch&&tab===2&&<button type="button" onClick={()=>pop(<Assign xs={[x.resourceRef||x]}/>)}><UsersRound/>{mountedCount} 个智能体</button>}{tab === 2 ? <button onClick={() => pop(<Memory item={x} />)}>查看记忆</button> : !arch && (tab === 1 ? <button onClick={() => pop(<Connection tab={1} item={x} />)}>轮换</button> : <button onClick={() => run(() => probe({
         resourceId: x.resourceId,
         revision: x.revision
-      }))}>测试连接</button>)}{!arch && <button onClick={() => run(() => archiveItem(x))}><Archive />{tab === 1 ? '吊销' : '归档'}</button>}
+      }))}>测试连接</button>)}{!arch && <button className="connDanger" onClick={() => run(() => archiveItem(x))}><Archive />{tab === 1 ? '吊销' : '归档'}</button>}
  {!!arch && (tab === 0 || tab === 2) && <button type="button" onClick={() => run(() => unarchiveItem(x))}><ArchiveRestore/>恢复</button>}
- {!!arch && (tab === 0 || tab === 2) && (tab === 0 || x.connectionId !== 'mem:default') && <button type="button" onClick={() => run(() => deleteItem(x))}><Trash2/>永久删除</button>}
+ {!!arch && (tab === 0 || tab === 2) && (tab === 0 || x.connectionId !== 'mem:default') && <button type="button" className="connDanger" onClick={() => run(() => deleteItem(x))}><Trash2/>永久删除</button>}
  </div>;
  })}
  {!items.length&&<div className="connectionEmpty">
