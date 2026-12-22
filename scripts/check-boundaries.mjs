@@ -33,7 +33,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const LOCKED_L1_COMMIT = '411e91412073511e220e22d840581af530a71bb4';
 const LOCKED_L2_COMMIT = '012b6363e75bf5ae268473074d8092cee3e796c6';
-const LOCKED_L3_COMMIT = '012b6363e75bf5ae268473074d8092cee3e796c6';
+const LOCKED_L3_COMMIT = '81b47b884e14ace1c5b74e558db51eb80ecc8b19';
 
 const LAYER_RANK = new Map([
   ['packages/runtime', 1],

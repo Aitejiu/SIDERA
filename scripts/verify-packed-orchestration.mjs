@@ -27,7 +27,7 @@ const tscBin = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
 // Re-locked L1, L2 and L3 freeze commits for the Step 1B seams pass.
 const LOCKED_L1_COMMIT = '411e91412073511e220e22d840581af530a71bb4';
 const LOCKED_L2_COMMIT = '012b6363e75bf5ae268473074d8092cee3e796c6';
-const LOCKED_L3_COMMIT = '012b6363e75bf5ae268473074d8092cee3e796c6';
+const LOCKED_L3_COMMIT = '81b47b884e14ace1c5b74e558db51eb80ecc8b19';
 
 function run(cmd, args, cwd) {
   return execFileSync(cmd, args, {
