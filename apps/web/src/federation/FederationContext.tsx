@@ -1080,7 +1080,10 @@ export function synthesizeFallbackPanorama(
     const chatNeedsMe = activeChats.filter((c) => c.needsAttention).length;
     const projectNeedsMe = projects.reduce((sum, p) => sum + p.needsMeCount, 0);
     const mcpItems = resList.filter((r: any) => r.kind === 'mcp' && !r.archived);
-    const availableRt = rtList.filter((r: any) => r.available !== false).length;
+    const availableRt = rtList.filter(
+      (r: any) => r.installed !== false && r.healthy !== false
+    ).length;
+    const runtimeIssueCount = rtList.filter((r: any) => r.healthy === false).length;
 
     return {
       machineId: m.machineId,
@@ -1100,7 +1103,7 @@ export function synthesizeFallbackPanorama(
         projectCount: projects.length,
         chatCount: activeChats.length,
         runtimeUpdateCount: null,
-        runtimeIssueCount: Math.max(0, rtList.length - availableRt),
+        runtimeIssueCount,
         connectionIssueCount: null
       },
       projects,
@@ -1108,7 +1111,7 @@ export function synthesizeFallbackPanorama(
       runtimesSummary: {
         totalCount: rtList.length,
         availableCount: availableRt,
-        issueCount: Math.max(0, rtList.length - availableRt),
+        issueCount: runtimeIssueCount,
         updatableCount: null
       },
       connectionsSummary: {

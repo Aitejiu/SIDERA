@@ -158,6 +158,13 @@ describe('L4-A runtimes module', () => {
 
     const executable = path.join(dataDir, 'custom-codex');
     writeFile(executable, '#!/bin/sh\necho fake codex\n', 0o755);
+    const overrideCalls: Array<[string, string | null]> = [];
+    (runtimeEngine as unknown as { setBinaryOverride: (id: string, target: string | null) => void }).setBinaryOverride = (
+      id,
+      target
+    ) => {
+      overrideCalls.push([id, target]);
+    };
     const setBinary = await app.inject({
       method: 'PUT',
       url: '/api/runtimes/codex/binary-path',
@@ -175,15 +182,14 @@ describe('L4-A runtimes module', () => {
     };
     expect(settings.binaryPaths.codex).toBe(executable);
 
+    expect(overrideCalls).toEqual([['codex', executable]]);
     const shimsDir = path.join(dataDir, 'l4', 'bin-shims');
-    expect(fs.statSync(shimsDir).mode & 0o777).toBe(0o700);
     const shimPath = path.join(shimsDir, 'codex');
-    expect(fs.lstatSync(shimPath).isSymbolicLink()).toBe(true);
-    expect(fs.readlinkSync(shimPath)).toBe(executable);
-    expect(server.composition.runtimeHostEnv.OAR_CODEX_BIN).toBe(executable);
-    expect(server.composition.runtimeHostEnv.PATH?.startsWith(`${shimsDir}${path.delimiter}`)).toBe(
-      true
-    );
+    expect(fs.existsSync(shimPath)).toBe(false);
+    expect(server.composition.runtimeHostEnv.OAR_CODEX_BIN).toBeUndefined();
+    expect(
+      server.composition.runtimeHostEnv.PATH?.startsWith(`${shimsDir}${path.delimiter}`)
+    ).not.toBe(true);
 
     // Persisted overrides are re-applied on a fresh server instance.
     await server.close();
@@ -193,14 +199,22 @@ describe('L4-A runtimes module', () => {
       stubConfig: runtimeEngineConfig,
       oarChecker: makeOarChecker()
     });
-    expect(second.server.composition.runtimeHostEnv.OAR_CODEX_BIN).toBe(executable);
+    expect(second.server.composition.runtimeHostEnv.OAR_CODEX_BIN).toBeUndefined();
     const listAfterRestart = await second.app.inject({ method: 'GET', url: '/api/runtimes' });
     expect(
       (listAfterRestart.json().runtimes as Array<Record<string, any>>).find(
         (entry) => entry.id === 'codex'
       )?.binaryPath
     ).toBe(executable);
-    expect(fs.lstatSync(shimPath).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(shimPath)).toBe(false);
+    const secondOverrideCalls: Array<[string, string | null]> = [];
+    (
+      second.runtimeEngine as unknown as {
+        setBinaryOverride: (id: string, target: string | null) => void;
+      }
+    ).setBinaryOverride = (id, target) => {
+      secondOverrideCalls.push([id, target]);
+    };
 
     const cleared = await second.app.inject({
       method: 'PUT',
@@ -209,6 +223,7 @@ describe('L4-A runtimes module', () => {
     });
     expect(cleared.statusCode).toBe(200);
     expect(cleared.json().binaryPath).toBeNull();
+    expect(secondOverrideCalls).toEqual([['codex', null]]);
     expect(fs.existsSync(shimPath)).toBe(false);
     const settingsAfterClear = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
       binaryPaths: Record<string, string>;

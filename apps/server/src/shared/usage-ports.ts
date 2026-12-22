@@ -1,21 +1,41 @@
 export interface SideraUsageRecord {
   readonly sessionId: string;
+  readonly nativeSessionId?: string;
   readonly requestId?: string;
   readonly runtimeId: string;
+  readonly providerId?: string | null;
   readonly model: string;
   readonly profileId?: string;
   readonly roleName?: string;
   readonly timestamp: string;
   readonly inputTokens: number;
   readonly outputTokens: number;
+  readonly reasoningTokens?: number;
   readonly cacheReadTokens?: number;
   readonly cacheWriteTokens?: number;
-  readonly outcome?: string;
+  readonly costUsd?: number;
+  readonly outcome?: 'completed' | 'failed' | 'aborted' | 'running';
+}
+
+export interface SideraRoleCatalogSummary {
+  readonly roleId: string;
+  readonly name: string;
+  readonly runtimeKind?: string;
+  readonly runtimeId?: string;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly activeExecutions?: number;
 }
 
 export interface SideraUsageReaderPort {
   readUsage(): Promise<readonly SideraUsageRecord[]> | readonly SideraUsageRecord[];
   readKnownSessionIds?(): Promise<readonly string[]> | readonly string[];
+  readKnownSessionIdsByKind?():
+    | Promise<Readonly<Record<string, readonly string[]>>>
+    | Readonly<Record<string, readonly string[]>>;
+  listRoleSummaries?():
+    | Promise<readonly SideraRoleCatalogSummary[]>
+    | readonly SideraRoleCatalogSummary[];
 }
 
 export interface HostUsageRecord {

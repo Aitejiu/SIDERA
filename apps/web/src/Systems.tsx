@@ -17,6 +17,8 @@ function selectVisibleBrandInstallations(installs,pref,bound,selected){
    .sort((a,b)=>semver.rcompare(version(a),version(b)))
 }
 
+let pendingRuntimeDiagnosticsTab:string|null=null
+
 export function Runtime() {
   const {
       rt,roles,configs,
@@ -26,7 +28,8 @@ export function Runtime() {
       refresh,
       dark,
       prefs,
-      federation
+      federation,
+      seed
     } = useApp(),
     [q, Q] = useState(''),
     [filter, F] = useState('全部版本');
@@ -45,7 +48,10 @@ export function Runtime() {
   const versions = k => visible.filter(r => r.kind === k),
     preferred = k => by(visible, 'runtimeId', prefs[k]) || versions(k)[0]
   const updates=useUpdates(visible)
-  const [tab, T] = useState(0),
+  const [tab, T] = useState(()=>{
+   if(pendingRuntimeDiagnosticsTab&&pendingRuntimeDiagnosticsTab===key){pendingRuntimeDiagnosticsTab=null;return 3}
+   return Number(seed?.runtimeTab)||0
+  }),
     [mq, M] = useState(''),
     [tick, U] = useState(0);
   const id = cur?.runtimeId,
@@ -60,6 +66,40 @@ export function Runtime() {
   const options=kinds.filter(k=>matches(q,preferred(k).brand.name,k)&&(!filter.startsWith('多')||versions(k).length>1)&&(!filter.startsWith('单')||versions(k).length===1))
   const linked=users(kind)
   const models=auth?.models?.filter(m=>matches(mq,m.displayName,m.providerId,m.modelId))||[]
+  const rawIssues=(()=>{
+   const seen=new Set<string>()
+   const list:any[]=[]
+   for(const r of (rt as any[])){
+    if(r&&(r.healthy===false||r.installed===false)){
+     const id=String(r.runtimeId||r.kind||'')
+     if(!id||seen.has(id))continue
+     seen.add(id)
+     list.push({runtimeId:id,kind:r.kind||id,name:r.brand?.name||r.kind||id,reason:r.issueReason||'未检测到可用安装'})
+    }
+   }
+   if(cur&&seen.has(String(cur.runtimeId||''))){
+    const hit=list.find(x=>x.runtimeId===cur.runtimeId)
+    if(hit){hit.name=cur.brand?.name||hit.name;hit.reason=cur.issueReason||hit.reason}
+    return [ ...list.filter(x=>x.runtimeId===cur.runtimeId), ...list.filter(x=>x.runtimeId!==cur.runtimeId) ]
+   }
+   return list
+  })()
+  const panoIssueCount=federated&&activePanoMachine?Math.max(Number(activePanoMachine.runtimesSummary?.issueCount??0),Number(activePanoMachine.counts?.runtimeIssueCount??0)):0
+  const offlineSnapshot=Boolean(federation?.isOfflineSnapshot)
+  const openDiagnostics=(runtimeId:string)=>{
+   T(3)
+   if(cur?.runtimeId!==runtimeId){
+    pendingRuntimeDiagnosticsTab=runtimeId
+    go('runtimes/'+runtimeId)
+   }
+  }
+  const recheck=()=>run(async()=>{
+   await api('runtimes/sync',{})
+   await refresh()
+   await federation?.reloadPanorama?.()
+   notice('已重新检测运行时')
+  })
+  const issuesNode=<RuntimeIssues issues={rawIssues} summaryCount={panoIssueCount} offline={offlineSnapshot} onDiagnose={openDiagnostics} onRecheck={recheck}/>
   return <><Shelf title="运行时" action={<><Icon i={RefreshCw} label="同步本机运行时" doIt={sync}/><Icon i={Plus} label="登记运行时" doIt={register}/></>}>
   {federated?<SystemsMachineList section="runtimes"/>:<>
   <div className="line shelfItem runtimeAll"><button className="grow" aria-pressed={!cur} onClick={()=>go('runtimes')}><ChartNoAxesCombined/><b>全部运行时汇总</b></button></div>
@@ -90,6 +130,7 @@ export function Runtime() {
     </div>
     <div className="line runtimeActions">{updates.button}{updates.batch}</div>
    </header>
+   {issuesNode}
    {updates.failed&&<p role="alert">版本检查失败，请重新检查更新</p>}
    {updates.errors.batch&&<p role="alert">{updates.errors.batch}</p>}
    <Receipts jobs={updates.jobs}/>
@@ -106,6 +147,7 @@ export function Runtime() {
   </>:<><header className="runtimeTitle line wrap"><h1 className="grow">全部运行时汇总</h1>
    <div className="line runtimeActions">{updates.button}{updates.batch}</div>
   </header>
+  {issuesNode}
   {updates.failed&&<p role="alert">版本检查失败，请重新检查更新</p>}
   {updates.errors.batch&&<p role="alert">{updates.errors.batch}</p>}
   <Receipts jobs={updates.jobs}/>
@@ -125,6 +167,7 @@ export function Runtime() {
    </div>
    <div className="line runtimeActions">{updates.button}<button className="primary" onClick={()=>pop(<Editor preset={{runtimeId:id}}/>)}><Plus/>新建智能体</button></div>
   </header>
+  {issuesNode}
   <Updates updates={updates} id={id}/>
   <div className="runtimeTabs line wrap"><Tabs bar value={tab} on={T} items={['用量概览','账号与认证','模型能力','环境诊断']}/>
   </div>
@@ -144,6 +187,32 @@ export function Runtime() {
    {models.map((m,i)=><div key={i} className="line row"><div className="grow">{m.displayName||m.modelId} {m.isDefault&&<small className="plus">默认模型</small>}<small>{m.providerId} · {m.modelId}</small></div>
    <small>{m.efforts?.join(' / ')}</small><Icon i={Plus} label={'使用 '+m.modelId+' 新建智能体'} doIt={()=>pop(<Editor preset={{runtimeId:id,model:{providerId:m.providerId,modelId:m.modelId}}}/>)}/></div>)}</>}
   {tab === 3 && <><div className="line">{cur.executablePath}<Clip text={cur.executablePath} /></div>{Object.entries<any>(cur.capabilities).map(([k, v]) => <div className="line row wrap" key={k}><b className="grow">{{version:'版本',metadata:'元信息',session:'会话',move:'会话迁移',execution:'执行',approvals:'审批',resources:'资源',permissionModes:'权限模式',manualCompaction:'手动压缩',interactiveTerminal:'交互终端'}[k]||k}</b><small>{v.reasonCode}</small><span className={v.status === 'supported' ? 'plus' : ''}>{v.status==='supported'?'支持':v.status==='unsupported'?'不支持':v.status}</span></div>)}</>}</>}</main></>;
+}
+function RuntimeIssues({issues,summaryCount,offline,onDiagnose,onRecheck}:any){
+ const list:any[]=Array.isArray(issues)?issues:[]
+ const summary=Number(summaryCount)||0
+ if(!list.length&&summary<=0)return null
+ return <section className="runtimeIssues" aria-label="运行时异常">
+  {!!list.length&&<div className="runtimeIssuesList">
+   {summary>list.length&&<div className="runtimeIssuesMeta line wrap"><small>机器摘要异常 {summary} · 当前可确认 {list.length}</small></div>}
+   {list.map((issue:any)=><div className="runtimeIssueRow" key={issue.runtimeId}>
+    <span className="runtimeIssueDot" aria-hidden="true"/>
+    <b className="runtimeIssueBrand cut" title={issue.name}>{issue.name}</b>
+    <span className="runtimeIssueReason">{issue.reason}</span>
+    <button type="button" onClick={()=>onDiagnose(issue.runtimeId)}>查看诊断</button>
+   </div>)}
+  </div>}
+  {!list.length&&summary>0&&<div className="runtimeIssuesList">
+   <div className="runtimeIssuesEmpty line wrap">
+    <span className="grow">机器摘要报告 {summary} 项异常，当前暂无明细</span>
+    {offline&&<small>机器离线，暂无诊断明细</small>}
+    {!offline&&<button type="button" onClick={onRecheck}>刷新状态</button>}
+   </div>
+  </div>}
+  {!!list.length&&!offline&&<div className="runtimeIssuesActions line">
+   <button type="button" onClick={onRecheck}>重新检测</button>
+  </div>}
+ </section>
 }
 function Register() {
   const {

@@ -55,7 +55,12 @@ import {
   type SkillSourceStore,
   type SkillUpdateJobStore
 } from './shared/skill-update-ports.js';
-import type { HostUsageScannerPort, SideraUsageReaderPort, SideraUsageRecord } from './shared/usage-ports.js';
+import type {
+  HostUsageScannerPort,
+  SideraRoleCatalogSummary,
+  SideraUsageReaderPort,
+  SideraUsageRecord
+} from './shared/usage-ports.js';
 import type { ShareCliPort } from './shared/share-ports.js';
 import {
   createResourceArchiveStore,
@@ -102,7 +107,11 @@ import {
   createResourcesModule,
   type ResourcesModule
 } from './modules/resources/index.js';
-import { createRuntimesModule, type RuntimesModule } from './modules/runtimes/index.js';
+import {
+  createRuntimesModule,
+  evaluateRuntimeHealth,
+  type RuntimesModule
+} from './modules/runtimes/index.js';
 import { createSharesModule, type SharesModule } from './modules/shares/index.js';
 import { createSkillsModule, type SkillsModule } from './modules/skills/index.js';
 import {
@@ -321,6 +330,50 @@ export async function createSideraComposition(
     }
   };
 
+  const resolveUsageProviderModel = (
+    rawProvider: string,
+    rawModel: string,
+    runtimeId: string
+  ): { readonly providerId: string; readonly modelId: string } => {
+    let provider = rawProvider.trim();
+    let modelId = rawModel.trim() || 'unknown';
+    if (provider.length > 0) {
+      if (modelId.toLowerCase().startsWith(`${provider.toLowerCase()}/`)) {
+        modelId = modelId.slice(provider.length + 1);
+      }
+    } else {
+      const slash = modelId.indexOf('/');
+      if (slash > 0 && slash < modelId.length - 1) {
+        provider = modelId.slice(0, slash).trim();
+        modelId = modelId.slice(slash + 1).trim();
+      } else {
+        switch (runtimeId.trim().toLowerCase()) {
+          case 'claude':
+            provider = 'anthropic';
+            break;
+          case 'codex':
+            provider = 'openai';
+            break;
+          case 'antigravity':
+            provider = 'google';
+            break;
+          case 'dsh':
+            provider = 'deepseek';
+            break;
+          case 'muse':
+            provider = 'meta';
+            break;
+          default:
+            provider = 'unknown';
+        }
+      }
+    }
+    return {
+      providerId: provider.trim().toLowerCase() || 'unknown',
+      modelId: modelId.trim() || 'unknown'
+    };
+  };
+
   const defaultSideraUsageReader: SideraUsageReaderPort = {
     async readKnownSessionIds(): Promise<readonly string[]> {
       const sessions = await workspace.sessionStore.listSessions();
@@ -340,6 +393,52 @@ export async function createSideraComposition(
         }
       }
       return [...known];
+    },
+
+    async readKnownSessionIdsByKind(): Promise<Readonly<Record<string, readonly string[]>>> {
+      const sessions = await workspace.sessionStore.listSessions();
+      const byKind = new Map<string, Set<string>>();
+      for (const state of sessions) {
+        for (const cursor of Object.values(state.nativeCursors ?? {})) {
+          if (!cursor) continue;
+          const kind =
+            typeof cursor.runtimeId === 'string' && cursor.runtimeId.trim().length > 0
+              ? cursor.runtimeId.trim().toLowerCase()
+              : '';
+          const nativeSessionId =
+            typeof cursor.nativeSessionId === 'string' ? cursor.nativeSessionId.trim() : '';
+          if (kind.length === 0 || nativeSessionId.length === 0) continue;
+          let set = byKind.get(kind);
+          if (set === undefined) {
+            set = new Set<string>();
+            byKind.set(kind, set);
+          }
+          set.add(nativeSessionId);
+        }
+      }
+      const out: Record<string, readonly string[]> = {};
+      for (const [kind, set] of byKind.entries()) {
+        out[kind] = [...set];
+      }
+      return out;
+    },
+
+    async listRoleSummaries(): Promise<readonly SideraRoleCatalogSummary[]> {
+      return workspace.profiles.listProfiles().map((profile) => ({
+        roleId: profile.id,
+        name: profile.name,
+        ...(profile.preferredRuntimeId !== undefined
+          ? {
+              runtimeKind: profile.preferredRuntimeId,
+              runtimeId: profile.preferredRuntimeId
+            }
+          : {}),
+        ...(profile.preferredProviderId !== undefined
+          ? { providerId: profile.preferredProviderId }
+          : {}),
+        ...(profile.preferredModel !== undefined ? { modelId: profile.preferredModel } : {}),
+        activeExecutions: 0
+      }));
     },
 
     async readUsage(): Promise<readonly SideraUsageRecord[]> {
@@ -367,31 +466,66 @@ export async function createSideraComposition(
             readonly output: number;
             readonly cacheRead: number;
             readonly cacheWrite: number;
+            readonly reasoning: number;
+            readonly costUsd?: number;
           }
         >();
         for (const entry of entries) {
           if (entry.kind !== 'turn_completed') continue;
           const usage = entry.usage;
-          let totals = usage?.total ?? null;
-          if (!totals && usage?.byAgent && usage.byAgent.length > 0) {
-            totals = usage.byAgent.reduce(
-              (acc, item) => ({
-                inputTokens: acc.inputTokens + item.tokens.inputTokens,
-                outputTokens: acc.outputTokens + item.tokens.outputTokens,
-                cacheReadTokens:
-                  (acc.cacheReadTokens ?? 0) + (item.tokens.cacheReadTokens ?? 0),
-                cacheWriteTokens:
-                  (acc.cacheWriteTokens ?? 0) + (item.tokens.cacheWriteTokens ?? 0)
-              }),
-              { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+          let totals:
+            | {
+                readonly inputTokens: number;
+                readonly outputTokens: number;
+                readonly cacheReadTokens: number;
+                readonly cacheWriteTokens: number;
+                readonly reasoningTokens: number;
+                readonly costUsd?: number;
+              }
+            | null = null;
+          if (usage?.total) {
+            totals = {
+              inputTokens: usage.total.inputTokens,
+              outputTokens: usage.total.outputTokens,
+              cacheReadTokens: usage.total.cacheReadTokens ?? 0,
+              cacheWriteTokens: usage.total.cacheWriteTokens ?? 0,
+              reasoningTokens: usage.total.reasoningTokens ?? 0,
+              ...(usage.total.costUsd !== undefined ? { costUsd: usage.total.costUsd } : {})
+            };
+          } else if (usage?.byAgent && usage.byAgent.length > 0) {
+            let costSum = 0;
+            let hasCost = false;
+            const reduced = usage.byAgent.reduce(
+              (acc, item) => {
+                if (item.tokens.costUsd !== undefined) {
+                  costSum += item.tokens.costUsd;
+                  hasCost = true;
+                }
+                return {
+                  inputTokens: acc.inputTokens + item.tokens.inputTokens,
+                  outputTokens: acc.outputTokens + item.tokens.outputTokens,
+                  cacheReadTokens: acc.cacheReadTokens + (item.tokens.cacheReadTokens ?? 0),
+                  cacheWriteTokens: acc.cacheWriteTokens + (item.tokens.cacheWriteTokens ?? 0),
+                  reasoningTokens: acc.reasoningTokens + (item.tokens.reasoningTokens ?? 0)
+                };
+              },
+              {
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                reasoningTokens: 0
+              }
             );
+            totals = { ...reduced, ...(hasCost ? { costUsd: costSum } : {}) };
           }
           if (!totals) continue;
           const runtimeId = entry.runtimeId ?? state.runtimeId;
           const cumInput = totals.inputTokens;
           const cumOutput = totals.outputTokens;
-          const cumCacheRead = totals.cacheReadTokens ?? 0;
-          const cumCacheWrite = totals.cacheWriteTokens ?? 0;
+          const cumCacheRead = totals.cacheReadTokens;
+          const cumCacheWrite = totals.cacheWriteTokens;
+          const cumReasoning = totals.reasoningTokens;
           const previous = cumulativeByRuntime.get(runtimeId);
           const deltaInput =
             previous && cumInput >= previous.input ? cumInput - previous.input : cumInput;
@@ -405,25 +539,54 @@ export async function createSideraComposition(
             previous && cumCacheWrite >= previous.cacheWrite
               ? cumCacheWrite - previous.cacheWrite
               : cumCacheWrite;
+          const deltaReasoning =
+            previous && cumReasoning >= previous.reasoning
+              ? cumReasoning - previous.reasoning
+              : cumReasoning;
+          let deltaCost: number | undefined;
+          if (totals.costUsd !== undefined) {
+            deltaCost =
+              previous &&
+              previous.costUsd !== undefined &&
+              totals.costUsd >= previous.costUsd
+                ? totals.costUsd - previous.costUsd
+                : totals.costUsd;
+          }
           cumulativeByRuntime.set(runtimeId, {
             input: cumInput,
             output: cumOutput,
             cacheRead: cumCacheRead,
-            cacheWrite: cumCacheWrite
+            cacheWrite: cumCacheWrite,
+            reasoning: cumReasoning,
+            ...(totals.costUsd !== undefined ? { costUsd: totals.costUsd } : {})
           });
+          const rawProvider =
+            typeof entry.providerId === 'string' && entry.providerId.trim().length > 0
+              ? entry.providerId
+              : typeof state.providerId === 'string'
+                ? state.providerId
+                : '';
+          const rawModel = entry.model ?? state.model ?? 'unknown';
+          const resolved = resolveUsageProviderModel(rawProvider, rawModel, runtimeId);
           records.push({
             sessionId: state.sessionId,
+            ...(state.nativeCursors?.[runtimeId]?.nativeSessionId
+              ? { nativeSessionId: state.nativeCursors[runtimeId]!.nativeSessionId }
+              : {}),
             requestId: entry.turnId,
             runtimeId,
-            model: entry.model ?? state.model ?? 'unknown',
+            providerId: resolved.providerId,
+            model: resolved.modelId,
             ...(profileId ? { profileId } : {}),
             ...(profile?.name ? { roleName: profile.name } : {}),
             timestamp: entry.timestamp,
             inputTokens: deltaInput,
             outputTokens: deltaOutput,
+            reasoningTokens: deltaReasoning,
             cacheReadTokens: deltaCacheRead,
             cacheWriteTokens: deltaCacheWrite,
-            outcome: 'completed'
+            ...(deltaCost === undefined ? {} : { costUsd: deltaCost }),
+            outcome: entry.outcome ?? 'completed'
           });
         }
       }
@@ -767,24 +930,50 @@ export async function createSideraComposition(
     }
     chats.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
     const descriptors = workspace.runtime.listDescriptors();
-    const runtimes: FederationRuntimeInfo[] = await Promise.all(
-      descriptors.map(async (descriptor) => {
-        try {
-          const probe = await workspace.runtime.probe(descriptor.id);
-          return {
-            id: descriptor.id,
-            label: descriptor.brand?.name ?? descriptor.id,
-            installed: probe.installed === true,
-            ...(probe.version ? { version: probe.version } : {})
-          };
-        } catch {
-          return {
-            id: descriptor.id,
-            label: descriptor.brand?.name ?? descriptor.id,
-            installed: false
-          };
+    let customBinaryPaths: Record<string, string> = {};
+    try {
+      const rawSettings = JSON.parse(
+        fs.readFileSync(path.join(dirs.l4, 'runtime-settings.json'), 'utf8')
+      ) as { readonly binaryPaths?: Record<string, unknown> };
+      if (rawSettings && rawSettings.binaryPaths && typeof rawSettings.binaryPaths === 'object') {
+        for (const [runtimeId, value] of Object.entries(rawSettings.binaryPaths)) {
+          if (typeof value === 'string' && value.trim().length > 0) {
+            customBinaryPaths[runtimeId] = value;
+          }
         }
+      }
+    } catch {
+      customBinaryPaths = {};
+    }
+    const runtimeEntries = await Promise.all(
+      descriptors.map(async (descriptor): Promise<FederationRuntimeInfo | null> => {
+        const customBinaryPath = customBinaryPaths[descriptor.id] ?? null;
+        let probe: Awaited<ReturnType<typeof workspace.runtime.probe>> | null = null;
+        try {
+          probe = await workspace.runtime.probe(descriptor.id);
+        } catch {
+          probe = null;
+        }
+        if (probe?.installed !== true && customBinaryPath === null) {
+          return null;
+        }
+        const health = evaluateRuntimeHealth({
+          descriptor: descriptor as unknown as import('@sidera/runtime').RuntimeDescriptor,
+          probe: probe as unknown as import('@sidera/runtime').RuntimeProbeResult | null,
+          binaryPath: customBinaryPath
+        });
+        return {
+          id: descriptor.id,
+          label: descriptor.brand?.name ?? descriptor.id,
+          installed: probe?.installed === true,
+          ...(probe?.version ? { version: probe.version } : {}),
+          healthy: health.healthy,
+          issueReason: health.issueReason
+        };
       })
+    );
+    const runtimes: FederationRuntimeInfo[] = runtimeEntries.filter(
+      (entry): entry is FederationRuntimeInfo => entry !== null
     );
     const catalog: FederationCatalogSnapshot = {
       roles: workspace.profiles.listProfiles().map(buildRoleCatalogAsset),

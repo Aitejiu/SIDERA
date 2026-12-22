@@ -3,37 +3,47 @@ import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type {
+  RuntimeConfiguredProvider,
   RuntimeDescriptor,
   RuntimeEngine,
   RuntimeModelEntry,
   RuntimeProbeResult,
   RuntimeUpdateInfo
 } from '@sidera/runtime';
-import { ensureDir0700, readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
-import { createHostUsageScanner } from '../../shared/host-usage-scanner.js';
+import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
 import { asRecord, badRequest, notFound, optionalRecord } from '../../shared/http-errors.js';
 import type { OarVersionCheckerPort } from '../../shared/oar-version-checker.js';
 import type {
   HostUsageScannerPort,
-  SideraUsageReaderPort
+  SideraRoleCatalogSummary,
+  SideraUsageReaderPort,
+  SideraUsageRecord
 } from '../../shared/usage-ports.js';
 import { getRuntimeBrand, listRuntimeBrands } from '../../shared/runtime-brands.js';
 import { isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import {
-  createRuntimeUpdateJobManager,
-  type RuntimeUpdateJob
-} from './update-jobs.js';
+  RuntimeStatusCache,
+  type RuntimeNativeStatus
+} from './runtime-status-cache.js';
 import {
-  createUsageAnalyticsManager,
-  type UsageAnalyticsQuery,
-  type UsageScope
-} from './usage-analytics.js';
+  createHostRuntimeUpdater,
+  type RuntimeInstallation,
+  type RuntimeUpdateJobSnapshot,
+  type V2UpdaterHostPort
+} from './runtime-updater.js';
+import {
+  createRuntimeUsageAnalyticsService,
+  type RuntimeAnalyticsQuery,
+  type RuntimeAnalyticsScope,
+  type RuntimeAnalyticsSummary,
+  type RuntimeUsageAnalytics
+} from './usage-analytics/index.js';
 
-export type { RuntimeUpdateJob, RuntimeUpdateJobStatus } from './update-jobs.js';
+export type { RuntimeUpdateJobSnapshot as RuntimeUpdateJob } from './runtime-updater.js';
 export type {
-  UsageAnalyticsQuery,
-  UsageScope
-} from './usage-analytics.js';
+  RuntimeAnalyticsQuery as UsageAnalyticsQuery,
+  RuntimeAnalyticsScope as UsageScope
+} from './usage-analytics/index.js';
 
 export interface RuntimeSettingsFile {
   readonly version: 1;
@@ -47,7 +57,34 @@ interface RuntimeSettingsState {
   readonly preferences: Record<string, string>;
 }
 
-export interface RuntimeOverviewEntry {
+export interface RuntimeHealthState {
+  readonly healthy: boolean;
+  readonly issueReason: string | null;
+}
+
+export function evaluateRuntimeHealth(entry: {
+  readonly descriptor: RuntimeDescriptor;
+  readonly probe: RuntimeProbeResult | null;
+  readonly binaryPath: string | null;
+}): RuntimeHealthState {
+  if (entry.binaryPath !== null && entry.probe?.installed !== true) {
+    return {
+      healthy: false,
+      issueReason: '已登记的可执行文件路径不可用或探测失败'
+    };
+  }
+  if (entry.probe?.installed === true && entry.probe.meetsMinVersion === false) {
+    return {
+      healthy: false,
+      issueReason: entry.descriptor.minVersion
+        ? `版本低于最低要求（当前 ${entry.probe.version || '未知'}，需 >= ${entry.descriptor.minVersion}）`
+        : '当前安装版本不受支持'
+    };
+  }
+  return { healthy: true, issueReason: null };
+}
+
+export interface RuntimeOverviewEntry extends RuntimeHealthState {
   readonly id: string;
   readonly descriptor: RuntimeDescriptor;
   readonly probe: RuntimeProbeResult | null;
@@ -82,7 +119,7 @@ type RuntimeModelWithDefault = RuntimeModelEntry & {
   readonly isDefault?: boolean;
 };
 
-export interface UiRuntimeInstall {
+export interface UiRuntimeInstall extends RuntimeHealthState {
   readonly runtimeId: string;
   readonly kind: string;
   readonly version: string;
@@ -112,6 +149,7 @@ export interface UiUpdateItem {
     | 'up_to_date'
     | 'update_available'
     | 'self_managed'
+    | 'managed_externally'
     | 'unsupported'
     | 'check_failed';
   readonly installedVersion: string;
@@ -128,7 +166,7 @@ export interface UiUpdateJob {
   readonly jobId: string;
   readonly runtimeId: string;
   readonly kind: string;
-  readonly status: RuntimeUpdateJob['status'];
+  readonly status: RuntimeUpdateJobSnapshot['status'];
   readonly previousVersion: string;
   readonly currentVersion: string;
   readonly targetVersion: string;
@@ -139,6 +177,8 @@ export interface UiUpdateJob {
   readonly queuedAt: string;
   readonly migratedRuntimeConfigIds: readonly string[];
   readonly preferenceMigrated: boolean;
+  readonly updatedRuntimeId?: string | null;
+  readonly updated?: boolean;
 }
 
 export function buildUiRuntimeInstall(entry: RuntimeOverviewEntry): UiRuntimeInstall {
@@ -179,6 +219,8 @@ export function buildUiRuntimeInstall(entry: RuntimeOverviewEntry): UiRuntimeIns
       entry.descriptor.binaryNames?.[0] ||
       entry.id,
     installed: Boolean(entry.probe?.installed || entry.binaryPath),
+    healthy: entry.healthy,
+    issueReason: entry.issueReason,
     brand: getRuntimeBrand(entry.id, descriptor.brand?.name || descriptor.label || entry.id),
     capabilities: {
       version: { status: entry.probe?.version ? 'supported' : 'unsupported' },
@@ -201,24 +243,50 @@ export function buildUiRuntimeInstall(entry: RuntimeOverviewEntry): UiRuntimeIns
   };
 }
 
-function buildUiUpdateJob(job: RuntimeUpdateJob): UiUpdateJob {
-  const raw = job as unknown as Record<string, unknown>;
+function toUiUpdateJob(job: RuntimeUpdateJobSnapshot): UiUpdateJob {
   return {
-    jobId: job.id,
+    jobId: job.jobId,
     runtimeId: job.runtimeId,
-    kind: job.runtimeId,
+    kind: job.kind,
     status: job.status,
     previousVersion: job.previousVersion || '',
-    currentVersion: job.installedVersion || '',
-    targetVersion: '',
-    strategyLabel: 'CLI Upgrade',
-    displayCommand: typeof raw.manualCommand === 'string' ? raw.manualCommand : '',
-    outputSummary: job.output || '',
-    errorMessage: job.error || '',
+    currentVersion: job.currentVersion || '',
+    targetVersion: job.targetVersion || '',
+    strategyLabel: job.strategyLabel,
+    displayCommand: job.displayCommand || '',
+    outputSummary: job.outputSummary || '',
+    errorMessage: job.errorMessage || job.reason || '',
     queuedAt: job.queuedAt,
-    migratedRuntimeConfigIds: [],
-    preferenceMigrated: false
+    migratedRuntimeConfigIds: job.migratedRuntimeConfigIds ?? [],
+    preferenceMigrated: job.preferenceMigrated,
+    updatedRuntimeId: job.updatedRuntimeId,
+    updated: job.updated
   };
+}
+
+function toCompatUpdateJob(job: RuntimeUpdateJobSnapshot): Record<string, unknown> {
+  return {
+    ...job,
+    id: job.jobId,
+    installedVersion: job.currentVersion ?? '',
+    output: job.outputSummary ?? '',
+    reason: job.reason ?? job.errorCode ?? null,
+    message: job.errorMessage ?? ''
+  };
+}
+
+function listUniqueJobSnapshots(updater: {
+  getJobsSnapshot?(): Readonly<Record<string, RuntimeUpdateJobSnapshot>>;
+}): readonly RuntimeUpdateJobSnapshot[] {
+  const source = updater.getJobsSnapshot?.() ?? {};
+  const unique = new Map<string, RuntimeUpdateJobSnapshot>();
+  for (const job of Object.values(source)) {
+    if (!job) continue;
+    if (!unique.has(job.jobId)) unique.set(job.jobId, job);
+  }
+  return [...unique.values()].sort((left, right) =>
+    right.queuedAt.localeCompare(left.queuedAt)
+  );
 }
 
 function inferProviderId(runtimeId: string): string {
@@ -238,7 +306,7 @@ function inferProviderId(runtimeId: string): string {
   }
 }
 
-function parseUsageAnalyticsQuery(rawQuery: unknown): UsageAnalyticsQuery {
+function parseUsageAnalyticsQuery(rawQuery: unknown): RuntimeAnalyticsQuery {
   const query = optionalRecord(rawQuery, 'Query parameters');
   let kind = 'all';
   if (query.kind !== undefined && query.kind !== null && query.kind !== '') {
@@ -249,7 +317,7 @@ function parseUsageAnalyticsQuery(rawQuery: unknown): UsageAnalyticsQuery {
     kind = trimmed.length > 0 ? trimmed : 'all';
   }
 
-  let days = 30;
+  let days: 7 | 30 | 90 = 30;
   if (query.days !== undefined && query.days !== null && query.days !== '') {
     const rawDays =
       typeof query.days === 'number'
@@ -263,7 +331,7 @@ function parseUsageAnalyticsQuery(rawQuery: unknown): UsageAnalyticsQuery {
     days = rawDays;
   }
 
-  let scope: UsageScope = 'all';
+  let scope: RuntimeAnalyticsScope = 'all';
   if (query.scope !== undefined && query.scope !== null && query.scope !== '') {
     if (query.scope !== 'all' && query.scope !== 'sidera' && query.scope !== 'local') {
       throw badRequest('scope must be all, sidera, or local');
@@ -304,6 +372,394 @@ function parseUsageAnalyticsQuery(rawQuery: unknown): UsageAnalyticsQuery {
   return { kind, days, scope, provider, refresh };
 }
 
+function mapLegacyTotals(input: {
+  readonly sessions: number;
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+  readonly cacheSavingsUsd: number;
+  readonly unpricedRequests: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly cacheHitRate: number | null;
+  readonly uncachedInputTokens?: number;
+  readonly reasoningTokens?: number;
+  readonly baseCostUsd?: number;
+  readonly pricedRequests?: number;
+  readonly running?: number;
+  readonly failedRequests?: number;
+  readonly completedRequests?: number;
+}): Record<string, unknown> {
+  return {
+    sessions: input.sessions,
+    requests: input.requests,
+    inputTokens: input.inputTokens,
+    outputTokens: input.outputTokens,
+    cacheReadTokens: input.cacheReadTokens,
+    cacheWriteTokens: input.cacheWriteTokens,
+    totalTokens: input.totalTokens,
+    costUsd: input.costUsd,
+    cacheSavingsUsd: input.cacheSavingsUsd,
+    unpricedRequests: input.unpricedRequests,
+    failedRequests: input.failedRequests ?? input.failed,
+    completedRequests: input.completedRequests ?? input.succeeded,
+    cacheHitRate: input.cacheHitRate ?? 0,
+    succeeded: input.succeeded,
+    failed: input.failed,
+    running: input.running ?? 0,
+    uncachedInputTokens: input.uncachedInputTokens ?? 0,
+    reasoningTokens: input.reasoningTokens ?? 0,
+    baseCostUsd: input.baseCostUsd ?? 0,
+    pricedRequests: input.pricedRequests ?? 0
+  };
+}
+
+function toUiUsageResponse(summary: RuntimeAnalyticsSummary): Record<string, unknown> {
+  return {
+    computedAt: summary.computedAt,
+    stale: summary.stale,
+    refreshing: summary.refreshing,
+    days: summary.days,
+    scope: summary.scope,
+    kind: summary.kind,
+    availableProviders: summary.availableProviders.map((provider) => ({
+      providerId: provider.providerId,
+      requests: provider.requests,
+      totalTokens: provider.totalTokens,
+      costUsd: provider.costUsd
+    })),
+    totals: {
+      sessions: summary.totals.sessions,
+      requests: summary.totals.requests,
+      succeeded: summary.totals.succeeded,
+      failed: summary.totals.failed,
+      running: summary.totals.running,
+      inputTokens: summary.totals.inputTokens,
+      uncachedInputTokens: summary.totals.uncachedInputTokens,
+      cacheReadTokens: summary.totals.cacheReadTokens,
+      cacheWriteTokens: summary.totals.cacheWriteTokens,
+      outputTokens: summary.totals.outputTokens,
+      reasoningTokens: summary.totals.reasoningTokens,
+      totalTokens: summary.totals.totalTokens,
+      cacheHitRate: summary.totals.cacheHitRate,
+      costUsd: summary.totals.costUsd,
+      baseCostUsd: summary.totals.baseCostUsd,
+      cacheSavingsUsd: summary.totals.cacheSavingsUsd,
+      pricedRequests: summary.totals.pricedRequests,
+      unpricedRequests: summary.totals.unpricedRequests
+    },
+    series: summary.series.map((day) => ({
+      date: day.date,
+      sessions: day.sessions,
+      requests: day.requests,
+      totalTokens: day.totalTokens,
+      costUsd: day.costUsd,
+      byModel: day.byModel.map((slice) => ({
+        modelKey: slice.modelKey,
+        providerId: slice.providerId,
+        modelId: slice.modelId,
+        requests: slice.requests,
+        totalTokens: slice.totalTokens,
+        costUsd: slice.costUsd
+      })),
+      byProvider: day.byProvider.map((slice) => ({
+        providerId: slice.providerId,
+        requests: slice.requests,
+        totalTokens: slice.totalTokens,
+        costUsd: slice.costUsd
+      })),
+      byRuntimeKind: day.byRuntimeKind.map((slice) => ({
+        kind: slice.kind,
+        requests: slice.requests,
+        totalTokens: slice.totalTokens,
+        costUsd: slice.costUsd
+      }))
+    })),
+    byModel: summary.byModel.map((row) => ({
+      modelKey: row.modelKey,
+      modelId: row.modelId,
+      providerId: row.providerId,
+      runtimeKinds: row.runtimeKinds,
+      sessions: row.sessions,
+      requests: row.requests,
+      inputTokens: row.inputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheWriteTokens: row.cacheWriteTokens,
+      outputTokens: row.outputTokens,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      baseCostUsd: row.baseCostUsd,
+      cacheSavingsUsd: row.cacheSavingsUsd,
+      priced: row.priced
+    })),
+    byProvider: summary.byProvider.map((row) => ({
+      providerId: row.providerId,
+      sessions: row.sessions,
+      requests: row.requests,
+      inputTokens: row.inputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheWriteTokens: row.cacheWriteTokens,
+      outputTokens: row.outputTokens,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      priced: row.priced,
+      unpricedRequests: row.unpricedRequests
+    })),
+    byRuntimeKind: summary.byRuntimeKind.map((row) => ({
+      kind: row.kind,
+      sessions: row.sessions,
+      requests: row.requests,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      priced: row.priced,
+      unpricedRequests: row.unpricedRequests
+    })),
+    byRole: summary.byRole.map((row) => ({
+      roleId: row.roleId,
+      name: row.name,
+      sessions: row.sessions,
+      requests: row.requests,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      priced: true
+    }))
+  };
+}
+
+function toLegacyUsageResponse(summary: RuntimeAnalyticsSummary): Record<string, unknown> {
+  const availableProviders = summary.availableProviders
+    .map((provider) => provider.providerId)
+    .sort((left, right) => left.localeCompare(right));
+  const totals = mapLegacyTotals({
+    sessions: summary.totals.sessions,
+    requests: summary.totals.requests,
+    inputTokens: summary.totals.inputTokens,
+    outputTokens: summary.totals.outputTokens,
+    cacheReadTokens: summary.totals.cacheReadTokens,
+    cacheWriteTokens: summary.totals.cacheWriteTokens,
+    totalTokens: summary.totals.totalTokens,
+    costUsd: summary.totals.costUsd,
+    cacheSavingsUsd: summary.totals.cacheSavingsUsd,
+    unpricedRequests: summary.totals.unpricedRequests,
+    succeeded: summary.totals.succeeded,
+    failed: summary.totals.failed,
+    cacheHitRate: summary.totals.cacheHitRate,
+    uncachedInputTokens: summary.totals.uncachedInputTokens,
+    reasoningTokens: summary.totals.reasoningTokens,
+    baseCostUsd: summary.totals.baseCostUsd,
+    pricedRequests: summary.totals.pricedRequests,
+    running: summary.totals.running,
+    failedRequests: summary.totals.failed,
+    completedRequests: summary.totals.succeeded
+  });
+  const mapScopeCounter = (counter: {
+    readonly sessions: number;
+    readonly requests: number;
+    readonly totalTokens: number;
+    readonly costUsd: number;
+  }): Record<string, unknown> =>
+    mapLegacyTotals({
+      sessions: counter.sessions,
+      requests: counter.requests,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: counter.totalTokens,
+      costUsd: counter.costUsd,
+      cacheSavingsUsd: 0,
+      unpricedRequests: 0,
+      succeeded: counter.requests,
+      failed: 0,
+      cacheHitRate: null
+    });
+
+  const byModel = summary.byModel.map((row) => {
+    const legacyTotals = mapLegacyTotals({
+      sessions: row.sessions,
+      requests: row.requests,
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheWriteTokens: row.cacheWriteTokens,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      cacheSavingsUsd: row.cacheSavingsUsd,
+      unpricedRequests: row.priced ? 0 : row.requests,
+      succeeded: row.requests,
+      failed: 0,
+      cacheHitRate:
+        row.inputTokens > 0 ? Math.min(1, row.cacheReadTokens / row.inputTokens) : null,
+      baseCostUsd: row.baseCostUsd,
+      pricedRequests: row.priced ? row.requests : 0
+    });
+    return {
+      ...legacyTotals,
+      ...row,
+      key: row.modelId,
+      label: row.modelId,
+      model: row.modelId,
+      provider: row.providerId,
+      runtimeKind: row.runtimeKinds[0],
+      sessions: row.sessions,
+      requests: row.requests,
+      inputTokens: row.inputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheWriteTokens: row.cacheWriteTokens,
+      outputTokens: row.outputTokens,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      cacheSavingsUsd: row.cacheSavingsUsd,
+      unpricedRequests: row.priced ? 0 : row.requests,
+      failedRequests: 0,
+      completedRequests: row.requests,
+      cacheHitRate:
+        row.inputTokens > 0 ? Math.min(1, row.cacheReadTokens / row.inputTokens) : 0
+    };
+  });
+  const byProvider = summary.byProvider.map((row) => {
+    const legacyTotals = mapLegacyTotals({
+      sessions: row.sessions,
+      requests: row.requests,
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheWriteTokens: row.cacheWriteTokens,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      cacheSavingsUsd: 0,
+      unpricedRequests: row.unpricedRequests,
+      succeeded: row.requests,
+      failed: 0,
+      cacheHitRate:
+        row.inputTokens > 0 ? Math.min(1, row.cacheReadTokens / row.inputTokens) : null
+    });
+    return {
+      ...legacyTotals,
+      ...row,
+      key: row.providerId,
+      label: row.providerId,
+      provider: row.providerId,
+      unpricedRequests: row.unpricedRequests,
+      failedRequests: 0,
+      completedRequests: row.requests,
+      cacheHitRate:
+        row.inputTokens > 0 ? Math.min(1, row.cacheReadTokens / row.inputTokens) : 0
+    };
+  });
+  const byRuntimeKind = summary.byRuntimeKind.map((row) => ({
+    ...mapLegacyTotals({
+      sessions: row.sessions,
+      requests: row.requests,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      cacheSavingsUsd: 0,
+      unpricedRequests: row.unpricedRequests,
+      succeeded: row.requests,
+      failed: 0,
+      cacheHitRate: null
+    }),
+    ...row,
+    key: row.kind,
+    label: row.kind,
+    runtimeKind: row.kind,
+    unpricedRequests: row.unpricedRequests,
+    failedRequests: 0,
+    completedRequests: row.requests
+  }));
+  const byRole = summary.byRole.map((row) => ({
+    ...mapLegacyTotals({
+      sessions: row.sessions,
+      requests: row.requests,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: row.totalTokens,
+      costUsd: row.costUsd,
+      cacheSavingsUsd: 0,
+      unpricedRequests: 0,
+      succeeded: row.requests,
+      failed: 0,
+      cacheHitRate: null
+    }),
+    ...row,
+    key: row.roleId,
+    label: row.name,
+    roleId: row.roleId,
+    roleName: row.name,
+    name: row.name,
+    failedRequests: 0,
+    completedRequests: row.requests
+  }));
+  const series = summary.series.map((day) => ({
+    date: day.date,
+    totals: mapLegacyTotals({
+      sessions: day.sessions,
+      requests: day.requests,
+      inputTokens: day.inputTokens,
+      outputTokens: day.outputTokens,
+      cacheReadTokens: day.cacheReadTokens,
+      cacheWriteTokens: day.cacheWriteTokens,
+      totalTokens: day.totalTokens,
+      costUsd: day.costUsd,
+      cacheSavingsUsd: 0,
+      unpricedRequests: 0,
+      succeeded: day.requests,
+      failed: 0,
+      cacheHitRate:
+        day.inputTokens > 0 ? Math.min(1, day.cacheReadTokens / day.inputTokens) : null
+    }),
+    byModel: Object.fromEntries(
+      day.byModel.map((slice) => [
+        slice.modelId,
+        {
+          requests: slice.requests,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          totalTokens: slice.totalTokens,
+          costUsd: slice.costUsd
+        }
+      ])
+    ),
+    byProvider: day.byProvider,
+    byRuntimeKind: day.byRuntimeKind,
+    tokens: day.totalTokens,
+    totalTokens: day.totalTokens,
+    costUsd: day.costUsd
+  }));
+
+  return {
+    computedAt: summary.computedAt,
+    days: summary.days,
+    scope: summary.scope,
+    kind: summary.kind,
+    provider: summary.providerFilter,
+    stale: summary.stale,
+    refreshing: summary.refreshing,
+    totals,
+    sourceTotals: {
+      sidera: mapScopeCounter(summary.scopeTotals.sidera),
+      local: mapScopeCounter(summary.scopeTotals.local)
+    },
+    series,
+    byModel,
+    byProvider,
+    byRuntimeKind,
+    byRole,
+    availableProviders
+  };
+}
+
 export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesModule {
   const { runtimeEngine, runtimeHostEnv, oarVersionChecker } = options;
   const checkUpdateTimeoutMs = options.checkUpdateTimeoutMs ?? 4_500;
@@ -312,6 +768,9 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
   const l4Dir = path.join(dataDir, 'l4');
   const settingsPath = path.join(l4Dir, 'runtime-settings.json');
   const shimsDir = path.join(l4Dir, 'bin-shims');
+  const statusCache = new RuntimeStatusCache({
+    filePath: path.join(l4Dir, 'runtime-status-cache.json')
+  });
 
   const loadSettings = (): RuntimeSettingsState => {
     const raw = readJsonFile<Partial<RuntimeSettingsFile> | null>(settingsPath, null);
@@ -336,95 +795,31 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
 
   let settings = loadSettings();
   const probes = new Map<string, RuntimeProbeResult>();
-  const initialOverrideEnv = new Map<string, string | undefined>();
-  for (const descriptor of runtimeEngine.listDescriptors()) {
-    if (descriptor.binaryOverrideEnv) {
-      initialOverrideEnv.set(descriptor.binaryOverrideEnv, runtimeHostEnv[descriptor.binaryOverrideEnv]);
-    }
-  }
 
-  const ensureShimsDir = (): void => {
-    ensureDir0700(shimsDir);
+  const cleanupLegacyBinShims = (): void => {
     try {
-      fs.chmodSync(shimsDir, 0o700);
-    } catch {
-      // Best-effort mode enforcement.
-    }
-  };
-
-  const prependShimsToPath = (): void => {
-    ensureShimsDir();
-    const current = runtimeHostEnv.PATH ?? '';
-    if (current === shimsDir || current.startsWith(`${shimsDir}${path.delimiter}`)) return;
-    runtimeHostEnv.PATH = current.length > 0 ? `${shimsDir}${path.delimiter}${current}` : shimsDir;
-  };
-
-  const removePathIfExists = (targetPath: string): void => {
-    try {
-      fs.lstatSync(targetPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
-      throw err;
-    }
-    try {
-      fs.unlinkSync(targetPath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') return;
-      if (code === 'EISDIR' || code === 'EPERM') {
-        fs.rmSync(targetPath, { recursive: true, force: true });
-        return;
-      }
-      throw err;
-    }
-  };
-
-  const safeShimNames = (descriptor: RuntimeDescriptor): readonly string[] => {
-    const names = new Set<string>();
-    const addName = (raw: unknown): void => {
-      if (typeof raw !== 'string') return;
-      const trimmed = raw.trim();
-      if (
-        trimmed.length === 0 ||
-        trimmed === '.' ||
-        trimmed === '..' ||
-        trimmed.includes('/') ||
-        trimmed.includes('\\') ||
-        trimmed.includes('\0')
-      ) {
-        return;
-      }
-      names.add(trimmed);
-    };
-    addName(descriptor.id);
-    for (const name of descriptor.binaryNames ?? []) addName(name);
-    return [...names];
-  };
-
-  const applyOverride = (descriptor: RuntimeDescriptor, binaryPath: string | null): void => {
-    ensureShimsDir();
-    const shimNames = safeShimNames(descriptor);
-    for (const name of shimNames) {
-      removePathIfExists(path.join(shimsDir, name));
-    }
-    if (binaryPath !== null) {
-      for (const name of shimNames) {
-        fs.symlinkSync(binaryPath, path.join(shimsDir, name));
-      }
-    }
-    if (descriptor.binaryOverrideEnv) {
-      if (binaryPath !== null) {
-        runtimeHostEnv[descriptor.binaryOverrideEnv] = binaryPath;
-      } else {
-        const original = initialOverrideEnv.get(descriptor.binaryOverrideEnv);
-        if (original !== undefined) {
-          runtimeHostEnv[descriptor.binaryOverrideEnv] = original;
-        } else {
-          delete runtimeHostEnv[descriptor.binaryOverrideEnv];
+      const stat = fs.lstatSync(shimsDir);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return;
+      for (const entry of fs.readdirSync(shimsDir)) {
+        if (entry === 'sidera') continue;
+        try {
+          fs.rmSync(path.join(shimsDir, entry), { recursive: true, force: true });
+        } catch {
+          // Best-effort legacy shim cleanup.
         }
       }
+    } catch {
+      // Legacy shim directory is optional and normally absent.
     }
-    prependShimsToPath();
+  };
+
+  const applyBinaryOverride = (descriptor: RuntimeDescriptor, binaryPath: string | null): void => {
+    const engine = runtimeEngine as RuntimeEngine & {
+      setBinaryOverride?: (runtimeId: string, value: string | null) => void;
+    };
+    if (typeof engine.setBinaryOverride === 'function') {
+      engine.setBinaryOverride(descriptor.id, binaryPath);
+    }
   };
 
   const saveSettings = (): void => {
@@ -435,28 +830,16 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
     });
   };
 
-  // Apply persisted binary path overrides on boot.
-  prependShimsToPath();
-  const activeShimNames = new Set<string>();
+  cleanupLegacyBinShims();
   for (const [runtimeId, binaryPath] of Object.entries(settings.binaryPaths)) {
     const descriptor = runtimeEngine.getDescriptor(runtimeId);
     if (descriptor) {
-      for (const name of safeShimNames(descriptor)) activeShimNames.add(name);
       try {
-        applyOverride(descriptor, binaryPath);
+        applyBinaryOverride(descriptor, binaryPath);
       } catch {
-        // Keep booting even if a persisted shim target became unavailable.
+        // Keep booting even if a persisted override cannot be applied.
       }
     }
-  }
-  // Sweep stale shims for overrides that were removed outside the API.
-  try {
-    for (const entry of fs.readdirSync(shimsDir)) {
-      if (entry === 'sidera' || activeShimNames.has(entry)) continue;
-      removePathIfExists(path.join(shimsDir, entry));
-    }
-  } catch {
-    // Best-effort stale shim cleanup.
   }
 
   const getDescriptorOrThrow = (runtimeId: string): RuntimeDescriptor => {
@@ -594,12 +977,19 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
     return models;
   };
 
-  const overviewEntry = (descriptor: RuntimeDescriptor): RuntimeOverviewEntry => ({
-    id: descriptor.id,
-    descriptor,
-    probe: probes.get(descriptor.id) ?? null,
-    binaryPath: settings.binaryPaths[descriptor.id] ?? null
-  });
+  const overviewEntry = (descriptor: RuntimeDescriptor): RuntimeOverviewEntry => {
+    const probe = probes.get(descriptor.id) ?? null;
+    const binaryPath = settings.binaryPaths[descriptor.id] ?? null;
+    const health = evaluateRuntimeHealth({ descriptor, probe, binaryPath });
+    return {
+      id: descriptor.id,
+      descriptor,
+      probe,
+      binaryPath,
+      healthy: health.healthy,
+      issueReason: health.issueReason
+    };
+  };
 
   const overviewEntries = (): readonly RuntimeOverviewEntry[] =>
     runtimeEngine.listDescriptors().map(overviewEntry);
@@ -620,7 +1010,7 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
     const configured = entries.filter(
       (entry) => entry.probe?.installed === true || entry.binaryPath !== null
     );
-    return (configured.length > 0 ? configured : entries).map(buildUiRuntimeInstall);
+    return configured.map(buildUiRuntimeInstall);
   };
 
   const validateExecutablePath = (raw: string): string => {
@@ -643,123 +1033,136 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
     return target;
   };
 
-  const checkRuntimeUpdate = async (
-    runtimeId: string
-  ): Promise<{ readonly info: RuntimeUpdateInfo | null; readonly failed: boolean; readonly error?: string }> => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const timeoutPromise = new Promise<{ readonly timedOut: true }>((resolve) => {
-        timer = setTimeout(() => resolve({ timedOut: true }), checkUpdateTimeoutMs);
-      });
-      const result = await Promise.race([
-        Promise.resolve()
-          .then(() => runtimeEngine.checkUpdate(runtimeId))
-          .then((info) => ({ timedOut: false as const, info })),
-        timeoutPromise
-      ]);
-      if (result.timedOut) return { info: null, failed: false };
-      return { info: result.info ?? null, failed: false };
-    } catch (error) {
-      return {
-        info: null,
-        failed: true,
-        error: error instanceof Error ? error.message : String(error)
-      };
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
-  };
-
-  const buildUiUpdateItem = async (entry: RuntimeOverviewEntry): Promise<UiUpdateItem> => {
-    const checkedAt = new Date().toISOString();
-    const probeVersion = entry.probe?.version;
-    const checked = await checkRuntimeUpdate(entry.id);
-    if (checked.failed) {
-      return {
-        runtimeId: entry.id,
-        kind: entry.id,
-        status: 'check_failed',
-        installedVersion: probeVersion || '0.0.0',
-        latestVersion: '',
-        updateAvailable: false,
-        canOneClickUpdate: false,
-        strategyLabel: 'CLI Upgrade',
-        displayCommand: '',
-        checkedAt,
-        reason: checked.error || 'check_failed'
-      };
-    }
-    const info = checked.info;
-    if (!info) {
-      return {
-        runtimeId: entry.id,
-        kind: entry.id,
-        status: 'unsupported',
-        installedVersion: probeVersion || '0.0.0',
-        latestVersion: probeVersion || '0.0.0',
-        updateAvailable: false,
-        canOneClickUpdate: false,
-        strategyLabel: 'CLI Upgrade',
-        displayCommand: '',
-        checkedAt,
-        reason: ''
-      };
-    }
-    const installedVersion = info.currentVersion || probeVersion || '0.0.0';
-    const latestVersion = info.latestVersion || installedVersion;
-    const updateAvailable = info.updateAvailable === true;
-    const status = info.managedExternally
-      ? 'self_managed'
-      : updateAvailable
-        ? 'update_available'
-        : 'up_to_date';
-    return {
-      runtimeId: entry.id,
-      kind: entry.id,
-      status,
-      installedVersion,
-      latestVersion,
-      updateAvailable,
-      canOneClickUpdate: status === 'update_available',
-      strategyLabel: 'CLI Upgrade',
-      displayCommand: '',
-      checkedAt,
-      reason: info.unavailableReason || ''
-    };
-  };
-
-  let cachedUpdates: { fetchedAtMs: number; items: Record<string, UiUpdateItem> } | null = null;
-  const UPDATE_CACHE_TTL_MS = 60_000;
-
-  const hostUsageScanner =
-    options.hostUsageScanner ??
-    createHostUsageScanner(
-      options.hostHomeDir ? { hostHomeDir: options.hostHomeDir } : {}
-    );
-  const usageAnalytics = createUsageAnalyticsManager({
-    dataDir,
-    ...(options.hostHomeDir ? { hostHomeDir: options.hostHomeDir } : {}),
-    ...(options.sideraUsageReader ? { sideraUsageReader: options.sideraUsageReader } : {}),
-    hostUsageScanner,
-    ...(options.usageCacheTtlMs !== undefined
-      ? { cacheTtlMs: options.usageCacheTtlMs }
-      : {})
+  const toUpdaterInstallation = (entry: RuntimeOverviewEntry): RuntimeInstallation => ({
+    runtimeId: entry.id,
+    kind: entry.id,
+    version: entry.probe?.version || '0.0.0',
+    executablePath:
+      entry.binaryPath ||
+      entry.probe?.binaryPath ||
+      entry.descriptor.binaryNames?.[0] ||
+      entry.id,
+    registeredAt: '1970-01-01T00:00:00.000Z'
   });
-  const updateJobs = createRuntimeUpdateJobManager({
-    runtimeEngine,
-    dataDir,
-    refreshProbe,
+
+  const hostPort: V2UpdaterHostPort = {
+    async listInstallations(): Promise<readonly RuntimeInstallation[]> {
+      await ensureProbes();
+      return overviewEntries()
+        .filter((entry) => entry.probe?.installed === true || entry.binaryPath !== null)
+        .map(toUpdaterInstallation);
+    },
+    async describeInstallation(runtimeId: string): Promise<RuntimeInstallation> {
+      await ensureProbes();
+      const descriptor = getDescriptorOrThrow(runtimeId);
+      return toUpdaterInstallation(overviewEntry(descriptor));
+    },
+    async checkUpdate(runtimeId: string) {
+      const engine = runtimeEngine as RuntimeEngine & {
+        checkUpdate?: (id: string) => Promise<RuntimeUpdateInfo | null>;
+      };
+      if (typeof engine.checkUpdate !== 'function') return null;
+      return checkUpdateWithTimeout(runtimeId);
+    },
+    async upgrade(runtimeId, upgradeOptions) {
+      const engine = runtimeEngine as RuntimeEngine & {
+        upgrade?: (
+          id: string,
+          opts?: { readonly signal?: AbortSignal }
+        ) => Promise<{
+          readonly runtimeId?: string;
+          readonly kind: 'upgraded' | 'up_to_date' | 'failed' | 'unsupported';
+          readonly previousVersion?: string;
+          readonly installedVersion?: string;
+          readonly reason?: string;
+          readonly output?: string;
+        }>;
+      };
+      if (typeof engine.upgrade !== 'function') {
+        return { runtimeId, kind: 'unsupported', reason: 'upgrade_not_supported' };
+      }
+      const result = await engine.upgrade(
+        runtimeId,
+        upgradeOptions?.signal ? { signal: upgradeOptions.signal } : {}
+      );
+      return result ?? { runtimeId, kind: 'unsupported', reason: 'upgrade_not_supported' };
+    },
+    async refreshProbe(runtimeId: string): Promise<void> {
+      try {
+        await refreshProbe(runtimeId);
+      } catch {
+        // Best-effort probe refresh after upgrade.
+      }
+    }
+  };
+
+  const runtimeUpdater = createHostRuntimeUpdater({
+    host: hostPort,
+    jobStorePath: path.join(l4Dir, 'runtime-update-jobs.json'),
     onJobChanged: () => {
-      cachedUpdates = null;
       options.uiEvents?.publish('runtimes.updates_changed', {});
     }
   });
+
+  const usageAnalytics: RuntimeUsageAnalytics = createRuntimeUsageAnalyticsService({
+    dataDir,
+    ...(options.sideraUsageReader !== undefined
+      ? { sideraUsageReader: options.sideraUsageReader }
+      : {}),
+    ...(options.hostUsageScanner !== undefined
+      ? { hostUsageScanner: options.hostUsageScanner }
+      : {}),
+    ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
+    nativeHistoricalUsage:
+      options.hostUsageScanner !== undefined
+        ? { enabled: false }
+        : {
+            enabled: true,
+            ...(options.hostHomeDir !== undefined ? { homeDir: options.hostHomeDir } : {})
+          },
+    ...(options.usageCacheTtlMs !== undefined
+      ? { usageCacheTtlMs: options.usageCacheTtlMs }
+      : {}),
+    onUpdated: (computedAt) => {
+      options.uiEvents?.publish('runtimes.usage_updated', { computedAt });
+    }
+  });
+
+  const fetchAuthNativeStatus = async (
+    runtimeId: string,
+    executablePath: string,
+    version: string
+  ): Promise<RuntimeNativeStatus> => {
+    const [auth, models] = await Promise.all([
+      runtimeEngine.authStatus(runtimeId),
+      resolveRuntimeModels(runtimeId)
+    ]);
+    const configuredProviders = (
+      auth as { readonly configuredProviders?: readonly RuntimeConfiguredProvider[] }
+    ).configuredProviders;
+    return {
+      runtimeId,
+      executablePath,
+      executableVersion: version,
+      checkedAt: new Date().toISOString(),
+      models: models.map((model) => ({ ...model })),
+      auth: {
+        status: auth.authenticated ? 'present' : 'missing',
+        ...(auth.method !== undefined ? { method: auth.method } : {}),
+        ...(auth.accountLabel !== undefined ? { accountLabel: auth.accountLabel } : {}),
+        ...(auth.detail !== undefined ? { detail: auth.detail } : {}),
+        ...(Array.isArray(configuredProviders) ? { configuredProviders } : {})
+      }
+    };
+  };
 
   return {
     name: 'runtimes',
 
     dispose(): void {
-      updateJobs.dispose();
+      void runtimeUpdater.close();
+      void statusCache.close();
+      void usageAnalytics.close();
     },
 
     register(app: FastifyInstance): void {
@@ -788,7 +1191,7 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
           throw badRequest('executablePath must be a non-empty string');
         }
         const target = validateExecutablePath(body.executablePath.trim());
-        applyOverride(descriptor, target);
+        applyBinaryOverride(descriptor, target);
         settings = {
           ...settings,
           binaryPaths: { ...settings.binaryPaths, [descriptor.id]: target }
@@ -801,7 +1204,6 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
 
       app.post('/api/runtimes/sync', async () => {
         await refreshAllProbes();
-        cachedUpdates = null;
         options.uiEvents?.publish('catalog.changed', { resource: 'runtimes' });
         return wrapUiData({ synced: true, count: buildUiInstalls().length });
       });
@@ -849,51 +1251,56 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
           }
         }
         await ensureProbes();
-        if (
-          !refresh &&
-          cachedUpdates !== null &&
-          Date.now() - cachedUpdates.fetchedAtMs < UPDATE_CACHE_TTL_MS
-        ) {
-          const jobsRecord: Record<string, UiUpdateJob> = {};
-          for (const job of updateJobs.list()) jobsRecord[job.id] = buildUiUpdateJob(job);
-          return wrapUiData({ items: cachedUpdates.items, jobs: jobsRecord });
-        }
-        const entries = overviewEntries().filter(
-          (entry) => entry.probe?.installed === true || entry.binaryPath !== null
-        );
+        const result = await runtimeUpdater.checkAll({ refresh });
         const items: Record<string, UiUpdateItem> = {};
-        for (const entry of entries) {
-          items[entry.id] = await buildUiUpdateItem(entry);
+        for (const [runtimeId, info] of Object.entries(result.items)) {
+          items[runtimeId] = {
+            runtimeId: info.runtimeId,
+            kind: info.kind,
+            status: info.status,
+            installedVersion: info.installedVersion,
+            latestVersion: info.latestVersion ?? '',
+            updateAvailable: info.updateAvailable,
+            canOneClickUpdate: info.canOneClickUpdate,
+            strategyLabel: info.strategyLabel,
+            displayCommand: info.displayCommand ?? '',
+            checkedAt: info.checkedAt,
+            reason: info.reason ?? ''
+          };
         }
-        cachedUpdates = { fetchedAtMs: Date.now(), items };
-        const jobsRecord: Record<string, UiUpdateJob> = {};
-        for (const job of updateJobs.list()) jobsRecord[job.id] = buildUiUpdateJob(job);
-        return wrapUiData({ items, jobs: jobsRecord });
+        const jobs: Record<string, UiUpdateJob> = {};
+        for (const job of listUniqueJobSnapshots(runtimeUpdater)) {
+          jobs[job.jobId] = toUiUpdateJob(job);
+        }
+        return wrapUiData({ items, jobs });
       });
 
       app.post('/api/runtimes/updates/batch', async (request) => {
         const body = asRecord(request.body);
-        if (!Array.isArray(body.runtimeIds)) {
-          throw badRequest('runtimeIds must be an array of runtime IDs');
-        }
-        const seen = new Set<string>();
-        const requested: string[] = [];
-        for (const entry of body.runtimeIds) {
-          if (typeof entry !== 'string' || entry.trim().length === 0) {
-            throw badRequest('runtimeIds entries must be non-empty strings');
+        let runtimeIds: string[] | undefined;
+        if (body.runtimeIds !== undefined && body.runtimeIds !== null) {
+          if (!Array.isArray(body.runtimeIds)) {
+            throw badRequest('runtimeIds must be an array of runtime IDs');
           }
-          const id = entry.trim();
-          if (seen.has(id)) continue;
-          seen.add(id);
-          getDescriptorOrThrow(id);
-          requested.push(id);
+          const seen = new Set<string>();
+          const requested: string[] = [];
+          for (const entry of body.runtimeIds) {
+            if (typeof entry !== 'string' || entry.trim().length === 0) {
+              throw badRequest('runtimeIds entries must be non-empty strings');
+            }
+            const id = entry.trim();
+            if (seen.has(id)) continue;
+            seen.add(id);
+            getDescriptorOrThrow(id);
+            requested.push(id);
+          }
+          runtimeIds = requested;
         }
-        const jobs = requested.length > 0 ? updateJobs.enqueue(requested) : [];
-        if (jobs.length > 0) {
-          cachedUpdates = null;
-          options.uiEvents?.publish('runtimes.updates_changed', {});
-        }
-        return wrapUiData({ jobs: jobs.map(buildUiUpdateJob) });
+        const result = await runtimeUpdater.startBatchUpdates?.({
+          ...(runtimeIds !== undefined ? { runtimeIds } : {}),
+          ...(body.force === true ? { force: true } : {})
+        });
+        return wrapUiData({ jobs: (result?.jobs ?? []).map(toUiUpdateJob) });
       });
 
       app.post('/api/runtimes/:runtimeId/update', async (request) => {
@@ -901,75 +1308,27 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
         const runtimeId = typeof params.runtimeId === 'string' ? params.runtimeId.trim() : '';
         if (runtimeId.length === 0) throw badRequest('runtimeId is required');
         getDescriptorOrThrow(runtimeId);
-        const jobs = updateJobs.enqueue([runtimeId]);
-        cachedUpdates = null;
-        options.uiEvents?.publish('runtimes.updates_changed', {});
-        return wrapUiData(buildUiUpdateJob(jobs[0]!));
+        const body = optionalRecord(request.body);
+        const result = await runtimeUpdater.startBatchUpdates?.({
+          runtimeIds: [runtimeId],
+          ...(body.force === true ? { force: true } : {})
+        });
+        const job = result?.jobs[0];
+        if (!job) {
+          throw badRequest('无法创建更新任务');
+        }
+        return wrapUiData(toUiUpdateJob(job));
       });
 
       app.get('/api/runtimes/usage', async (request) => {
         const query = parseUsageAnalyticsQuery(request.query);
-        const analytics = await usageAnalytics.getAnalytics(query);
-        if (!isUiClientRequest(request)) return analytics;
-        return wrapUiData({
-          computedAt: analytics.computedAt,
-          refreshing: false,
-          availableProviders: analytics.availableProviders.map((providerId) => ({ providerId })),
-          totals: {
-            ...analytics.totals,
-            succeeded: analytics.totals.completedRequests,
-            failed: analytics.totals.failedRequests
-          },
-          series: analytics.series.map((day) => ({
-            date: day.date,
-            totalTokens: day.totals.totalTokens,
-            costUsd: day.totals.costUsd,
-            byModel: Object.entries(day.byModel).map(([modelKey, bucket]) => ({
-              modelKey,
-              totalTokens: bucket.totalTokens,
-              costUsd: bucket.costUsd
-            }))
-          })),
-          byModel: analytics.byModel.map((row) => ({
-            modelKey: `${row.provider || 'unknown'}/${row.key}`,
-            modelId: row.model || row.key,
-            providerId: row.provider || 'unknown',
-            sessions: row.sessions,
-            requests: row.requests,
-            totalTokens: row.totalTokens,
-            costUsd: row.costUsd,
-            priced: row.unpricedRequests < row.requests || row.costUsd > 0
-          })),
-          byProvider: analytics.byProvider.map((row) => ({
-            providerId: row.key,
-            sessions: row.sessions,
-            requests: row.requests,
-            totalTokens: row.totalTokens,
-            costUsd: row.costUsd,
-            priced: true
-          })),
-          byRuntimeKind: analytics.byRuntimeKind.map((row) => ({
-            kind: row.key,
-            sessions: row.sessions,
-            requests: row.requests,
-            totalTokens: row.totalTokens,
-            costUsd: row.costUsd,
-            priced: true
-          })),
-          byRole: analytics.byRole.map((row) => ({
-            roleId: row.roleId || row.key,
-            name: row.roleName || row.label,
-            sessions: row.sessions,
-            requests: row.requests,
-            totalTokens: row.totalTokens,
-            costUsd: row.costUsd,
-            priced: true
-          }))
-        });
+        const analytics = await usageAnalytics.getSummary(query);
+        if (!isUiClientRequest(request)) return toLegacyUsageResponse(analytics);
+        return wrapUiData(toUiUsageResponse(analytics));
       });
 
       app.get('/api/runtimes/update-jobs', async () => ({
-        jobs: updateJobs.list()
+        jobs: listUniqueJobSnapshots(runtimeUpdater).map(toCompatUpdateJob)
       }));
 
       app.post('/api/runtimes/update-jobs', async (request) => {
@@ -1004,8 +1363,8 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
         if (runtimeIds.length === 0) {
           return { jobs: [] };
         }
-        const jobs = updateJobs.enqueue(runtimeIds);
-        return { jobs };
+        const result = await runtimeUpdater.startBatchUpdates?.({ runtimeIds });
+        return { jobs: (result?.jobs ?? []).map(toCompatUpdateJob) };
       });
 
       app.post('/api/runtimes/probe', async (request) => {
@@ -1056,7 +1415,7 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
           }
         }
 
-        applyOverride(descriptor, target);
+        applyBinaryOverride(descriptor, target);
         const nextBinaryPaths = { ...settings.binaryPaths };
         if (target !== null) {
           nextBinaryPaths[runtimeId] = target;
@@ -1079,39 +1438,76 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
         const params = (request.params ?? {}) as { runtimeId?: string };
         const runtimeId = typeof params.runtimeId === 'string' ? params.runtimeId.trim() : '';
         if (runtimeId.length === 0) throw badRequest('runtimeId is required');
-        getDescriptorOrThrow(runtimeId);
-        const [auth, models] = await Promise.all([
-          runtimeEngine.authStatus(runtimeId),
-          resolveRuntimeModels(runtimeId)
-        ]);
-        const providerId = inferProviderId(runtimeId);
+        const descriptor = getDescriptorOrThrow(runtimeId);
+        const entry = overviewEntry(descriptor);
+        const executablePath =
+          entry.binaryPath ||
+          entry.probe?.binaryPath ||
+          descriptor.binaryNames?.[0] ||
+          descriptor.id;
+        const version = entry.probe?.version || '0.0.0';
+        const query = optionalRecord(request.query, 'Query parameters');
+        const refresh =
+          query.refresh === '1' || query.refresh === 'true' || query.refresh === true;
+        const cached = await statusCache.get(
+          { runtimeId, executablePath, version, ...(refresh ? { refresh: true } : {}) },
+          () => fetchAuthNativeStatus(runtimeId, executablePath, version)
+        );
+        const status = cached.status;
+        const auth = status.auth ?? { status: 'missing' as const };
+        const configuredProviders = Array.isArray(auth.configuredProviders)
+          ? auth.configuredProviders
+          : [];
+        const configured = configuredProviders.filter((provider) => provider.configured);
+        const providerId =
+          configuredProviders.length > 0
+            ? configured.map((provider) => provider.providerId).join(', ')
+            : inferProviderId(runtimeId);
+        const connectionCount =
+          configuredProviders.length > 0
+            ? configured.length
+            : auth.status === 'present'
+              ? 1
+              : 0;
         return wrapUiData({
           runtimeId,
-          checkedAt: new Date().toISOString(),
+          checkedAt: status.checkedAt,
           auth: {
             providerId,
-            status: auth.authenticated ? 'present' : 'missing',
-            connectionCount: auth.authenticated ? 1 : 0,
+            status: auth.status,
+            connectionCount,
             ...(auth.method !== undefined ? { method: auth.method } : {}),
-            ...(auth.accountLabel !== undefined ? { accountLabel: auth.accountLabel } : {})
+            ...(auth.accountLabel !== undefined ? { accountLabel: auth.accountLabel } : {}),
+            ...(configuredProviders.length > 0 ? { configuredProviders } : {})
           },
-          models: models.map((model, index) => {
+          models: status.models.map((model, index) => {
             const raw = model as unknown as Record<string, unknown>;
+            const effortLevels = Array.isArray(raw.effortLevels)
+              ? raw.effortLevels.filter((entry): entry is string => typeof entry === 'string')
+              : [];
             const supportedEfforts = Array.isArray(raw.supportedEfforts)
               ? raw.supportedEfforts.filter((entry): entry is string => typeof entry === 'string')
-              : Array.isArray(model.effortLevels) && model.effortLevels.length > 0
-                ? [...model.effortLevels]
+              : effortLevels.length > 0
+                ? effortLevels
                 : ['low', 'medium', 'high'];
-            return {
-              providerId:
-                typeof raw.provider === 'string' && raw.provider.trim().length > 0
+            const modelProviderId =
+              typeof raw.providerId === 'string' && raw.providerId.trim().length > 0
+                ? raw.providerId
+                : typeof raw.provider === 'string' && raw.provider.trim().length > 0
                   ? raw.provider
-                  : providerId,
+                  : inferProviderId(runtimeId);
+            return {
+              providerId: modelProviderId,
+              ...(typeof raw.providerLabel === 'string'
+                ? { providerLabel: raw.providerLabel }
+                : {}),
               modelId: model.id,
+              ...(typeof raw.resolvedId === 'string' ? { resolvedId: raw.resolvedId } : {}),
               displayName: model.label || model.id,
               isDefault:
                 typeof raw.isDefault === 'boolean' ? raw.isDefault : index === 0,
-              efforts: supportedEfforts
+              efforts: supportedEfforts,
+              effortLevels: supportedEfforts
             };
           })
         });

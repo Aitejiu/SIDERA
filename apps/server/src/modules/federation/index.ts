@@ -319,7 +319,11 @@ function normalizeRuntimeArray(raw: unknown): FederationRuntimeInfo[] {
       id: record.id,
       ...(typeof record.label === 'string' ? { label: record.label } : {}),
       installed: record.installed !== false,
-      ...(typeof record.version === 'string' ? { version: record.version } : {})
+      ...(typeof record.version === 'string' ? { version: record.version } : {}),
+      ...(typeof record.healthy === 'boolean' ? { healthy: record.healthy } : {}),
+      ...(record.issueReason === null || typeof record.issueReason === 'string'
+        ? { issueReason: record.issueReason }
+        : {})
     });
   }
   return result;
@@ -1129,7 +1133,9 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       }
     ): FederationPanoramaMachine => {
       const activeRunningCount = snapshot.chats.filter((chat) => chat.running).length;
-      const installedRuntimes = snapshot.runtimes.filter((runtime) => runtime.installed !== false);
+      const installedRuntimes = snapshot.runtimes.filter(
+        (runtime) => runtime.installed !== false && runtime.healthy !== false
+      );
       chatsByMachine[identity.machineId] = snapshot.chats;
       return {
         machineId: identity.machineId,
@@ -1320,7 +1326,12 @@ export function createFederationModule(options: FederationModuleOptions): Federa
           });
         }
       }
-      const installed = machine.runtimeDetails.filter((runtime) => runtime.installed !== false);
+      const available = machine.runtimeDetails.filter(
+        (runtime) => runtime.installed !== false && runtime.healthy !== false
+      );
+      const issueCount = machine.runtimeDetails.filter(
+        (runtime) => runtime.healthy === false || runtime.installed === false
+      ).length;
       const reachability = machine.isSelf
         ? 'local'
         : machine.online
@@ -1346,15 +1357,15 @@ export function createFederationModule(options: FederationModuleOptions): Federa
           projectCount: projectMap.size,
           chatCount: chats.length,
           runtimeUpdateCount: null,
-          runtimeIssueCount: machine.runtimeDetails.length - installed.length,
+          runtimeIssueCount: issueCount,
           connectionIssueCount: null
         },
         projects: [...projectMap.values()],
         chats,
         runtimesSummary: {
           totalCount: machine.runtimeDetails.length,
-          availableCount: installed.length,
-          issueCount: machine.runtimeDetails.length - installed.length,
+          availableCount: available.length,
+          issueCount,
           updatableCount: null
         },
         connectionsSummary: {

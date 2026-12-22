@@ -64,6 +64,8 @@ export interface FederationRuntimeInfo {
   readonly label?: string;
   readonly installed: boolean;
   readonly version?: string;
+  readonly healthy?: boolean;
+  readonly issueReason?: string | null;
 }
 
 export interface FederationRoleAsset {

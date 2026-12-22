@@ -7,7 +7,7 @@ import {
   createHttpRemoteSkillFetcher,
   type RemoteSkillFetcherPort
 } from '../src/shared/skill-update-ports.js';
-import { createHostUsageScanner } from '../src/shared/host-usage-scanner.js';
+import { readNativeHistoricalUsage } from '../src/modules/runtimes/usage-analytics/native-usage-reader.js';
 import type {
   HostUsageRecord,
   HostUsageScannerPort,
@@ -1192,28 +1192,39 @@ describe('L4-V2-C runtimes usage analytics and persistent upgrade jobs', () => {
       })}\n`
     );
 
-    const scanner = createHostUsageScanner({ hostHomeDir });
-    const scanned = scanner.scan({ hostHomeDir });
-    const codexRecords = scanned.filter((record) => record.sessionId === 'codex-conv-1');
+    const scanWindow = {
+      windowStartMs: Date.now() - 7 * 24 * 60 * 60 * 1000,
+      windowEndMs: Date.now() + 60_000,
+      knownWorkbenchSessionIds: new Set<string>(),
+      homeDir: hostHomeDir
+    };
+    const codexScan = await readNativeHistoricalUsage({ ...scanWindow, kind: 'codex' });
+    const codexRecords = codexScan.records.filter((record) => record.sessionId === 'codex-conv-1');
     expect(codexRecords).toHaveLength(1);
     expect(codexRecords[0]).toMatchObject({
-      runtimeId: 'codex',
-      model: 'gpt-6.3-astra',
+      providerId: 'openai',
+      modelId: 'gpt-6.3-astra',
       inputTokens: 100,
       outputTokens: 50,
       cacheReadTokens: 20
     });
-    const antigravityRecords = scanned.filter((record) => record.sessionId === convId);
+    const antigravityScan = await readNativeHistoricalUsage({
+      ...scanWindow,
+      kind: 'antigravity'
+    });
+    const antigravityRecords = antigravityScan.records.filter(
+      (record) => record.sessionId === convId
+    );
     expect(antigravityRecords).toHaveLength(1);
     expect(antigravityRecords[0]).toMatchObject({
-      runtimeId: 'antigravity',
-      model: 'gemini-4-neon',
+      providerId: 'google',
+      modelId: 'gemini-4-neon',
       inputTokens: 300,
       outputTokens: 40,
       cacheReadTokens: 10
     });
-    expect(scanned.some((record) => record.runtimeId === 'model')).toBe(false);
-    expect(scanned.some((record) => record.runtimeId === 'cli')).toBe(false);
+    expect(codexScan.records.some((record) => record.providerId === 'model')).toBe(false);
+    expect(codexScan.records.some((record) => record.providerId === 'cli')).toBe(false);
 
     const sideraUsageReader: SideraUsageReaderPort = {
       readUsage: () => [

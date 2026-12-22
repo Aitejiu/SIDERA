@@ -429,12 +429,20 @@ describe('L4A-CR-02 committed worktree diff and gate rejection verdict', () => {
   });
 });
 
-describe('L4A-CR-03 binary shims include descriptor binaryNames', () => {
-  it('symlinks descriptor id plus binaryNames such as agy and preserves them across restart cleanup', async () => {
+describe('L4A-CR-03 binary path overrides use L1 setBinaryOverride without bin-shims', () => {
+  it('applies and clears persisted overrides through runtimeEngine.setBinaryOverride and cleans legacy shims', async () => {
     const dataDir = makeTempDir('sdr-l4-r2-shims-data-');
     const executable = path.join(dataDir, 'custom-agy');
     writeFile(executable, '#!/bin/sh\nexit 0\n', 0o755);
     const first = await makeServer({ dataDir });
+    const overrideCalls: Array<[string, string | null]> = [];
+    (
+      first.server.composition.runtimeEngine as unknown as {
+        setBinaryOverride: (id: string, target: string | null) => void;
+      }
+    ).setBinaryOverride = (id, target) => {
+      overrideCalls.push([id, target]);
+    };
 
     const putPath = await first.app.inject({
       method: 'PUT',
@@ -443,33 +451,50 @@ describe('L4A-CR-03 binary shims include descriptor binaryNames', () => {
     });
     expect(putPath.statusCode).toBe(200);
     expect(putPath.json().binaryPath).toBe(executable);
+    expect(overrideCalls).toEqual([['antigravity', executable]]);
 
     const shimsDir = path.join(dataDir, 'l4', 'bin-shims');
     for (const shimName of ['antigravity', 'agy']) {
-      const shimPath = path.join(shimsDir, shimName);
-      expect(fs.lstatSync(shimPath).isSymbolicLink()).toBe(true);
-      expect(fs.readlinkSync(shimPath)).toBe(executable);
+      expect(fs.existsSync(path.join(shimsDir, shimName))).toBe(false);
     }
-    expect(first.server.composition.runtimeHostEnv.OAR_ANTIGRAVITY_BIN).toBe(executable);
+    expect(first.server.composition.runtimeHostEnv.OAR_ANTIGRAVITY_BIN).toBeUndefined();
 
-    // Stale cleanup on boot must keep binaryNames shims while removing unknown entries.
-    fs.symlinkSync(executable, path.join(shimsDir, 'stale-old-shim'));
+    // Legacy bin-shims sweep on boot keeps the sidera CLI shim while removing stale entries.
+    fs.mkdirSync(shimsDir, { recursive: true });
+    writeFile(path.join(shimsDir, 'sidera'), '#!/bin/sh\nexit 0\n', 0o755);
+    writeFile(path.join(shimsDir, 'stale-old-shim'), '#!/bin/sh\nexit 0\n', 0o755);
     await first.server.close();
     servers.splice(servers.indexOf(first.server), 1);
 
     const second = await makeServer({ dataDir });
-    for (const shimName of ['antigravity', 'agy']) {
-      expect(fs.lstatSync(path.join(shimsDir, shimName)).isSymbolicLink()).toBe(true);
-    }
+    expect(fs.existsSync(path.join(shimsDir, 'sidera'))).toBe(true);
     expect(fs.existsSync(path.join(shimsDir, 'stale-old-shim'))).toBe(false);
-    expect(second.server.composition.runtimeHostEnv.OAR_ANTIGRAVITY_BIN).toBe(executable);
+    for (const shimName of ['antigravity', 'agy']) {
+      expect(fs.existsSync(path.join(shimsDir, shimName))).toBe(false);
+    }
+    expect(second.server.composition.runtimeHostEnv.OAR_ANTIGRAVITY_BIN).toBeUndefined();
+    const listAfterRestart = await second.app.inject({ method: 'GET', url: '/api/runtimes' });
+    expect(
+      (listAfterRestart.json().runtimes as Array<Record<string, any>>).find(
+        (entry) => entry.id === 'antigravity'
+      )?.binaryPath
+    ).toBe(executable);
 
+    const clearCalls: Array<[string, string | null]> = [];
+    (
+      second.server.composition.runtimeEngine as unknown as {
+        setBinaryOverride: (id: string, target: string | null) => void;
+      }
+    ).setBinaryOverride = (id, target) => {
+      clearCalls.push([id, target]);
+    };
     const clearPath = await second.app.inject({
       method: 'PUT',
       url: '/api/runtimes/antigravity/binary-path',
       payload: { binaryPath: null }
     });
     expect(clearPath.statusCode).toBe(200);
+    expect(clearCalls).toEqual([['antigravity', null]]);
     for (const shimName of ['antigravity', 'agy']) {
       expect(fs.existsSync(path.join(shimsDir, shimName))).toBe(false);
     }
