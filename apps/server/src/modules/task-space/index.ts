@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,14 +10,24 @@ import type {
   AgentWorkspace
 } from '@sidera/agent';
 import {
+  OrchestrationConflictError,
+  OrchestrationNotFoundError,
+  OrchestrationValidationError,
+  OrchestrationWorktreeError,
+  SAFE_GIT_CONFIG_ARGS,
+  buildCleanGitEnv,
   narrowPermissions,
   type AuthorityPolicy,
+  type DecisionGate,
+  type GateKind,
+  type MailMessage,
   type OrchestrationEvent,
   type OrchestrationHub,
   type OrchestrationRun,
   type PermissionPolicy,
   type SeatDefinition,
-  type WorkspaceDiffSummary
+  type SeatWakePromptFormatter,
+  type WorkspaceLease
 } from '@sidera/orchestration';
 import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
 import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
@@ -47,7 +58,6 @@ import type {
   ShareCliPort
 } from '../../shared/share-ports.js';
 import { openSseStream, type SseStream } from '../../shared/sse.js';
-import { truncateUtf8Bytes } from '../../shared/utf8.js';
 import {
   applyConventionsPatch,
   createDefaultConventions,
@@ -66,18 +76,6 @@ import {
   slugifySubtopic
 } from './demands.js';
 import { registerTaskSpaceCliRoutes } from './cli-routes.js';
-import {
-  computeSubtopicDiff,
-  computeSubtopicDiffStats,
-  createWorktree,
-  isGitRepository,
-  isValidBranchName,
-  mergeBranchIntoBase,
-  reattachWorktree,
-  removeWorktree,
-  resolveGitCommit,
-  runGit
-} from './git-ops.js';
 import {
   AUTONOMY_MODES,
   BRANCH_POLICIES,
@@ -105,7 +103,6 @@ import {
   type WakeupReceipt,
   type WorkerAskRecord
 } from './types.js';
-import { createWakeupCoalescer } from './wakeup-coalescer.js';
 
 export interface TaskSpaceModuleOptions {
   readonly hub: OrchestrationHub;
@@ -319,145 +316,65 @@ function canonicalPath(rawPath: string): string {
   }
 }
 
-function buildWorktreePatch(
+const MANAGER_SEAT_ID = 'manager';
+const peerSeatIdFor = (subtopicId: string, profileId: string): string =>
+  `peer:${subtopicId}:${profileId}`;
+const RECEIPT_SUBJECT_PREFIX = 'sidera_receipt:';
+
+function runGitCommand(
   cwd: string,
-  projectPath: string,
-  maxBytes: number
-): Promise<{
-  readonly patch: string;
-  readonly truncated: boolean;
-  readonly baseCommit: string | null;
-  readonly headCommit: string | null;
-}> {
-  return (async () => {
-    let exists = false;
-    try {
-      exists = fs.existsSync(cwd);
-    } catch {
-      exists = false;
-    }
-    const headCommit = exists ? await resolveGitCommit(cwd, ['rev-parse', 'HEAD']) : null;
-    const projectHead = await resolveGitCommit(projectPath, ['rev-parse', 'HEAD']);
-    let mergeBase: string | null = null;
-    if (exists && projectHead !== null) {
-      mergeBase = await resolveGitCommit(cwd, ['merge-base', 'HEAD', projectHead]);
-    }
-    if (!exists) {
-      return { patch: '', truncated: false, baseCommit: mergeBase, headCommit };
-    }
-    const diffBase = mergeBase ?? 'HEAD';
-    const diffResult = await runGit(cwd, ['diff', '--no-ext-diff', diffBase]);
-    let combined = diffResult.code === 0 ? diffResult.stdout : '';
-    let truncated = false;
-    const untrackedResult = await runGit(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
-    if (untrackedResult.code === 0 && untrackedResult.stdout.length > 0) {
-      const untracked = untrackedResult.stdout.split('\0').filter((entry) => entry.length > 0);
-      for (const relativePath of untracked) {
-        const fullPath = path.join(cwd, relativePath);
-        let buffer: Buffer;
-        try {
-          const stat = fs.statSync(fullPath);
-          if (!stat.isFile()) continue;
-          if (stat.size > maxBytes) {
-            buffer = Buffer.alloc(0);
-            truncated = true;
-          } else {
-            buffer = fs.readFileSync(fullPath);
-          }
-        } catch {
-          continue;
+  args: readonly string[]
+): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      [...SAFE_GIT_CONFIG_ARGS, '-C', cwd, ...args],
+      {
+        encoding: 'utf8',
+        timeout: 8000,
+        maxBuffer: 8 * 1024 * 1024,
+        env: buildCleanGitEnv()
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const rawCode = (error as NodeJS.ErrnoException & { code?: unknown }).code;
+          resolve({
+            code: typeof rawCode === 'number' ? rawCode : 1,
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: typeof stderr === 'string' ? stderr : ''
+          });
+          return;
         }
-        if (buffer.includes(0)) {
-          combined += `diff --git a/${relativePath} b/${relativePath}\nBinary file not shown\n`;
-          continue;
-        }
-        const text = buffer.toString('utf8');
-        const lines = text.split(/\r?\n/);
-        if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-        const header = `diff --git a/${relativePath} b/${relativePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relativePath}\n@@ -0,0 +1,${lines.length} @@\n`;
-        combined += `${header}${lines.map((line) => `+${line}`).join('\n')}${lines.length > 0 ? '\n' : ''}`;
+        resolve({
+          code: 0,
+          stdout: typeof stdout === 'string' ? stdout : '',
+          stderr: typeof stderr === 'string' ? stderr : ''
+        });
       }
-    }
-    const capped = truncateUtf8Bytes(combined, maxBytes);
-    return {
-      patch: capped.text,
-      truncated: truncated || capped.truncated,
-      baseCommit: mergeBase,
-      headCommit
-    };
-  })();
-}
-
-function mapGitNameStatus(code: string): string {
-  if (code.startsWith('R')) return 'renamed';
-  if (code.startsWith('C')) return 'copied';
-  if (code.startsWith('A')) return 'added';
-  if (code.startsWith('D')) return 'deleted';
-  if (code.startsWith('M')) return 'modified';
-  return 'modified';
-}
-
-async function enrichDiffWithMergeBase(
-  original: WorkspaceDiffSummary,
-  cwd: string,
-  mergeBase: string
-): Promise<WorkspaceDiffSummary> {
-  const numstatResult = await runGit(cwd, ['diff', '--numstat', mergeBase]);
-  if (numstatResult.code !== 0) return original;
-  const nameStatusResult = await runGit(cwd, ['diff', '--name-status', mergeBase]);
-  const statusByPath = new Map<string, string>();
-  if (nameStatusResult.code === 0) {
-    for (const rawLine of nameStatusResult.stdout.split(/\r?\n/)) {
-      if (rawLine.trim().length === 0) continue;
-      const parts = rawLine.split('\t');
-      if (parts.length < 2) continue;
-      const code = parts[0] ?? '';
-      const filePath = parts[parts.length - 1]!.trim();
-      if (filePath.length > 0) statusByPath.set(filePath, mapGitNameStatus(code));
-    }
-  }
-  const statsByPath = new Map<string, { readonly additions: number; readonly deletions: number }>();
-  for (const rawLine of numstatResult.stdout.split(/\r?\n/)) {
-    if (rawLine.trim().length === 0) continue;
-    const parts = rawLine.split('\t');
-    if (parts.length < 3) continue;
-    const additions = parts[0] === '-' ? 0 : Number.parseInt(parts[0]!, 10);
-    const deletions = parts[1] === '-' ? 0 : Number.parseInt(parts[1]!, 10);
-    let filePath = parts.slice(2).join('\t').trim();
-    if (filePath.includes(' => ')) {
-      filePath = filePath.split(' => ').at(-1)?.replace(/[{}]/g, '').trim() ?? filePath;
-    }
-    if (filePath.length > 0) {
-      statsByPath.set(filePath, {
-        additions: Number.isFinite(additions) ? additions : 0,
-        deletions: Number.isFinite(deletions) ? deletions : 0
-      });
-    }
-  }
-  const untrackedByPath = new Map<string, WorkspaceDiffSummary['changedFiles'][number]>();
-  for (const file of original.changedFiles) {
-    if (file.status === 'untracked') untrackedByPath.set(file.path, file);
-  }
-  const trackedPaths = [...new Set([...statusByPath.keys(), ...statsByPath.keys()])];
-  const paths = [...new Set([...trackedPaths, ...untrackedByPath.keys()])].sort();
-  const changedFiles = paths.map((filePath) => {
-    const untracked = untrackedByPath.get(filePath);
-    if (untracked) return untracked;
-    const stats = statsByPath.get(filePath);
-    return {
-      path: filePath,
-      status: statusByPath.get(filePath) ?? 'modified',
-      additions: stats?.additions ?? 0,
-      deletions: stats?.deletions ?? 0
-    };
+    );
   });
-  return {
-    ...original,
-    changedFiles,
-    totalAdditions: changedFiles.reduce((sum, file) => sum + file.additions, 0),
-    totalDeletions: changedFiles.reduce((sum, file) => sum + file.deletions, 0),
-    clean: changedFiles.length === 0
-  };
+}
+
+async function validateGitBranchFormat(projectPath: string, branch: string): Promise<boolean> {
+  if (!branch || branch.startsWith('-') || branch.includes('\0')) return false;
+  const result = await runGitCommand(projectPath, ['check-ref-format', '--branch', branch]);
+  return result.code === 0;
+}
+
+async function checkpointDirtyWorktreeBeforeMerge(
+  worktreePath: string,
+  branch: string
+): Promise<void> {
+  await runGitCommand(worktreePath, ['add', '-A']);
+  await runGitCommand(worktreePath, [
+    '-c',
+    'user.name=Sidera',
+    '-c',
+    'user.email=sidera@local',
+    'commit',
+    '-m',
+    `chore: checkpoint ${branch} before merge`
+  ]);
 }
 
 function normalizeStringArray(raw: unknown): string[] {
@@ -623,6 +540,7 @@ function normalizeSubtopicRecord(
     baseBranch: typeof record.baseBranch === 'string' ? record.baseBranch : 'main',
     baseCommit: typeof record.baseCommit === 'string' ? record.baseCommit : null,
     worktreePath: record.worktreePath,
+    worktreeLeaseId: typeof record.worktreeLeaseId === 'string' ? record.worktreeLeaseId : null,
     status,
     worktreeRemoved: record.worktreeRemoved === true,
     description: typeof record.description === 'string' ? record.description : null,
@@ -952,6 +870,17 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
   }
 
   const runs = new Map<string, OrchestrationRun>();
+  const runEventUnsubscribers = new Map<string, () => void>();
+  const inFlightReceiptMailIds = new Set<string>();
+  const l3ManagerTurnDepth = new Map<string, number>();
+  const typingHolds = new Map<
+    string,
+    { active: boolean; reason: string | null; expiresAt: string | null }
+  >();
+  const unboundTypingHolds = new Map<
+    string,
+    { active: boolean; reason: string | null; expiresAt: string | null }
+  >();
   const spaceStreams = new Map<string, Set<SseStream>>();
   const managerEnsureLocks = new Map<string, Promise<ManagerChatResult>>();
   let disposed = false;
@@ -1211,6 +1140,8 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       await chatPort?.ensureAttached?.(chatId);
       space.updatedAt = now;
       saveIndex();
+      const run = await ensureRun(space);
+      await ensureManagerSeat(space, run, chatId, session.state);
       let summary: Record<string, unknown> | null = null;
       if (chatPort) {
         try {
@@ -1320,28 +1251,6 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     return { chatId, mode: 'started' };
   };
 
-  const deliverManagerWakeup = async (
-    chatId: string,
-    wakeupText: string,
-    spaceId?: string
-  ): Promise<boolean> => {
-    const ws = requireWorkspace();
-    const space =
-      (spaceId ? spaces[spaceId] ?? null : null) ?? findSpaceByManagerChat(chatId);
-    if (!space) return false;
-    if (runtimeStatus.isRunning(chatId)) return false;
-    const state = await ws.sessionStore.loadSessionState(chatId);
-    if (!state) return false;
-    const session = await ws.openSession({ sessionId: chatId });
-    if (runtimeStatus.isRunning(chatId)) return false;
-    if (typeof chatPort?.runTrackedTurn !== 'function') {
-      runtimeStatus.markRunning(chatId, true);
-    }
-    chatMetadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
-    void completeManagerSend(space, chatId, session, wakeupText);
-    return true;
-  };
-
   const buildWakeupText = (chatId: string, receipts: readonly WakeupReceipt[]): string => {
     const readableSummary = receipts
       .map((receipt) => {
@@ -1379,28 +1288,612 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     return `<sidera_dispatch_wakeup>\n${JSON.stringify(payload, null, 2)}\n</sidera_dispatch_wakeup>`;
   };
 
-  const coalescer = createWakeupCoalescer({
-    quietWindowMs: wakeupQuietWindowMs,
-    ...(presenceTtlMs !== undefined ? { presenceTtlMs } : {}),
-    isChatRunning: (chatId) => runtimeStatus.isRunning(chatId),
-    buildWakeupText,
-    deliver: (chatId, receipts, wakeupText) =>
-      deliverManagerWakeup(chatId, wakeupText, receipts[0]?.spaceId),
-    onInboxChanged: (chatId, count) => {
-      publishChatEvent(chatId, {
+  type TypingHoldState = {
+    active: boolean;
+    reason: string | null;
+    expiresAt: string | null;
+  };
+
+  const readTypingHold = (
+    map: Map<string, TypingHoldState>,
+    key: string
+  ): TypingHoldState => {
+    const state = map.get(key);
+    if (!state) return { active: false, reason: null, expiresAt: null };
+    if (state.active && state.expiresAt && Date.parse(state.expiresAt) <= Date.now()) {
+      const expired = { active: false, reason: null, expiresAt: null };
+      map.set(key, expired);
+      return expired;
+    }
+    return state;
+  };
+
+  const getTypingHoldForSpace = (spaceId: string): TypingHoldState =>
+    readTypingHold(typingHolds, spaceId);
+
+  const getPresenceForChat = (
+    chatId: string,
+    space: StoredTaskSpace | null
+  ): { readonly active: boolean; readonly reason: string | null; readonly expiresAt: string | null } => {
+    const hold = space
+      ? getTypingHoldForSpace(space.spaceId)
+      : readTypingHold(unboundTypingHolds, chatId);
+    if (!hold.active) return { active: false, reason: null, expiresAt: null };
+    return { active: true, reason: hold.reason, expiresAt: hold.expiresAt };
+  };
+
+  const formatSeatWakePromptForSpace = (spaceId: string): SeatWakePromptFormatter => {
+    return (ctx) => {
+      if (ctx.seat.seatId !== MANAGER_SEAT_ID) return ctx.defaultPrompt;
+      const receiptMessages = ctx.inboxMessages.filter(
+        (message) =>
+          message.status === 'active' && message.subject.startsWith(RECEIPT_SUBJECT_PREFIX)
+      );
+      const receipts: WakeupReceipt[] = [];
+      const receiptMessageIds: string[] = [];
+      for (const message of receiptMessages) {
+        try {
+          const parsed = JSON.parse(message.body) as WakeupReceipt;
+          if (parsed && typeof parsed === 'object') {
+            receipts.push(parsed);
+            receiptMessageIds.push(message.messageId);
+          }
+        } catch {
+          // Ignore malformed receipt payloads.
+        }
+      }
+      if (receipts.length === 0) return ctx.defaultPrompt;
+      for (const id of receiptMessageIds) inFlightReceiptMailIds.add(id);
+      const managerChatId =
+        ctx.seat.boundSessionId ?? spaces[spaceId]?.agentPool.managerChatId ?? '';
+      if (managerChatId) {
+        const remaining = ctx.inboxMessages.filter(
+          (message) =>
+            message.status === 'active' &&
+            message.subject.startsWith(RECEIPT_SUBJECT_PREFIX) &&
+            !inFlightReceiptMailIds.has(message.messageId)
+        ).length;
+        publishChatEvent(managerChatId, {
+          kind: 'inbox_updated',
+          sessionId: managerChatId,
+          count: remaining,
+          timestamp: new Date().toISOString()
+        });
+      }
+      return {
+        ...ctx.defaultPrompt,
+        prompt: buildWakeupText(managerChatId, receipts),
+        autoFiledMessageIds: receiptMessageIds,
+        wakeCutoffTimestamp: Date.now() + 1
+      };
+    };
+  };
+
+  const listManagerReceipts = async (
+    run: OrchestrationRun
+  ): Promise<{
+    readonly receipts: WakeupReceipt[];
+    readonly mailIds: string[];
+  }> => {
+    const mails = await run.bus.listInbox(MANAGER_SEAT_ID);
+    const receipts: WakeupReceipt[] = [];
+    const mailIds: string[] = [];
+    for (const message of mails) {
+      if (message.status !== 'active') continue;
+      if (!message.subject.startsWith(RECEIPT_SUBJECT_PREFIX)) continue;
+      if (inFlightReceiptMailIds.has(message.messageId)) continue;
+      try {
+        const parsed = JSON.parse(message.body) as WakeupReceipt;
+        if (parsed && typeof parsed === 'object') {
+          receipts.push(parsed);
+          mailIds.push(message.messageId);
+        }
+      } catch {
+        // Ignore malformed receipt payloads.
+      }
+    }
+    return { receipts, mailIds };
+  };
+
+  const broadcastManagerInboxUpdated = async (
+    space: StoredTaskSpace,
+    run: OrchestrationRun
+  ): Promise<void> => {
+    const managerChatId = space.agentPool.managerChatId;
+    if (!managerChatId) return;
+    try {
+      const mails = await run.bus.listInbox(MANAGER_SEAT_ID);
+      const count = mails.filter(
+        (message) =>
+          message.status === 'active' &&
+          message.subject.startsWith(RECEIPT_SUBJECT_PREFIX) &&
+          !inFlightReceiptMailIds.has(message.messageId)
+      ).length;
+      publishChatEvent(managerChatId, {
         kind: 'inbox_updated',
-        sessionId: chatId,
+        sessionId: managerChatId,
         count,
         timestamp: new Date().toISOString()
       });
+    } catch {
+      // Inbox notifications are best effort.
     }
-  });
+  };
+
+  const getManagerInboxSnapshot = async (chatId: string): Promise<Record<string, unknown>> => {
+    const space = findSpaceByManagerChat(chatId);
+    const managerRunning = runtimeStatus.isRunning(chatId);
+    if (!space) {
+      const presence = getPresenceForChat(chatId, null);
+      return {
+        chatId,
+        receipts: [],
+        items: [],
+        count: 0,
+        pendingCount: 0,
+        pendingCoalesceCount: 0,
+        held: Boolean(presence.active || managerRunning),
+        presence,
+        presenceActive: presence.active,
+        managerRunning
+      };
+    }
+    const run = await ensureRun(space);
+    const seat = await run.seats.getSeat(MANAGER_SEAT_ID);
+    const raw = await listManagerReceipts(run);
+    const wakes = await run.gates.listWakeItems(MANAGER_SEAT_ID);
+    const typing = getTypingHoldForSpace(space.spaceId);
+    if (!seat?.onHold && typing.active) {
+      typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
+    }
+    const effectiveTyping = getTypingHoldForSpace(space.spaceId);
+    const held = Boolean(effectiveTyping.active || managerRunning);
+    const inbox = held ? raw.receipts : [];
+    const pendingCoalesceCount = held ? 0 : raw.receipts.length;
+    const presence = getPresenceForChat(chatId, space);
+    return {
+      chatId,
+      receipts: inbox,
+      items: inbox,
+      count: inbox.length,
+      pendingCount: inbox.length,
+      pendingCoalesceCount,
+      wakePendingCount: wakes.length,
+      held,
+      presence,
+      presenceActive: presence.active,
+      managerRunning
+    };
+  };
+
+  const ensureManagerSeat = async (
+    space: StoredTaskSpace,
+    run: OrchestrationRun,
+    chatId: string,
+    state: {
+      readonly runtimeId: string;
+      readonly model?: string | null;
+      readonly effort?: string | null;
+    }
+  ): Promise<SeatDefinition> => {
+    const managerProfileId = space.agentPool.managerProfileId || 'manager';
+    const profile = profiles.getProfile(managerProfileId);
+    const name = profile?.name || '项目总管';
+    const authority: AuthorityPolicy = {
+      canDelegate: true,
+      canCreateTasks: true,
+      canClaimTasks: true,
+      canReviewTasks: true,
+      canOpenGates: true,
+      canResolveGates: true,
+      canSendMail: true,
+      canPostChannels: true,
+      canWriteBlackboard: true
+    };
+    const existing = await run.seats.getSeat(MANAGER_SEAT_ID);
+    let seat: SeatDefinition;
+    if (existing) {
+      seat = await run.seats.updateSeat(MANAGER_SEAT_ID, {
+        name,
+        ...(profile ? { roleTitle: profile.name } : {}),
+        runtimeId: state.runtimeId,
+        profileId: managerProfileId,
+        boundSessionId: chatId,
+        model: state.model ?? null,
+        effort: state.effort ?? null,
+        wakeDeliveryMode: 'enqueue_if_busy',
+        wakeQuietWindowMs: wakeupQuietWindowMs,
+        maxConcurrent: 1,
+        authority
+      });
+    } else {
+      seat = await run.seats.registerSeat({
+        seatId: MANAGER_SEAT_ID,
+        name,
+        roleTitle: profile?.name ?? 'manager',
+        runtimeId: state.runtimeId,
+        profileId: managerProfileId,
+        boundSessionId: chatId,
+        ...(state.model ? { model: state.model } : {}),
+        ...(state.effort ? { effort: state.effort } : {}),
+        wakeDeliveryMode: 'enqueue_if_busy',
+        wakeQuietWindowMs: wakeupQuietWindowMs,
+        maxConcurrent: 1,
+        authority
+      });
+    }
+    if (runtimeStatus.isRunning(chatId) && (l3ManagerTurnDepth.get(space.spaceId) ?? 0) === 0) {
+      await run.seats.setHold(MANAGER_SEAT_ID, true, { reason: 'chat_running' });
+    }
+    return seat;
+  };
+
+  const ensureManagerSeatIfPossible = async (
+    space: StoredTaskSpace,
+    run: OrchestrationRun
+  ): Promise<void> => {
+    const managerChatId = space.agentPool.managerChatId;
+    if (!managerChatId) return;
+    const existing = await run.seats.getSeat(MANAGER_SEAT_ID);
+    if (existing && existing.boundSessionId === managerChatId) return;
+    try {
+      const ws = requireWorkspace();
+      const state = await ws.sessionStore.loadSessionState(managerChatId);
+      if (!state) return;
+      await ensureManagerSeat(space, run, managerChatId, state);
+    } catch {
+      // Manager seat registration is best effort when the session is unavailable.
+    }
+  };
+
+  const registerOrUpdatePeerSeat = async (
+    space: StoredTaskSpace,
+    run: OrchestrationRun,
+    subtopicId: string,
+    profileId: string,
+    peer: PeerSessionRecord,
+    sessionState: {
+      readonly runtimeId: string;
+      readonly model?: string | null;
+      readonly effort?: string | null;
+    }
+  ): Promise<SeatDefinition> => {
+    const seatId = peerSeatIdFor(subtopicId, profileId);
+    const profile = profiles.getProfile(profileId);
+    const name = profile?.name ?? profileId;
+    const permissions = peer.readOnly
+      ? narrowPermissions(profile?.permissions, { mode: 'read-only' })
+      : profile?.permissions;
+    const existing = await run.seats.getSeat(seatId);
+    if (existing) {
+      return run.seats.updateSeat(seatId, {
+        name,
+        ...(profile ? { roleTitle: profile.name } : {}),
+        runtimeId: sessionState.runtimeId,
+        profileId,
+        boundSessionId: peer.chatId,
+        model: sessionState.model ?? null,
+        effort: sessionState.effort ?? null,
+        ...(permissions !== undefined ? { permissions } : {}),
+        onHold: false,
+        wakeQuietWindowMs: 0,
+        maxConcurrent: 1
+      });
+    }
+    return run.seats.registerSeat({
+      seatId,
+      name,
+      ...(profile ? { roleTitle: profile.name } : {}),
+      runtimeId: sessionState.runtimeId,
+      profileId,
+      boundSessionId: peer.chatId,
+      ...(sessionState.model ? { model: sessionState.model } : {}),
+      ...(sessionState.effort ? { effort: sessionState.effort } : {}),
+      ...(permissions !== undefined ? { permissions } : {}),
+      maxConcurrent: 1,
+      onHold: false,
+      wakeQuietWindowMs: 0
+    });
+  };
+
+  const ensurePeerSeatForReceipt = async (
+    run: OrchestrationRun,
+    subtopic: SubtopicRecord | null,
+    peer: PeerSessionRecord
+  ): Promise<void> => {
+    const seatId = peerSeatIdFor(subtopic?.subtopicId ?? 'space', peer.profileId);
+    const existing = await run.seats.getSeat(seatId);
+    if (existing) return;
+    try {
+      const profile = profiles.getProfile(peer.profileId);
+      const permissions = peer.readOnly
+        ? narrowPermissions(profile?.permissions, { mode: 'read-only' })
+        : profile?.permissions;
+      await run.seats.registerSeat({
+        seatId,
+        name: profile?.name ?? peer.profileId,
+        ...(profile ? { roleTitle: profile.name } : {}),
+        runtimeId: peer.runtimeId || 'claude',
+        profileId: peer.profileId,
+        boundSessionId: peer.chatId,
+        ...(permissions !== undefined ? { permissions } : {}),
+        maxConcurrent: 1,
+        onHold: false,
+        wakeQuietWindowMs: 0
+      });
+    } catch {
+      // Sender seat registration is best effort; mail delivery is authoritative.
+    }
+  };
+
+  const ensureSubtopicAnchorLease = async (
+    space: StoredTaskSpace,
+    run: OrchestrationRun,
+    subtopic: SubtopicRecord
+  ): Promise<WorkspaceLease> => {
+    if (subtopic.worktreeLeaseId) {
+      const existing = await run.worktrees.getWorkspaceLease(subtopic.worktreeLeaseId);
+      if (existing) return existing;
+    }
+    try {
+      const lease = await run.worktrees.acquireWorkspace({
+        baseDir: space.projectPath,
+        ownerId: subtopic.subtopicId,
+        isolation: 'worktree',
+        access: 'read-only',
+        branchName: subtopic.branch,
+        baseBranch: subtopic.baseBranch || space.conventions.baseBranch,
+        reuseExistingBranch: true,
+        worktreeSlug: `${slugSafePart(space.spaceId)}/${subtopic.subtopicId}`
+      });
+      subtopic.worktreeLeaseId = lease.leaseId;
+      subtopic.worktreePath = lease.cwd;
+      if (!subtopic.baseCommit && lease.baseCommit) subtopic.baseCommit = lease.baseCommit;
+      saveIndex();
+      return lease;
+    } catch (err) {
+      if (err instanceof OrchestrationValidationError) throw badRequest(err.message);
+      if (err instanceof OrchestrationWorktreeError || err instanceof OrchestrationConflictError) {
+        throw conflict(err.message, 'worktree_error');
+      }
+      throw err;
+    }
+  };
+
+  const syncOpenL3DemandGate = async (
+    space: StoredTaskSpace,
+    demandId: string,
+    gateType: string,
+    input: {
+      readonly question: string;
+      readonly options?: readonly string[];
+      readonly requestedBySeatId?: string;
+      readonly askId?: string;
+    }
+  ): Promise<DecisionGate | null> => {
+    try {
+      const run = await ensureRun(space);
+      const gates = await run.gates.listGates();
+      const existing = gates.find(
+        (gate) =>
+          gate.status === 'pending' &&
+          gate.metadata?.demandId === demandId &&
+          gate.metadata?.gateType === gateType &&
+          (input.askId === undefined || gate.metadata?.askId === input.askId)
+      );
+      if (existing) return existing;
+      const kind: GateKind =
+        gateType === 'awaiting_merge'
+          ? 'review'
+          : gateType === 'awaiting_plan'
+            ? 'approval'
+            : 'clarification';
+      return await run.gates.openGate({
+        kind,
+        question: input.question,
+        ...(input.options !== undefined ? { options: [...input.options] } : {}),
+        ...(input.requestedBySeatId !== undefined
+          ? { requestedBySeatId: input.requestedBySeatId }
+          : {}),
+        metadata: {
+          demandId,
+          gateType,
+          ...(input.askId !== undefined ? { askId: input.askId } : {})
+        }
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  const syncResolveL3DemandGates = async (
+    space: StoredTaskSpace,
+    demandId: string,
+    gateTypes: readonly string[],
+    resolution: string,
+    options?: { readonly askId?: string }
+  ): Promise<void> => {
+    try {
+      const run = await ensureRun(space);
+      const gates = await run.gates.listGates();
+      for (const gate of gates) {
+        if (gate.status !== 'pending') continue;
+        if (gate.metadata?.demandId !== demandId) continue;
+        const gateType = typeof gate.metadata?.gateType === 'string' ? gate.metadata.gateType : '';
+        if (!gateTypes.includes(gateType)) continue;
+        if (options?.askId !== undefined && gate.metadata?.askId !== options.askId) continue;
+        await run.gates.resolveGate({
+          gateId: gate.gateId,
+          resolution,
+          resolvedBy: 'human'
+        });
+      }
+    } catch {
+      // Gate mirroring is best effort.
+    }
+  };
+
+  const handleRunEvent = (
+    space: StoredTaskSpace,
+    run: OrchestrationRun,
+    event: OrchestrationEvent
+  ): void => {
+    const payload = event.payload ?? {};
+    const seatId = typeof payload.seatId === 'string' ? payload.seatId : null;
+    const spaceId = space.spaceId;
+    const managerChatId = space.agentPool.managerChatId;
+    const decrementManagerDepth = (): void => {
+      const next = (l3ManagerTurnDepth.get(spaceId) ?? 1) - 1;
+      if (next <= 0) l3ManagerTurnDepth.delete(spaceId);
+      else l3ManagerTurnDepth.set(spaceId, next);
+    };
+    if (event.kind === 'seat_turn_started' && seatId === MANAGER_SEAT_ID) {
+      l3ManagerTurnDepth.set(spaceId, (l3ManagerTurnDepth.get(spaceId) ?? 0) + 1);
+      return;
+    }
+    if (
+      (event.kind === 'seat_turn_completed' || event.kind === 'seat_turn_queued') &&
+      seatId === MANAGER_SEAT_ID
+    ) {
+      decrementManagerDepth();
+      const now = new Date().toISOString();
+      if (managerChatId) {
+        chatMetadataStore.upsert(managerChatId, {
+          updatedAt: now,
+          unreadCompletedAt: now
+        });
+      }
+      void (async () => {
+        try {
+          const activeMails = await run.bus.listInbox(MANAGER_SEAT_ID);
+          const activeIds = new Set(
+            activeMails
+              .filter(
+                (message) =>
+                  message.status === 'active' &&
+                  message.subject.startsWith(RECEIPT_SUBJECT_PREFIX)
+              )
+              .map((message) => message.messageId)
+          );
+          for (const id of [...inFlightReceiptMailIds]) {
+            if (!activeIds.has(id)) inFlightReceiptMailIds.delete(id);
+          }
+          await broadcastManagerInboxUpdated(space, run);
+          const typing = getTypingHoldForSpace(spaceId);
+          if (
+            managerChatId &&
+            !typing.active &&
+            (l3ManagerTurnDepth.get(spaceId) ?? 0) === 0 &&
+            !runtimeStatus.isRunning(managerChatId)
+          ) {
+            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
+          }
+        } catch {
+          // Post-turn inbox/hold sync is best effort.
+        }
+      })();
+      return;
+    }
+    if (event.kind === 'seat_turn_failed' && seatId === MANAGER_SEAT_ID) {
+      decrementManagerDepth();
+      void (async () => {
+        try {
+          const activeMails = await run.bus.listInbox(MANAGER_SEAT_ID);
+          for (const message of activeMails) {
+            if (
+              message.status === 'active' &&
+              message.subject.startsWith(RECEIPT_SUBJECT_PREFIX)
+            ) {
+              inFlightReceiptMailIds.delete(message.messageId);
+            }
+          }
+          await broadcastManagerInboxUpdated(space, run);
+        } catch {
+          // Failure cleanup is best effort.
+        }
+      })();
+      return;
+    }
+    if (event.kind === 'seat_hold_expired' && seatId === MANAGER_SEAT_ID) {
+      typingHolds.set(spaceId, { active: false, reason: null, expiresAt: null });
+      if (
+        managerChatId &&
+        runtimeStatus.isRunning(managerChatId) &&
+        (l3ManagerTurnDepth.get(spaceId) ?? 0) === 0
+      ) {
+        void run.seats
+          .setHold(MANAGER_SEAT_ID, true, { reason: 'chat_running' })
+          .catch(() => {});
+      }
+      return;
+    }
+    if (event.kind === 'mail_sent') {
+      const message = payload.message as MailMessage | undefined;
+      if (
+        message?.toSeatId === MANAGER_SEAT_ID &&
+        typeof message.subject === 'string' &&
+        message.subject.startsWith(RECEIPT_SUBJECT_PREFIX)
+      ) {
+        void broadcastManagerInboxUpdated(space, run);
+      }
+      return;
+    }
+    if (event.kind === 'inbox_settled') {
+      if (payload.seatId === MANAGER_SEAT_ID) {
+        void broadcastManagerInboxUpdated(space, run);
+      }
+    }
+  };
+
+  const subscribeRunEvents = (space: StoredTaskSpace, run: OrchestrationRun): void => {
+    if (runEventUnsubscribers.has(space.spaceId)) return;
+    const unsubscribe = run.events((event) => {
+      try {
+        handleRunEvent(space, run, event);
+      } catch {
+        // Event observers must not break orchestration execution.
+      }
+    });
+    runEventUnsubscribers.set(space.spaceId, unsubscribe);
+  };
 
   const unsubscribeRuntimeStatus = runtimeStatus.subscribe((chatId, running) => {
-    if (disposed || running) return;
-    if (findSpaceByManagerChat(chatId)) {
-      void coalescer.onChatIdle(chatId);
+    if (disposed) return;
+    const space = findSpaceByManagerChat(chatId);
+    if (!space) return;
+    const depth = l3ManagerTurnDepth.get(space.spaceId) ?? 0;
+    if (running) {
+      if (depth !== 0) return;
+      const typing = getTypingHoldForSpace(space.spaceId);
+      void (async () => {
+        try {
+          const run = await ensureRun(space);
+          await ensureManagerSeatIfPossible(space, run);
+          await run.seats.setHold(MANAGER_SEAT_ID, true, {
+            reason: typing.active ? typing.reason : 'chat_running'
+          });
+        } catch {
+          // External chat hold is best effort.
+        }
+      })();
+      return;
     }
+    if (depth !== 0) return;
+    const typing = getTypingHoldForSpace(space.spaceId);
+    if (typing.active) return;
+    void (async () => {
+      try {
+        const run = await ensureRun(space);
+        const raw = await listManagerReceipts(run);
+        await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
+        if (raw.receipts.length > 0) {
+          for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
+          void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
+        }
+      } catch {
+        // Chat idle auto-flush is best effort.
+      }
+    })();
   });
 
   const trackStream = (spaceId: string, stream: SseStream): (() => void) => {
@@ -1427,13 +1920,19 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
   const ensureRun = async (space: StoredTaskSpace): Promise<OrchestrationRun> => {
     if (disposed) throw conflict('Task space module is disposed', 'disposed');
     const existing = runs.get(space.spaceId);
-    if (existing) return existing;
+    if (existing) {
+      subscribeRunEvents(space, existing);
+      return existing;
+    }
     const run = await hub.openRun(space.runId, {
       defaultCwd: space.projectPath,
       autoStart: true,
-      recover: true
+      recover: true,
+      defaultWakeQuietWindowMs: wakeupQuietWindowMs,
+      formatSeatWakePrompt: formatSeatWakePromptForSpace(space.spaceId)
     });
     runs.set(space.spaceId, run);
+    subscribeRunEvents(space, run);
     return run;
   };
 
@@ -1532,6 +2031,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     const managerChatId = space.agentPool.managerChatId;
     const agentPool = publicAgentPool(space);
     const managerChat = buildManagerChatView(space);
+    const inboxSnapshot = managerChatId ? await getManagerInboxSnapshot(managerChatId) : null;
     return {
       space: publicSpace(space),
       spaceId: space.spaceId,
@@ -1551,7 +2051,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       managerChatId,
       managerChat,
       managerRunning: managerChatId ? runtimeStatus.isRunning(managerChatId) : false,
-      inboxCount: managerChatId ? coalescer.getInboxCount(managerChatId) : 0,
+      inboxCount: typeof inboxSnapshot?.count === 'number' ? inboxSnapshot.count : 0,
       demands,
       subtopics,
       proposals: Object.values(space.proposals)
@@ -1714,6 +2214,8 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           });
           saveIndex();
         }
+        const run = await ensureRun(space);
+        await ensureManagerSeatIfPossible(space, run);
         managerChatId = callerChatId;
       } else {
         const manager = await ensureManagerChat(space);
@@ -1975,6 +2477,14 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       if (typeof body.planSummary !== 'string') throw badRequest('planSummary must be a string');
       demand.planSummary = body.planSummary;
     }
+    await syncOpenL3DemandGate(space, demandId, normalizedKind, {
+      question:
+        normalizedKind === 'awaiting_merge'
+          ? `Awaiting merge approval for demand: ${demand.title}`
+          : `Awaiting plan approval for demand: ${demand.title}`,
+      options: normalizedKind === 'awaiting_merge' ? ['approve', 'archive', 'rework'] : ['approve', 'rework'],
+      requestedBySeatId: MANAGER_SEAT_ID
+    });
     if (normalizedKind === 'awaiting_merge') {
       const subtopics = collectDemandSubtopics(space, demandId);
       const autoTargets =
@@ -2003,6 +2513,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           space.updatedAt = now;
           archiveEphemeralForDemand(space, demand);
           saveIndex();
+          await syncResolveL3DemandGates(space, demandId, [normalizedKind], 'auto_merged');
           notifyTaskSpaceUiChanged(space);
           return {
             demand: enrichDemand(space, demandId, profiles),
@@ -2071,17 +2582,20 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     if (input.subtopicId) {
       const existing = getSubtopicOrThrow(space, input.subtopicId);
       if (existing.worktreeRemoved || !fs.existsSync(path.join(existing.worktreePath, '.git'))) {
-        const reattached = await reattachWorktree(
-          space.projectPath,
-          existing.worktreePath,
-          existing.branch
-        );
-        if (!reattached.ok) {
-          throw conflict(reattached.error ?? 'Unable to reattach worktree', 'worktree_error');
+        const run = await ensureRun(space);
+        const anchor = await ensureSubtopicAnchorLease(space, run, existing);
+        try {
+          const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
+          existing.worktreePath = reattached.lease.cwd;
+          existing.worktreeRemoved = false;
+          existing.updatedAt = new Date().toISOString();
+          saveIndex();
+        } catch (err) {
+          throw conflict(
+            err instanceof Error ? err.message : 'Unable to reattach worktree',
+            'worktree_error'
+          );
         }
-        existing.worktreeRemoved = false;
-        existing.updatedAt = new Date().toISOString();
-        saveIndex();
       }
       notifyTaskSpaceUiChanged(space);
       return {
@@ -2120,7 +2634,9 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     let branch: string;
     if (input.branch && input.branch.trim().length > 0) {
       branch = input.branch.trim();
-      if (!isValidBranchName(branch)) throw badRequest(`Invalid branch name: ${branch}`);
+      if (!(await validateGitBranchFormat(space.projectPath, branch))) {
+        throw badRequest(`Invalid branch name: ${branch}`);
+      }
       if (existingBranches.has(branch)) {
         throw conflict(`Branch already belongs to another subtopic: ${branch}`, 'branch_already_in_use');
       }
@@ -2130,16 +2646,28 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       branch = `${prefix}${slug}`;
     }
     const subtopicId = `sub_${randomUUID()}`;
-    const worktreePath = path.join(
-      worktreesRoot,
-      slugSafePart(space.spaceId),
-      subtopicId
-    );
     const baseBranch = space.conventions.baseBranch;
-    const created = await createWorktree(space.projectPath, worktreePath, branch, baseBranch);
-    if (!created.ok) {
-      throw conflict(created.error ?? 'Unable to create worktree', 'worktree_error');
+    const run = await ensureRun(space);
+    let lease: WorkspaceLease;
+    try {
+      lease = await run.worktrees.acquireWorkspace({
+        baseDir: space.projectPath,
+        ownerId: subtopicId,
+        isolation: 'worktree',
+        access: 'read-only',
+        branchName: branch,
+        baseBranch,
+        reuseExistingBranch: false,
+        worktreeSlug: `${slugSafePart(space.spaceId)}/${subtopicId}`
+      });
+    } catch (err) {
+      if (err instanceof OrchestrationValidationError) throw badRequest(err.message);
+      if (err instanceof OrchestrationWorktreeError || err instanceof OrchestrationConflictError) {
+        throw conflict(err.message, 'worktree_error');
+      }
+      throw err;
     }
+    const worktreePath = lease.cwd;
     try {
       allowedRoots.registerRoot(worktreePath);
     } catch {
@@ -2153,8 +2681,9 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       slug,
       branch,
       baseBranch,
-      baseCommit: created.baseCommit,
+      baseCommit: lease.baseCommit ?? null,
       worktreePath,
+      worktreeLeaseId: lease.leaseId,
       status: 'active',
       worktreeRemoved: false,
       description: input.description?.trim() || null,
@@ -2182,7 +2711,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       worktreePath,
       worktreeCwd: worktreePath,
       baseBranch,
-      baseCommit: created.baseCommit,
+      baseCommit: lease.baseCommit ?? null,
       created: true,
       ensured: true
     };
@@ -2193,21 +2722,26 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     subtopic: SubtopicRecord
   ): Promise<{ readonly commit: string | null; readonly diff: PeerDiffStats | null }> => {
     try {
-      if (!(await isGitRepository(space.projectPath))) return { commit: null, diff: null };
-      const stats = await computeSubtopicDiffStats({
-        projectPath: space.projectPath,
-        baseBranch: subtopic.baseBranch || space.conventions.baseBranch,
-        baseCommit: subtopic.baseCommit,
-        branch: subtopic.branch,
-        worktreePath: subtopic.worktreePath
+      const run = await ensureRun(space);
+      const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
+      const patchSummary = await run.worktrees.inspectWorkspacePatch(anchor.leaseId, {
+        maxBytes: 4096,
+        includeCommittedBranchChanges: true
       });
-      return { commit: stats.commit, diff: stats.diff };
+      return {
+        commit: patchSummary.headCommit,
+        diff: {
+          files: patchSummary.diffStat.changedFiles.length,
+          additions: patchSummary.diffStat.totalAdditions,
+          deletions: patchSummary.diffStat.totalDeletions
+        }
+      };
     } catch {
       return { commit: null, diff: null };
     }
   };
 
-  const enqueueReceipt = (
+  const enqueueReceipt = async (
     space: StoredTaskSpace,
     demand: DemandRecord | null,
     subtopic: SubtopicRecord | null,
@@ -2220,7 +2754,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       readonly commit?: string | null;
       readonly diff?: PeerDiffStats | null;
     } = {}
-  ): WakeupReceipt | null => {
+  ): Promise<WakeupReceipt | null> => {
     const managerChatId = space.agentPool.managerChatId;
     if (!managerChatId) return null;
     const occurredAt = new Date().toISOString();
@@ -2251,8 +2785,51 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       diff: overrides.diff ?? peer.diff ?? null,
       occurredAt
     };
-    coalescer.enqueue(managerChatId, receipt);
+    try {
+      const run = await ensureRun(space);
+      await ensureManagerSeatIfPossible(space, run);
+      await ensurePeerSeatForReceipt(run, subtopic, peer);
+      const managerSeat = await run.seats.getSeat(MANAGER_SEAT_ID);
+      const depth = l3ManagerTurnDepth.get(space.spaceId) ?? 0;
+      if (runtimeStatus.isRunning(managerChatId) && depth === 0) {
+        const typing = getTypingHoldForSpace(space.spaceId);
+        if (!managerSeat?.onHold) {
+          await run.seats
+            .setHold(MANAGER_SEAT_ID, true, {
+              reason: typing.active ? typing.reason : 'chat_running'
+            })
+            .catch(() => {});
+        }
+      }
+      const statusForAct = overrides.status ?? peer.status;
+      await run.bus.sendMail({
+        fromSeatId: peerSeatIdFor(subtopic?.subtopicId ?? 'space', peer.profileId),
+        toSeatId: MANAGER_SEAT_ID,
+        act: statusForAct === 'ask' ? 'query' : 'inform',
+        subject: `${RECEIPT_SUBJECT_PREFIX}${receipt.receiptId}`,
+        body: JSON.stringify(receipt),
+        isHumanOrigin: true
+      });
+    } catch {
+      // Receipt persistence is best effort; orchestration state remains authoritative.
+    }
     return receipt;
+  };
+
+  const releaseOtherActiveLeasesOnWorktree = async (
+    run: OrchestrationRun,
+    worktreePath: string,
+    keepLeaseId: string
+  ): Promise<void> => {
+    const targetPath = path.resolve(worktreePath);
+    const leases = await run.worktrees.listWorkspaceLeases();
+    for (const lease of leases) {
+      if (lease.status !== 'active' || lease.leaseId === keepLeaseId) continue;
+      if (path.resolve(lease.worktreeDir ?? lease.cwd) !== targetPath) continue;
+      await run.worktrees
+        .releaseWorkspace(lease.leaseId, { removeWorktree: false })
+        .catch(() => {});
+    }
   };
 
   const finalizeSubtopic = async (
@@ -2262,47 +2839,46 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
   ): Promise<{ readonly ok: boolean; readonly error?: string; readonly merged: boolean }> => {
     const now = new Date().toISOString();
     const shouldMerge = mode === 'merge' && space.conventions.branchPolicy !== 'isolated_no_merge';
+    const run = await ensureRun(space);
+    const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
     if (shouldMerge) {
       if (fs.existsSync(path.join(subtopic.worktreePath, '.git'))) {
-        const status = await runGit(subtopic.worktreePath, ['status', '--porcelain']);
-        if (status.code === 0 && status.stdout.trim().length > 0) {
-          await runGit(subtopic.worktreePath, ['add', '-A']);
-          await runGit(subtopic.worktreePath, [
-            '-c',
-            'user.name=Sidera',
-            '-c',
-            'user.email=sidera@local',
-            'commit',
-            '-m',
-            `chore: checkpoint ${subtopic.branch} before merge`
-          ]);
+        const liveDiff = await run.worktrees
+          .inspectWorkspaceDiff(anchor.leaseId)
+          .catch(() => null);
+        if (liveDiff && !liveDiff.clean) {
+          await checkpointDirtyWorktreeBeforeMerge(subtopic.worktreePath, subtopic.branch);
         }
       }
-      await removeWorktree(space.projectPath, subtopic.worktreePath);
-      const mergeResult = await mergeBranchIntoBase({
-        projectPath: space.projectPath,
-        baseBranch: space.conventions.baseBranch || subtopic.baseBranch,
-        branch: subtopic.branch,
-        message: `Merge ${subtopic.branch} into ${space.conventions.baseBranch || subtopic.baseBranch}`
-      });
-      if (!mergeResult.ok) {
-        try {
-          await runGit(space.projectPath, ['merge', '--abort']);
-        } catch {
-          // Best-effort cleanup of conflicted merge state.
+      await releaseOtherActiveLeasesOnWorktree(run, subtopic.worktreePath, anchor.leaseId);
+      await run.worktrees
+        .releaseWorkspace(anchor.leaseId, { removeWorktree: true, force: true })
+        .catch(() => {});
+      const targetBranch = space.conventions.baseBranch || subtopic.baseBranch;
+      try {
+        const merged = await run.worktrees.mergeWorkspaceBranch(anchor.leaseId, {
+          targetBranch,
+          commitMessage: `Merge ${subtopic.branch} into ${targetBranch}`
+        });
+        subtopic.status = 'merged';
+        subtopic.mergedAt = now;
+        subtopic.mergeCommit = merged.mergeCommit;
+        subtopic.archivedAt = null;
+        subtopic.worktreeRemoved = true;
+        subtopic.updatedAt = now;
+        return { ok: true, merged: true };
+      } catch (err) {
+        if (err instanceof OrchestrationWorktreeError || err instanceof OrchestrationConflictError) {
+          await run.worktrees.reattachWorkspace(anchor.leaseId).catch(() => {});
+          return { ok: false, error: err.message, merged: false };
         }
-        await reattachWorktree(space.projectPath, subtopic.worktreePath, subtopic.branch);
-        return { ok: false, error: mergeResult.error, merged: false };
+        throw err;
       }
-      subtopic.status = 'merged';
-      subtopic.mergedAt = now;
-      subtopic.mergeCommit = mergeResult.mergeCommit;
-      subtopic.archivedAt = null;
-      subtopic.worktreeRemoved = true;
-      subtopic.updatedAt = now;
-      return { ok: true, merged: true };
     }
-    await removeWorktree(space.projectPath, subtopic.worktreePath);
+    await releaseOtherActiveLeasesOnWorktree(run, subtopic.worktreePath, anchor.leaseId);
+    await run.worktrees
+      .releaseWorkspace(anchor.leaseId, { removeWorktree: true, force: true })
+      .catch(() => {});
     subtopic.status = 'archived';
     subtopic.archivedAt = now;
     subtopic.worktreeRemoved = true;
@@ -2432,17 +3008,27 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     readonly subtopicId: string;
     readonly profileId: string;
     readonly chatId: string;
-    readonly session: AgentSession;
     readonly promptText: string;
     readonly seq: number;
+    readonly run: OrchestrationRun;
+    readonly seatId: string;
+    readonly dispatchWorkspaceLease: WorkspaceLease;
   }): Promise<void> => {
-    const { spaceId, demandId, subtopicId, profileId, chatId, session, promptText, seq } = params;
-    const trackedTurn =
-      typeof chatPort?.runTrackedTurn === 'function'
-        ? chatPort.runTrackedTurn.bind(chatPort)
-        : null;
+    const {
+      spaceId,
+      demandId,
+      subtopicId,
+      profileId,
+      chatId,
+      promptText,
+      seq,
+      run,
+      seatId,
+      dispatchWorkspaceLease
+    } = params;
+    const externalTurnBridge = typeof chatPort?.beginExternalTurn === 'function';
     chatMetadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
-    if (!trackedTurn) {
+    if (!externalTurnBridge) {
       runtimeStatus.markRunning(chatId, true);
       publishChatEvent(chatId, {
         kind: 'chat_status',
@@ -2452,41 +3038,131 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         timestamp: new Date().toISOString()
       });
     }
-    let result: {
-      readonly outcome: string;
-      readonly assistantText: string;
-      readonly errorMessage?: string;
-    } | null = null;
-    let failure: unknown = null;
     try {
-      if (trackedTurn) {
-        const tracked = await trackedTurn(chatId, promptText);
-        result = {
-          outcome: tracked.outcome,
-          assistantText: tracked.assistantText,
-          ...(tracked.errorMessage !== undefined ? { errorMessage: tracked.errorMessage } : {})
-        };
-      } else {
-        result = await session.send(promptText);
+      let result: {
+        readonly outcome: string;
+        readonly assistantText: string;
+        readonly errorMessage?: string;
+      } | null = null;
+      let failure: unknown = null;
+      try {
+        const currentSubtopic = spaces[spaceId]?.subtopics[subtopicId] ?? null;
+        const readOnly = currentSubtopic?.sessions[profileId]?.readOnly === true;
+        const wakeResult = await run.wakeSeat(seatId, {
+          prompt: promptText,
+          ...(currentSubtopic ? { cwd: currentSubtopic.worktreePath } : {}),
+          ...(readOnly ? { parentPermissions: { mode: 'read-only' } } : {})
+        });
+        if (wakeResult === null) {
+          failure = new Error('L3 wakeSeat returned no turn result');
+        } else {
+          result = {
+            outcome: wakeResult.outcome ?? 'completed',
+            assistantText: wakeResult.assistantText,
+            ...(wakeResult.errorMessage !== undefined
+              ? { errorMessage: wakeResult.errorMessage }
+              : {})
+          };
+        }
+      } catch (err) {
+        failure = err;
       }
-    } catch (err) {
-      failure = err;
-    }
-    if (!trackedTurn) runtimeStatus.markRunning(chatId, false);
-    const space = spaces[spaceId];
-    if (!space) return;
-    const demand = space.demands[demandId] ?? null;
-    const subtopic = space.subtopics[subtopicId] ?? null;
-    if (!demand || !subtopic) return;
-    const peer = subtopic.sessions[profileId];
-    if (!peer || peer.chatId !== chatId) return;
-    const now = new Date().toISOString();
-    if (peer.receiptQueuedSeq === seq) {
-      peer.lastCompletedAt = now;
-      peer.updatedAt = now;
+      if (!externalTurnBridge) runtimeStatus.markRunning(chatId, false);
+      const space = spaces[spaceId];
+      if (!space) return;
+      const demand = space.demands[demandId] ?? null;
+      const subtopic = space.subtopics[subtopicId] ?? null;
+      if (!demand || !subtopic) return;
+      const peer = subtopic.sessions[profileId];
+      if (!peer || peer.chatId !== chatId) return;
+      const now = new Date().toISOString();
+      if (peer.receiptQueuedSeq === seq) {
+        peer.lastCompletedAt = now;
+        peer.updatedAt = now;
+        saveIndex();
+        await applyVerifierCompletion(space, demand, subtopic, peer);
+        if (!externalTurnBridge) {
+          publishChatEvent(chatId, {
+            kind: 'chat_status',
+            sessionId: chatId,
+            running: false,
+            status: 'idle',
+            timestamp: now
+          });
+        }
+        notifyTaskSpaceUiChanged(space);
+        return;
+      }
+      const outcomeStatus: PeerStatus =
+        failure !== null
+          ? 'failed'
+          : result?.outcome === 'failed'
+            ? 'failed'
+            : 'completed';
+      const errorMessage =
+        failure !== null
+          ? failure instanceof Error
+            ? failure.message
+            : String(failure)
+          : result?.outcome === 'failed'
+            ? result.errorMessage ?? 'Turn failed'
+            : undefined;
+      const summaryText = (
+        outcomeStatus === 'failed'
+          ? errorMessage ?? '子任务执行失败'
+          : result?.assistantText?.trim() || '子任务回合已完成'
+      ).slice(0, 4000);
+      const gitStats = await computePeerGitStats(space, subtopic);
+      const updatedPeer: PeerSessionRecord = {
+        ...peer,
+        status: outcomeStatus,
+        summary: summaryText,
+        lastCompletedAt: now,
+        updatedAt: now,
+        commit: gitStats.commit,
+        diff: gitStats.diff
+      };
+      delete updatedPeer.question;
+      delete updatedPeer.options;
+      delete updatedPeer.askId;
+      delete updatedPeer.reportedStatus;
+      delete updatedPeer.receiptQueuedSeq;
+      subtopic.sessions[profileId] = updatedPeer;
+      subtopic.updatedAt = now;
+      demand.updatedAt = now;
+      space.updatedAt = now;
+      if (!externalTurnBridge) {
+        if (result?.outcome === 'failed' || failure !== null) {
+          publishChatEvent(chatId, {
+            kind: 'turn_failed',
+            sessionId: chatId,
+            error: errorMessage ?? 'Turn failed',
+            timestamp: now
+          });
+        } else if (result) {
+          publishChatEvent(chatId, {
+            kind: 'turn_settled',
+            sessionId: chatId,
+            result,
+            timestamp: now
+          });
+        }
+      }
+      await applyVerifierCompletion(space, demand, subtopic, updatedPeer);
       saveIndex();
-      await applyVerifierCompletion(space, demand, subtopic, peer);
-      if (!trackedTurn) {
+      await enqueueReceipt(space, demand, subtopic, updatedPeer, {
+        status: outcomeStatus,
+        summary: summaryText,
+        commit: gitStats.commit,
+        diff: gitStats.diff
+      });
+      syncTaskExtrasFromPeer(space, subtopic, updatedPeer, {
+        summary: summaryText,
+        commit: gitStats.commit,
+        status: outcomeStatus
+      });
+      chatMetadataStore.upsert(chatId, { updatedAt: now });
+      if (!externalTurnBridge) {
         publishChatEvent(chatId, {
           kind: 'chat_status',
           sessionId: chatId,
@@ -2496,87 +3172,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         });
       }
       notifyTaskSpaceUiChanged(space);
-      return;
+    } finally {
+      await run.worktrees
+        .releaseWorkspace(dispatchWorkspaceLease.leaseId, { removeWorktree: false })
+        .catch(() => {});
     }
-    const outcomeStatus: PeerStatus =
-      failure !== null
-        ? 'failed'
-        : result?.outcome === 'failed'
-          ? 'failed'
-          : 'completed';
-    const errorMessage =
-      failure !== null
-        ? failure instanceof Error
-          ? failure.message
-          : String(failure)
-        : result?.outcome === 'failed'
-          ? result.errorMessage ?? 'Turn failed'
-          : undefined;
-    const summaryText = (
-      outcomeStatus === 'failed'
-        ? errorMessage ?? '子任务执行失败'
-        : result?.assistantText?.trim() || '子任务回合已完成'
-    ).slice(0, 4000);
-    const gitStats = await computePeerGitStats(space, subtopic);
-    const updatedPeer: PeerSessionRecord = {
-      ...peer,
-      status: outcomeStatus,
-      summary: summaryText,
-      lastCompletedAt: now,
-      updatedAt: now,
-      commit: gitStats.commit,
-      diff: gitStats.diff
-    };
-    delete updatedPeer.question;
-    delete updatedPeer.options;
-    delete updatedPeer.askId;
-    delete updatedPeer.reportedStatus;
-    delete updatedPeer.receiptQueuedSeq;
-    subtopic.sessions[profileId] = updatedPeer;
-    subtopic.updatedAt = now;
-    demand.updatedAt = now;
-    space.updatedAt = now;
-    if (!trackedTurn) {
-      if (result?.outcome === 'failed' || failure !== null) {
-        publishChatEvent(chatId, {
-          kind: 'turn_failed',
-          sessionId: chatId,
-          error: errorMessage ?? 'Turn failed',
-          timestamp: now
-        });
-      } else if (result) {
-        publishChatEvent(chatId, {
-          kind: 'turn_settled',
-          sessionId: chatId,
-          result,
-          timestamp: now
-        });
-      }
-    }
-    await applyVerifierCompletion(space, demand, subtopic, updatedPeer);
-    saveIndex();
-    enqueueReceipt(space, demand, subtopic, updatedPeer, {
-      status: outcomeStatus,
-      summary: summaryText,
-      commit: gitStats.commit,
-      diff: gitStats.diff
-    });
-    syncTaskExtrasFromPeer(space, subtopic, updatedPeer, {
-      summary: summaryText,
-      commit: gitStats.commit,
-      status: outcomeStatus
-    });
-    chatMetadataStore.upsert(chatId, { updatedAt: now });
-    if (!trackedTurn) {
-      publishChatEvent(chatId, {
-        kind: 'chat_status',
-        sessionId: chatId,
-        running: false,
-        status: 'idle',
-        timestamp: now
-      });
-    }
-    notifyTaskSpaceUiChanged(space);
   };
 
   const dispatchPeerToSubtopic = async (
@@ -2630,35 +3230,50 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       throw conflict('Role is already running in this subtopic', 'chat_busy');
     }
     const existingPeer = input.fresh === true ? undefined : previousPeer;
-    if (!readOnly) {
-      const runningWriter = Object.values(subtopic.sessions).find(
-        (peer) =>
-          peer.profileId !== profileId &&
-          !peer.readOnly &&
-          (peer.status === 'running' || runtimeStatus.isRunning(peer.chatId))
-      );
-      if (runningWriter) {
-        throw conflict(
-          `Subtopic already has a running write role: ${runningWriter.profileId}`,
-          'subtopic_write_locked'
-        );
-      }
-    }
+    const run = await ensureRun(space);
+    const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
     if (
       subtopic.worktreeRemoved ||
       !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
     ) {
-      const reattached = await reattachWorktree(
-        space.projectPath,
-        subtopic.worktreePath,
-        subtopic.branch
-      );
-      if (!reattached.ok) {
-        throw conflict(reattached.error ?? 'Unable to attach worktree', 'worktree_error');
+      try {
+        const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
+        subtopic.worktreePath = reattached.lease.cwd;
+        subtopic.worktreeRemoved = false;
+        subtopic.updatedAt = new Date().toISOString();
+        saveIndex();
+      } catch (err) {
+        throw conflict(
+          err instanceof Error ? err.message : 'Unable to attach worktree',
+          'worktree_error'
+        );
       }
-      subtopic.worktreeRemoved = false;
-      subtopic.updatedAt = new Date().toISOString();
     }
+    let dispatchWorkspaceLease: WorkspaceLease;
+    try {
+      dispatchWorkspaceLease = await run.worktrees.acquireWorkspace({
+        baseDir: space.projectPath,
+        ownerId: `${subtopic.subtopicId}:${profileId}`,
+        isolation: 'worktree',
+        access: readOnly ? 'read-only' : 'full-access',
+        branchName: subtopic.branch,
+        baseBranch: subtopic.baseBranch || space.conventions.baseBranch,
+        reuseExistingBranch: true,
+        worktreeSlug: `${slugSafePart(space.spaceId)}/${subtopic.subtopicId}`
+      });
+    } catch (err) {
+      if (err instanceof OrchestrationConflictError) {
+        throw conflict(
+          `Subtopic already has a running write role: ${err.message}`,
+          'subtopic_write_locked'
+        );
+      }
+      throw conflict(
+        err instanceof Error ? err.message : 'Unable to acquire subtopic worktree lease',
+        'worktree_error'
+      );
+    }
+    try {
     const manager = await ensureManagerChat(space);
     const now = new Date().toISOString();
     let chatId: string;
@@ -2759,6 +3374,14 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       createdAt: existingPeer?.createdAt ?? previousPeer?.createdAt ?? now,
       updatedAt: now
     };
+    await registerOrUpdatePeerSeat(
+      space,
+      run,
+      subtopic.subtopicId,
+      profileId,
+      peer,
+      session.state
+    );
     subtopic.sessions[profileId] = peer;
     subtopic.updatedAt = now;
     if (
@@ -2780,9 +3403,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       subtopicId: subtopic.subtopicId,
       profileId,
       chatId,
-      session,
       promptText: defaultPrompt,
-      seq
+      seq,
+      run,
+      seatId: peerSeatIdFor(subtopic.subtopicId, profileId),
+      dispatchWorkspaceLease
     });
     return {
       dispatched: true,
@@ -2805,15 +3430,21 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       demand: enrichDemand(space, demand.demandId, profiles),
       status: 'running'
     };
+    } catch (err) {
+      await run.worktrees
+        .releaseWorkspace(dispatchWorkspaceLease.leaseId, { removeWorktree: false })
+        .catch(() => {});
+      throw err;
+    }
   };
 
-  const recordPeerAsk = (
+  const recordPeerAsk = async (
     space: StoredTaskSpace,
     demand: DemandRecord,
     subtopic: SubtopicRecord,
     peer: PeerSessionRecord,
     input: { readonly question: string; readonly options: readonly string[] }
-  ): Record<string, unknown> => {
+  ): Promise<Record<string, unknown>> => {
     const now = new Date().toISOString();
     const askId = `ask_${randomUUID()}`;
     const ask: WorkerAskRecord = {
@@ -2844,11 +3475,17 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     demand.updatedAt = now;
     space.updatedAt = now;
     saveIndex();
-    const receipt = enqueueReceipt(space, demand, subtopic, updatedPeer, {
+    const receipt = await enqueueReceipt(space, demand, subtopic, updatedPeer, {
       status: 'ask',
       summary: input.question,
       question: input.question,
       options: input.options
+    });
+    await syncOpenL3DemandGate(space, demand.demandId, 'worker_ask', {
+      question: input.question,
+      options: input.options,
+      requestedBySeatId: peerSeatIdFor(subtopic.subtopicId, peer.profileId),
+      askId
     });
     notifyTaskSpaceUiChanged(space);
     return {
@@ -2911,7 +3548,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     space.updatedAt = now;
     await applyVerifierCompletion(space, demand, subtopic, updatedPeer);
     saveIndex();
-    const receipt = enqueueReceipt(space, demand, subtopic, updatedPeer, {
+    const receipt = await enqueueReceipt(space, demand, subtopic, updatedPeer, {
       status: normalizedStatus === 'completed' ? (input.rawStatus.trim() || 'completed') : normalizedStatus,
       summary: summaryText,
       ...(updatedPeer.question !== undefined ? { question: updatedPeer.question } : {}),
@@ -2992,6 +3629,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
               : typeof body.reason === 'string'
                 ? body.reason
                 : '人类退回了实施方案，请调整后重新提交。';
+        await syncResolveL3DemandGates(space, demandId, ['awaiting_plan'], feedback);
         await sendManagerPrompt(
           space,
           `${buildManagerDemandPrompt(space, demand, manager.chatId, 'plan_rejected')}\n退回意见：${feedback}`,
@@ -3043,6 +3681,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       demand.updatedAt = now;
       space.updatedAt = now;
       saveIndex();
+      await syncResolveL3DemandGates(space, demandId, ['awaiting_plan'], 'approved');
       const manager = await ensureManagerChat(space);
       await sendManagerPrompt(
         space,
@@ -3099,15 +3738,18 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
             subtopic.worktreeRemoved ||
             !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
           ) {
-            const reattached = await reattachWorktree(
-              space.projectPath,
-              subtopic.worktreePath,
-              subtopic.branch
-            );
-            if (!reattached.ok) {
-              throw conflict(reattached.error ?? 'Unable to reattach worktree', 'worktree_error');
+            const run = await ensureRun(space);
+            const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
+            try {
+              const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
+              subtopic.worktreePath = reattached.lease.cwd;
+              subtopic.worktreeRemoved = false;
+            } catch (err) {
+              throw conflict(
+                err instanceof Error ? err.message : 'Unable to reattach worktree',
+                'worktree_error'
+              );
             }
-            subtopic.worktreeRemoved = false;
           }
           subtopic.status = 'active';
           subtopic.updatedAt = now;
@@ -3125,6 +3767,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
               : typeof body.reason === 'string'
                 ? body.reason
                 : '人类要求退回返工，请安排修复后重新验证。';
+        await syncResolveL3DemandGates(space, demandId, ['awaiting_merge'], feedback);
         await sendManagerPrompt(
           space,
           `${buildManagerDemandPrompt(space, demand, manager.chatId, 'rework')}\n返工意见：${feedback}`,
@@ -3175,6 +3818,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       space.updatedAt = now;
       archiveEphemeralForDemand(space, demand);
       saveIndex();
+      await syncResolveL3DemandGates(
+        space,
+        demandId,
+        ['awaiting_merge'],
+        archiveOnly ? 'archive_only' : 'approved'
+      );
       notifyTaskSpaceUiChanged(space);
       return {
         demand: enrichDemand(space, demandId, profiles),
@@ -3220,6 +3869,9 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       profileId: pendingAsk.profileId,
       prompt: `人类回复了你的提问（${pendingAsk.askId}）：${replyRaw.trim()}\n请基于此继续推进。`
     });
+    await syncResolveL3DemandGates(space, demandId, ['worker_ask'], replyRaw.trim(), {
+      askId: pendingAsk.askId
+    });
     notifyTaskSpaceUiChanged(space);
     return {
       demand: enrichDemand(space, demandId, profiles),
@@ -3257,15 +3909,18 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       subtopic.worktreeRemoved ||
       !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
     ) {
-      const reattached = await reattachWorktree(
-        space.projectPath,
-        subtopic.worktreePath,
-        subtopic.branch
-      );
-      if (!reattached.ok) {
-        throw conflict(reattached.error ?? 'Unable to reattach worktree', 'worktree_error');
+      const run = await ensureRun(space);
+      const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
+      try {
+        const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
+        subtopic.worktreePath = reattached.lease.cwd;
+        subtopic.worktreeRemoved = false;
+      } catch (err) {
+        throw conflict(
+          err instanceof Error ? err.message : 'Unable to reattach worktree',
+          'worktree_error'
+        );
       }
-      subtopic.worktreeRemoved = false;
     }
     subtopic.status = 'active';
     subtopic.archivedAt = null;
@@ -3828,21 +4483,23 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           [...target.chatIds].some((chatId) => runtimeStatus.isRunning(chatId));
         if (busy) {
           releaseSkipReason = 'worktree_busy';
-        } else if (fs.existsSync(path.join(worktreePath, '.git'))) {
-          const status = await runGit(worktreePath, ['status', '--porcelain']);
-          if (status.code === 0 && status.stdout.trim().length > 0) {
+        } else {
+          const run = await ensureRun(target.space);
+          const anchor = await ensureSubtopicAnchorLease(target.space, run, subtopic);
+          await releaseOtherActiveLeasesOnWorktree(run, subtopic.worktreePath, anchor.leaseId);
+          const released = await run.worktrees.releaseWorkspace(anchor.leaseId, {
+            removeWorktree: true,
+            force: false
+          });
+          if (released.worktreeFate === 'kept_dirty') {
             releaseSkipReason = 'worktree_dirty';
-          } else {
-            await removeWorktree(target.space.projectPath, worktreePath);
+          } else if (released.worktreeFate === 'removed') {
+            worktreeReleased = true;
             subtopic.worktreeRemoved = true;
             subtopic.updatedAt = now;
-            worktreeReleased = true;
+          } else if (released.worktreeFate === 'kept') {
+            releaseSkipReason = 'worktree_busy';
           }
-        } else {
-          await removeWorktree(target.space.projectPath, worktreePath);
-          subtopic.worktreeRemoved = true;
-          subtopic.updatedAt = now;
-          worktreeReleased = true;
         }
         if (worktreeReleased || releaseSkipReason) {
           target.space.revision += 1;
@@ -3889,17 +4546,21 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     if (target.subtopic && target.space) {
       const subtopic = target.subtopic;
       if (subtopic.worktreeRemoved || !fs.existsSync(path.join(subtopic.worktreePath, '.git'))) {
-        const reattached = await reattachWorktree(
-          target.space.projectPath,
-          subtopic.worktreePath,
-          subtopic.branch
-        );
-        if (reattached.ok) {
+        const run = await ensureRun(target.space);
+        const anchor = await ensureSubtopicAnchorLease(target.space, run, subtopic);
+        try {
+          const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
           rehydrated = reattached.recreated || subtopic.worktreeRemoved;
+          subtopic.worktreePath = reattached.lease.cwd;
           subtopic.worktreeRemoved = false;
           subtopic.status = 'active';
           subtopic.archivedAt = null;
           subtopic.updatedAt = now;
+        } catch (err) {
+          throw conflict(
+            err instanceof Error ? err.message : 'Unable to reattach worktree',
+            'worktree_error'
+          );
         }
       }
       if (target.space.demands[subtopic.demandId]) {
@@ -5389,12 +6050,14 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     }
     const now = new Date().toISOString();
     const title = path.basename(projectPath) || projectPath;
+    const spaceId = `space-${randomUUID()}`;
     const run = await hub.createRun({
       objective: title,
       defaultCwd: projectPath,
-      autoStart: true
+      autoStart: true,
+      defaultWakeQuietWindowMs: wakeupQuietWindowMs,
+      formatSeatWakePrompt: formatSeatWakePromptForSpace(spaceId)
     });
-    const spaceId = `space-${randomUUID()}`;
     const space: StoredTaskSpace = {
       spaceId,
       title,
@@ -5434,6 +6097,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     }
     spaces[spaceId] = space;
     runs.set(spaceId, run);
+    subscribeRunEvents(space, run);
     saveIndex();
     return space;
   };
@@ -6308,10 +6972,14 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           typeof body.objective === 'string' && body.objective.trim().length > 0
             ? body.objective.trim()
             : body.title.trim();
+        const now = new Date().toISOString();
+        const spaceId = `space-${randomUUID()}`;
         const run = await hub.createRun({
           objective,
           defaultCwd: projectPath,
-          autoStart: true
+          autoStart: true,
+          defaultWakeQuietWindowMs: wakeupQuietWindowMs,
+          formatSeatWakePrompt: formatSeatWakePromptForSpace(spaceId)
         });
         try {
           for (const seatInput of initialSeats) {
@@ -6325,8 +6993,6 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           }
           throw err;
         }
-        const now = new Date().toISOString();
-        const spaceId = `space-${randomUUID()}`;
         const space: StoredTaskSpace = {
           spaceId,
           title: body.title.trim(),
@@ -6363,6 +7029,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         spaces[spaceId] = space;
         saveIndex();
         runs.set(spaceId, run);
+        subscribeRunEvents(space, run);
         const snapshot = await buildSnapshot(space, run);
         return reply.code(201).send(snapshot);
       });
@@ -6429,15 +7096,31 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       app.delete('/api/task-spaces/:spaceId', async (request) => {
         const spaceId = requireParam(request.params, 'spaceId');
         const space = getSpaceOrThrow(spaceId);
-        for (const subtopic of Object.values(space.subtopics)) {
-          try {
-            await removeWorktree(space.projectPath, subtopic.worktreePath);
-          } catch {
-            // Best-effort worktree cleanup.
+        const run = runs.get(spaceId) ?? (await ensureRun(space));
+        try {
+          const leases = await run.worktrees.listWorkspaceLeases();
+          for (const lease of leases) {
+            if (lease.isolation !== 'worktree') continue;
+            await run.worktrees
+              .releaseWorkspace(lease.leaseId, { removeWorktree: true, force: true })
+              .catch(() => {});
           }
+        } catch {
+          // Best-effort worktree cleanup.
+        }
+        const unsubscribe = runEventUnsubscribers.get(spaceId);
+        if (unsubscribe) {
+          try {
+            unsubscribe();
+          } catch {
+            // Best-effort unsubscribe.
+          }
+          runEventUnsubscribers.delete(spaceId);
         }
         closeSpaceStreams(spaceId);
         runs.delete(spaceId);
+        typingHolds.delete(spaceId);
+        l3ManagerTurnDepth.delete(spaceId);
         await hub.deleteRun(space.runId);
         delete spaces[spaceId];
         saveIndex();
@@ -6744,17 +7427,56 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         const subtopicId = requireParam(request.params, 'subtopicId');
         const space = getSpaceOrThrow(spaceId);
         const subtopic = getSubtopicOrThrow(space, subtopicId);
-        const diff = await computeSubtopicDiff({
-          projectPath: space.projectPath,
-          baseBranch: subtopic.baseBranch || space.conventions.baseBranch,
-          baseCommit: subtopic.baseCommit,
-          branch: subtopic.branch,
-          worktreePath: subtopic.worktreePath,
-          subtopicId: subtopic.subtopicId,
-          maxBytes: MAX_PATCH_BYTES
-        });
+        const run = await ensureRun(space);
+        const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
+        let patchSummary;
+        try {
+          patchSummary = await run.worktrees.inspectWorkspacePatch(anchor.leaseId, {
+            maxBytes: MAX_PATCH_BYTES,
+            includeCommittedBranchChanges: true
+          });
+        } catch (err) {
+          if (
+            err instanceof OrchestrationWorktreeError ||
+            err instanceof OrchestrationNotFoundError
+          ) {
+            return {
+              diffStat: {
+                leaseId: subtopic.subtopicId,
+                cwd: null,
+                changedFiles: [],
+                totalAdditions: 0,
+                totalDeletions: 0,
+                clean: true
+              },
+              patch: '',
+              diff: '',
+              patchTruncated: false,
+              baseCommit: subtopic.baseCommit,
+              headCommit: null,
+              mergeBase: null,
+              cwd: null,
+              branch: subtopic.branch,
+              subtopicId,
+              demandId: subtopic.demandId
+            };
+          }
+          throw err;
+        }
         return {
-          ...diff,
+          diffStat: {
+            ...patchSummary.diffStat,
+            leaseId: subtopic.subtopicId,
+            cwd: patchSummary.cwd
+          },
+          patch: patchSummary.patch,
+          diff: patchSummary.patch,
+          patchTruncated: patchSummary.patchTruncated,
+          baseCommit: patchSummary.baseCommit,
+          headCommit: patchSummary.headCommit,
+          mergeBase: patchSummary.mergeBase,
+          cwd: patchSummary.cwd,
+          branch: subtopic.branch,
           subtopicId,
           demandId: subtopic.demandId
         };
@@ -6794,23 +7516,113 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           throw badRequest('reason must be a string');
         }
         const chatId = body.chatId.trim();
-        const flushResult = await coalescer.setPresence(
-          chatId,
-          body.active,
-          typeof body.reason === 'string' ? body.reason : null
-        );
+        const reason = typeof body.reason === 'string' ? body.reason : null;
+        const space = findSpaceByManagerChat(chatId);
+        if (body.active === true) {
+          const ttlMs = Math.max(1, presenceTtlMs ?? 15_000);
+          const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+          let presence: { active: boolean; reason: string | null; expiresAt: string | null };
+          let inboxCount = 0;
+          if (!space) {
+            unboundTypingHolds.set(chatId, { active: true, reason, expiresAt });
+            presence = { active: true, reason, expiresAt };
+          } else {
+            const run = await ensureRun(space);
+            await ensureManagerSeatIfPossible(space, run);
+            let updatedSeat: SeatDefinition | null = null;
+            try {
+              updatedSeat = await run.seats.setHold(MANAGER_SEAT_ID, true, {
+                reason: reason ?? 'typing',
+                ttlMs
+              });
+            } catch {
+              updatedSeat = null;
+            }
+            typingHolds.set(space.spaceId, {
+              active: true,
+              reason,
+              expiresAt: updatedSeat?.holdExpiresAt ?? expiresAt
+            });
+            const snapshot = await getManagerInboxSnapshot(chatId);
+            presence = getPresenceForChat(chatId, space);
+            inboxCount = typeof snapshot.count === 'number' ? snapshot.count : 0;
+          }
+          return { ok: true, chatId, active: true, presence, inboxCount };
+        }
+        let presence: { active: boolean; reason: string | null; expiresAt: string | null };
+        let flushResult: Record<string, unknown> | null = null;
+        let inboxCount = 0;
+        if (!space) {
+          unboundTypingHolds.delete(chatId);
+          presence = { active: false, reason: null, expiresAt: null };
+          const managerRunning = runtimeStatus.isRunning(chatId);
+          flushResult = {
+            chatId,
+            delivered: false,
+            held: managerRunning,
+            count: 0,
+            reason: 'presence_released',
+            receipts: []
+          };
+        } else {
+          const run = await ensureRun(space);
+          await ensureManagerSeatIfPossible(space, run);
+          typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
+          unboundTypingHolds.delete(chatId);
+          presence = getPresenceForChat(chatId, space);
+          const raw = await listManagerReceipts(run);
+          if (runtimeStatus.isRunning(chatId)) {
+            await run.seats
+              .setHold(MANAGER_SEAT_ID, true, { reason: 'chat_running' })
+              .catch(() => {});
+            flushResult = {
+              chatId,
+              delivered: false,
+              held: true,
+              count: raw.receipts.length,
+              reason: 'presence_released',
+              receipts: raw.receipts
+            };
+            inboxCount = raw.receipts.length;
+          } else {
+            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
+            if (raw.receipts.length > 0) {
+              for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
+              void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
+              flushResult = {
+                chatId,
+                delivered: true,
+                held: false,
+                count: raw.receipts.length,
+                reason: 'presence_released',
+                receipts: raw.receipts
+              };
+              inboxCount = 0;
+            } else {
+              flushResult = {
+                chatId,
+                delivered: false,
+                held: false,
+                count: 0,
+                reason: 'presence_released',
+                receipts: []
+              };
+            }
+          }
+        }
         return {
           ok: true,
           chatId,
-          active: body.active,
-          presence: coalescer.getPresence(chatId),
-          inboxCount: coalescer.getInboxCount(chatId),
+          active: false,
+          presence,
+          inboxCount,
           ...(flushResult !== null
             ? {
                 flushed: flushResult.delivered,
                 delivered: flushResult.delivered,
                 held: flushResult.held,
                 count: flushResult.count,
+                receipts: flushResult.receipts,
                 result: flushResult
               }
             : {})
@@ -6823,21 +7635,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           throw badRequest('chatId query parameter is required');
         }
         const chatId = query.chatId.trim();
-        const inbox = coalescer.getInbox(chatId);
-        const presence = coalescer.getPresence(chatId);
-        return {
-          chatId,
-          inbox,
-          items: inbox,
-          receipts: inbox,
-          count: inbox.length,
-          pendingCount: inbox.length,
-          pendingCoalesceCount: coalescer.getPendingCount(chatId),
-          held: coalescer.isHeld(chatId),
-          presence,
-          presenceActive: presence.active,
-          managerRunning: runtimeStatus.isRunning(chatId)
-        };
+        return getManagerInboxSnapshot(chatId);
       });
 
       app.post('/api/task-spaces/inbox/flush', async (request) => {
@@ -6846,18 +7644,74 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           throw badRequest('chatId must be a non-empty string');
         }
         const chatId = body.chatId.trim();
-        const result = await coalescer.flush(chatId, 'manual', true);
-        const inbox = coalescer.getInbox(chatId);
+        const space = findSpaceByManagerChat(chatId);
+        let result: Record<string, unknown>;
+        if (!space) {
+          unboundTypingHolds.delete(chatId);
+          const held = runtimeStatus.isRunning(chatId);
+          result = {
+            chatId,
+            delivered: false,
+            held,
+            count: 0,
+            reason: 'manual',
+            receipts: []
+          };
+        } else {
+          const run = await ensureRun(space);
+          await ensureManagerSeatIfPossible(space, run);
+          const raw = await listManagerReceipts(run);
+          if (runtimeStatus.isRunning(chatId)) {
+            result = {
+              chatId,
+              delivered: false,
+              held: true,
+              count: raw.receipts.length,
+              reason: 'manual',
+              receipts: raw.receipts
+            };
+          } else {
+            typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
+            unboundTypingHolds.delete(chatId);
+            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
+            if (raw.receipts.length > 0) {
+              for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
+              void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
+              result = {
+                chatId,
+                delivered: true,
+                held: false,
+                count: raw.receipts.length,
+                reason: 'manual',
+                receipts: raw.receipts,
+                message: buildWakeupText(chatId, raw.receipts)
+              };
+            } else {
+              result = {
+                chatId,
+                delivered: false,
+                held: false,
+                count: 0,
+                reason: 'manual',
+                receipts: []
+              };
+            }
+          }
+        }
+        const snapshot = await getManagerInboxSnapshot(chatId);
+        const inbox = Array.isArray(snapshot.receipts)
+          ? (snapshot.receipts as WakeupReceipt[])
+          : [];
         return {
           chatId,
-          flushed: result.delivered,
-          delivered: result.delivered,
-          held: result.held,
-          count: result.count,
-          message: result.message ?? null,
+          flushed: result.delivered === true,
+          delivered: result.delivered === true,
+          held: result.held === true,
+          count: typeof result.count === 'number' ? result.count : 0,
+          message: typeof result.message === 'string' ? result.message : null,
           inbox,
           inboxCount: inbox.length,
-          presence: coalescer.getPresence(chatId),
+          presence: snapshot.presence,
           result
         };
       });
@@ -7693,13 +8547,30 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
               : `${space.conventions.branchPrefix || 'feat/'}${slugifySubtopic(
                   typeof extras.title === 'string' ? extras.title : taskId
                 )}-${taskId.slice(-6)}`;
-          const targetPath = path.join(worktreesRoot, slugSafePart(space.spaceId), taskId);
-          const created = await createWorktree(space.projectPath, targetPath, branchName, baseBranch);
-          if (!created.ok) {
-            throw conflict(created.error ?? 'Unable to create worktree', 'worktree_error');
+          const run = await ensureRun(space);
+          let lease: WorkspaceLease;
+          try {
+            lease = await run.worktrees.acquireWorkspace({
+              baseDir: space.projectPath,
+              ownerId: `handoff:${taskId}`,
+              isolation: 'worktree',
+              access: 'read-only',
+              branchName,
+              baseBranch,
+              reuseExistingBranch: false,
+              worktreeSlug: `${slugSafePart(space.spaceId)}/${slugSafePart(taskId)}`
+            });
+          } catch (err) {
+            if (err instanceof OrchestrationValidationError) throw badRequest(err.message);
+            if (err instanceof OrchestrationWorktreeError || err instanceof OrchestrationConflictError) {
+              throw conflict(err.message, 'worktree_error');
+            }
+            throw err;
           }
+          const targetPath = lease.cwd;
           branch = branchName;
           worktreePath = targetPath;
+          extras.worktreeLeaseId = lease.leaseId;
           try {
             allowedRoots.registerRoot(targetPath);
           } catch {
@@ -8045,14 +8916,58 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         }
         if (typeof body.active !== 'boolean') throw badRequest('active must be a boolean');
         const chatId = body.chatId.trim();
-        await coalescer.setPresence(
-          chatId,
-          body.active,
-          typeof body.reason === 'string' ? body.reason : null
-        );
+        const reason = typeof body.reason === 'string' ? body.reason : null;
+        const space = findSpaceByManagerChat(chatId);
+        if (body.active === true) {
+          const ttlMs = Math.max(1, presenceTtlMs ?? 15_000);
+          const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+          if (!space) {
+            unboundTypingHolds.set(chatId, { active: true, reason, expiresAt });
+          } else {
+            const run = await ensureRun(space);
+            await ensureManagerSeatIfPossible(space, run);
+            let updatedSeat: SeatDefinition | null = null;
+            try {
+              updatedSeat = await run.seats.setHold(MANAGER_SEAT_ID, true, {
+                reason: reason ?? 'typing',
+                ttlMs
+              });
+            } catch {
+              updatedSeat = null;
+            }
+            typingHolds.set(space.spaceId, {
+              active: true,
+              reason,
+              expiresAt: updatedSeat?.holdExpiresAt ?? expiresAt
+            });
+          }
+        } else if (!space) {
+          unboundTypingHolds.delete(chatId);
+        } else {
+          const run = await ensureRun(space);
+          await ensureManagerSeatIfPossible(space, run);
+          typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
+          unboundTypingHolds.delete(chatId);
+          const raw = await listManagerReceipts(run);
+          if (runtimeStatus.isRunning(chatId)) {
+            await run.seats
+              .setHold(MANAGER_SEAT_ID, true, { reason: 'chat_running' })
+              .catch(() => {});
+          } else {
+            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
+            if (raw.receipts.length > 0) {
+              for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
+              void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
+            }
+          }
+        }
+        const snapshot = await getManagerInboxSnapshot(chatId);
         return {
           ok: true,
-          data: { ok: true, parkedCount: coalescer.getInboxCount(chatId) }
+          data: {
+            ok: true,
+            parkedCount: typeof snapshot.count === 'number' ? snapshot.count : 0
+          }
         };
       });
 
@@ -8070,10 +8985,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
             }
           }
         }
+        const snapshot = await getManagerInboxSnapshot(chatId);
         return {
           ok: true,
           data: {
-            parkedCount: coalescer.getInboxCount(chatId),
+            parkedCount: typeof snapshot.count === 'number' ? snapshot.count : 0,
             runningDispatchesCount
           }
         };
@@ -8085,7 +9001,60 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           throw badRequest('chatId is required');
         }
         const chatId = body.chatId.trim();
-        const result = await coalescer.flush(chatId, 'manual', true);
+        const space = findSpaceByManagerChat(chatId);
+        let result: Record<string, unknown>;
+        if (!space) {
+          unboundTypingHolds.delete(chatId);
+          const held = runtimeStatus.isRunning(chatId);
+          result = {
+            chatId,
+            delivered: false,
+            held,
+            count: 0,
+            reason: 'manual',
+            receipts: []
+          };
+        } else {
+          const run = await ensureRun(space);
+          await ensureManagerSeatIfPossible(space, run);
+          const raw = await listManagerReceipts(run);
+          if (runtimeStatus.isRunning(chatId)) {
+            result = {
+              chatId,
+              delivered: false,
+              held: true,
+              count: raw.receipts.length,
+              reason: 'manual',
+              receipts: raw.receipts
+            };
+          } else {
+            typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
+            unboundTypingHolds.delete(chatId);
+            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
+            if (raw.receipts.length > 0) {
+              for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
+              void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
+              result = {
+                chatId,
+                delivered: true,
+                held: false,
+                count: raw.receipts.length,
+                reason: 'manual',
+                receipts: raw.receipts,
+                message: buildWakeupText(chatId, raw.receipts)
+              };
+            } else {
+              result = {
+                chatId,
+                delivered: false,
+                held: false,
+                count: 0,
+                reason: 'manual',
+                receipts: []
+              };
+            }
+          }
+        }
         publishUiEvent('chats.changed', { chatId });
         return { ok: true, data: result };
       });
@@ -8399,27 +9368,18 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         if (!leaseId) {
           throw conflict('Task has no worktree lease to inspect', 'no_worktree_lease');
         }
-        const lease = await run.worktrees.getWorkspaceLease(leaseId);
-        let diffStat = await run.worktrees.inspectWorkspaceDiff(leaseId);
-        const patchResult = lease?.cwd
-          ? await buildWorktreePatch(lease.cwd, space.projectPath, MAX_PATCH_BYTES)
-          : { patch: '', truncated: false, baseCommit: null, headCommit: null };
-        if (
-          lease?.cwd &&
-          patchResult.baseCommit !== null &&
-          patchResult.headCommit !== null &&
-          patchResult.baseCommit !== patchResult.headCommit
-        ) {
-          diffStat = await enrichDiffWithMergeBase(diffStat, lease.cwd, patchResult.baseCommit);
-        }
+        const patchSummary = await run.worktrees.inspectWorkspacePatch(leaseId, {
+          maxBytes: MAX_PATCH_BYTES,
+          includeCommittedBranchChanges: true
+        });
         return {
-          diffStat,
-          patch: patchResult.patch,
-          patchTruncated: patchResult.truncated,
-          baseCommit: patchResult.baseCommit,
-          headCommit: patchResult.headCommit,
+          diffStat: patchSummary.diffStat,
+          patch: patchSummary.patch,
+          patchTruncated: patchSummary.patchTruncated,
+          baseCommit: patchSummary.baseCommit,
+          headCommit: patchSummary.headCommit,
           leaseId,
-          cwd: lease?.cwd ?? null
+          cwd: patchSummary.cwd
         };
       });
 
@@ -8565,7 +9525,18 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       } catch {
         // Best-effort unsubscribe.
       }
-      coalescer.dispose();
+      for (const unsubscribe of runEventUnsubscribers.values()) {
+        try {
+          unsubscribe();
+        } catch {
+          // Best-effort unsubscribe.
+        }
+      }
+      runEventUnsubscribers.clear();
+      inFlightReceiptMailIds.clear();
+      l3ManagerTurnDepth.clear();
+      typingHolds.clear();
+      unboundTypingHolds.clear();
       for (const spaceId of [...spaceStreams.keys()]) {
         closeSpaceStreams(spaceId);
       }

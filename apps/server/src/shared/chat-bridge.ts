@@ -31,6 +31,15 @@ export interface ChatSendResult {
   readonly outcome?: unknown;
 }
 
+export interface ExternalChatTurnHandle {
+  complete(result: {
+    readonly outcome?: 'completed' | 'aborted' | 'failed' | 'queued';
+    readonly assistantText?: string;
+    readonly errorMessage?: string;
+  }): Promise<void>;
+  fail(error: unknown): Promise<void>;
+}
+
 /**
  * Narrow cross-module bridge implemented by the chats module in the composition
  * root. Task-space, shares and CLI consumers depend only on this port.
@@ -76,5 +85,9 @@ export interface ChatCoordinationPort {
     readonly assistantText: string;
     readonly errorMessage?: string;
   }>;
+  beginExternalTurn?(
+    chatId: string,
+    promptText: string
+  ): Promise<ExternalChatTurnHandle | null>;
   getSummary(chatId: string): Promise<Record<string, unknown> | null>;
 }

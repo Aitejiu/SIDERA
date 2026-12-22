@@ -134,6 +134,7 @@ export interface SubtopicRecord {
   baseBranch: string;
   baseCommit: string | null;
   worktreePath: string;
+  worktreeLeaseId?: string | null;
   status: SubtopicStatus;
   worktreeRemoved: boolean;
   description: string | null;

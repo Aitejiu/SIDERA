@@ -286,11 +286,50 @@ export async function createSideraComposition(
     ]
   });
   const workspace = l2ActorHost.workspace;
-  const actorHost = options.actorHost ?? l2ActorHost;
+  const runtimeStatus = createChatRuntimeStatusRegistry();
+  let chatsModuleRef: ChatsModule | null = null;
+  const fallbackActorHost: ActorPort = options.actorHost ?? l2ActorHost;
+  const trackedActorHost: ActorPort = {
+    interrupt(sessionKey) {
+      return l2ActorHost.interrupt(sessionKey);
+    },
+    disposeSession(sessionKey) {
+      return l2ActorHost.disposeSession(sessionKey);
+    },
+    dispose() {
+      return l2ActorHost.dispose();
+    },
+    async runTurn(request) {
+      const targetChatId =
+        typeof request.sessionId === 'string' && request.sessionId.trim().length > 0
+          ? request.sessionId.trim()
+          : null;
+      if (
+        !targetChatId ||
+        !chatsModuleRef?.coordination.beginExternalTurn ||
+        (request.deliveryMode === 'enqueue_if_busy' && runtimeStatus.isRunning(targetChatId))
+      ) {
+        return fallbackActorHost.runTurn(request);
+      }
+      const handle = await chatsModuleRef.coordination.beginExternalTurn(
+        targetChatId,
+        request.prompt
+      );
+      try {
+        const res = await l2ActorHost.runTurn(request);
+        await handle?.complete(res);
+        return res;
+      } catch (err) {
+        await handle?.fail(err);
+        throw err;
+      }
+    }
+  };
   const hub = createOrchestrationHub({
     dataDir: dirs.orchestration,
     worktreesRoot: dirs.worktrees,
-    actorHost
+    actorHost: trackedActorHost,
+    defaultWakeQuietWindowMs: options.wakeupQuietWindowMs ?? 2000
   });
 
   await migrateLegacyL4ShadowStores({ dataDir, workspace });
@@ -302,7 +341,6 @@ export async function createSideraComposition(
 
   const oarVersionChecker =
     options.oarVersionChecker ?? createOarVersionChecker({ cwd: process.cwd() });
-  const runtimeStatus = createChatRuntimeStatusRegistry();
 
   const defaultRecentChatsPort: RoleRecentChatsPort = {
     async listRecentChats(
@@ -775,6 +813,7 @@ export async function createSideraComposition(
     uiEvents,
     openLocalAppPort
   });
+  chatsModuleRef = chatsModule;
   const taskSpaceModule = createTaskSpaceModule({
     hub,
     profiles: workspace.profiles,

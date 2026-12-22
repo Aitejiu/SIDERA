@@ -61,7 +61,8 @@ import type {
   ChatCreateBridgeInput,
   ChatSendResult,
   ChatTranscriptSnapshot,
-  ChatTranscriptTurn
+  ChatTranscriptTurn,
+  ExternalChatTurnHandle
 } from '../../shared/chat-bridge.js';
 import {
   createChatRuntimeStatusRegistry,
@@ -2383,6 +2384,150 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     }
   };
 
+  const beginExternalTurn: NonNullable<ChatCoordinationPort['beginExternalTurn']> = async (
+    chatId: string,
+    promptText: string
+  ): Promise<ExternalChatTurnHandle | null> => {
+    const session = await ensureSession(chatId);
+    const inputId = randomUUID();
+    const executionId = `exec_${randomUUID()}`;
+    const inputRecord = recordStore.createInput(chatId, {
+      inputId,
+      kind: 'message',
+      text: promptText,
+      status: 'queued'
+    });
+    appendUiRecord(chatId, 'input.submitted', {
+      inputId,
+      kind: 'message',
+      text: promptText,
+      queueOrder: inputRecord.queueOrder
+    });
+    recordStore.updateInput(chatId, inputId, { status: 'running', executionId });
+    appendUiRecord(chatId, 'input.accepted', { inputId, executionId }, { executionId });
+    const metadata = ensureMetadataForState(session.state);
+    const workspaceCwd = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd);
+    const skipTurnGitSnapshot =
+      metadata.roleKind === 'worker' ||
+      metadata.roleKind === 'reviewer' ||
+      metadata.roleKind === 'verifier';
+    const active: ActiveUiExecution = {
+      inputId,
+      executionId,
+      beforeGit: null,
+      assistantText: '',
+      settled: false,
+      toolStarted: new Set<string>(),
+      gitFinalizePromise: null
+    };
+    activeExecutions.set(chatId, active);
+    if (workspaceCwd && !skipTurnGitSnapshot) {
+      try {
+        active.beforeGit = await captureGitBaseline(workspaceCwd);
+      } catch {
+        active.beforeGit = null;
+      }
+    }
+    outerSendDepth.set(chatId, (outerSendDepth.get(chatId) ?? 0) + 1);
+    runtimeStatus.markRunning(chatId, true);
+    const hub = ensureHub(chatId);
+    const startedAt = new Date().toISOString();
+    hub.append({
+      kind: 'chat_status',
+      sessionId: chatId,
+      running: true,
+      status: 'running',
+      timestamp: startedAt
+    });
+    metadataStore.upsert(chatId, { updatedAt: startedAt });
+
+    let settledOnce = false;
+    const settle = async (
+      outcome: 'succeeded' | 'interrupted' | 'failed',
+      result: {
+        readonly assistantText?: string;
+        readonly errorMessage?: string;
+      }
+    ): Promise<void> => {
+      if (settledOnce) return;
+      settledOnce = true;
+      const depth = (outerSendDepth.get(chatId) ?? 1) - 1;
+      if (depth <= 0) outerSendDepth.delete(chatId);
+      else outerSendDepth.set(chatId, depth);
+      const finalText = result.assistantText ?? active.assistantText;
+      const reasonCode =
+        outcome === 'failed'
+          ? 'turn_failed'
+          : outcome === 'interrupted'
+            ? 'interrupted'
+            : undefined;
+      settleActiveUiExecutionSync({
+        session,
+        active,
+        outcome,
+        finalText,
+        ...(reasonCode ? { reasonCode } : {}),
+        ...(result.errorMessage !== undefined ? { errorMessage: result.errorMessage } : {})
+      });
+      await waitPendingGitFinalizers(chatId);
+      await flushSessionMeta();
+      if ((outerSendDepth.get(chatId) ?? 0) === 0 && !activeExecutions.has(chatId)) {
+        runtimeStatus.markRunning(chatId, false);
+      }
+      const settledAt = new Date().toISOString();
+      if (outcome === 'failed') {
+        hub.append({
+          kind: 'turn_failed',
+          sessionId: chatId,
+          error: result.errorMessage ?? 'Turn failed',
+          timestamp: settledAt
+        });
+      } else {
+        hub.append({
+          kind: 'turn_settled',
+          sessionId: chatId,
+          result: {
+            outcome: outcome === 'succeeded' ? 'completed' : 'aborted',
+            assistantText: finalText,
+            ...(result.errorMessage !== undefined ? { errorMessage: result.errorMessage } : {})
+          },
+          timestamp: settledAt
+        });
+      }
+      if (!runtimeStatus.isRunning(chatId)) {
+        hub.append({
+          kind: 'chat_status',
+          sessionId: chatId,
+          running: false,
+          status: 'idle',
+          timestamp: new Date().toISOString()
+        });
+      }
+      maybeStartNextQueuedUiInput(session);
+    };
+
+    return {
+      complete: async (result) => {
+        const rawOutcome = result.outcome ?? 'completed';
+        const outcome =
+          rawOutcome === 'failed'
+            ? 'failed'
+            : rawOutcome === 'aborted'
+              ? 'interrupted'
+              : 'succeeded';
+        await settle(outcome, {
+          ...(result.assistantText !== undefined ? { assistantText: result.assistantText } : {}),
+          ...(result.errorMessage !== undefined ? { errorMessage: result.errorMessage } : {})
+        });
+      },
+      fail: async (error) => {
+        await settle('failed', {
+          errorMessage: error instanceof Error ? error.message : String(error)
+        });
+      }
+    };
+  };
+
   const waitForRuntimeIdle = async (
     sessionId: string,
     timeoutMs: number
@@ -2522,6 +2667,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     readTranscript,
     sendMessage,
     runTrackedTurn,
+    beginExternalTurn,
     getSummary: summaryForChat
   };
 
