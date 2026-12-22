@@ -1,11 +1,14 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isAlias, parseDocument, visit } from 'yaml';
 import {
   AgentNotFoundError,
+  AgentRevisionConflictError,
   AgentValidationError,
+  type AssetListOptions,
+  type AssetMutationOptions,
   type DiscoverHostSkillsOptions,
   type DiscoveredHostSkill,
   type SkillEntryRecord,
@@ -282,6 +285,38 @@ interface ExternalSkillIndexEntry {
   readonly registeredAt: string;
 }
 
+interface SkillMetaEntry {
+  readonly archived?: boolean;
+  readonly revision: number;
+  readonly registeredAt: string;
+  readonly updatedAt: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+interface SkillIndexData {
+  readonly entries: Record<string, ExternalSkillIndexEntry>;
+  readonly meta: Record<string, SkillMetaEntry>;
+}
+
+function checkRevision(
+  entity: string,
+  id: string,
+  existingRevision: number | undefined,
+  options?: AssetMutationOptions
+): number {
+  const currentRevision = existingRevision ?? 1;
+  if (options?.expectedRevision !== undefined && options.expectedRevision !== currentRevision) {
+    throw new AgentRevisionConflictError(entity, id, options.expectedRevision, currentRevision);
+  }
+  return currentRevision;
+}
+
+function cloneMetadata(
+  metadata: Readonly<Record<string, unknown>> | undefined
+): Readonly<Record<string, unknown>> | undefined {
+  return metadata !== undefined ? { ...metadata } : undefined;
+}
+
 export function createSkillRegistry(dataDir: string): SkillRegistry {
   if (!dataDir || dataDir.includes('\0')) {
     throw new AgentValidationError('Skill registry dataDir must be a non-empty path without NUL bytes');
@@ -290,27 +325,50 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
   const skillsRoot = path.join(rootDir, 'skills');
   const indexFile = path.join(rootDir, 'skills-index.json');
 
-  const loadExternalIndex = (): Record<string, ExternalSkillIndexEntry> => {
+  const loadIndex = (): SkillIndexData => {
     let raw: string;
     try {
       raw = fs.readFileSync(indexFile, 'utf8');
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { entries: {}, meta: {} };
+      }
       throw err;
     }
     try {
-      const parsed = JSON.parse(raw) as { entries?: Record<string, ExternalSkillIndexEntry> };
-      return parsed.entries && typeof parsed.entries === 'object' ? { ...parsed.entries } : {};
+      const parsed = JSON.parse(raw) as {
+        entries?: Record<string, ExternalSkillIndexEntry>;
+        meta?: Record<string, SkillMetaEntry>;
+      };
+      const entries =
+        parsed.entries && typeof parsed.entries === 'object' ? { ...parsed.entries } : {};
+      const meta: Record<string, SkillMetaEntry> = {};
+      if (parsed.meta && typeof parsed.meta === 'object' && !Array.isArray(parsed.meta)) {
+        for (const [slug, entry] of Object.entries(parsed.meta)) {
+          if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            meta[slug] = { ...entry };
+          }
+        }
+      }
+      return { entries, meta };
     } catch (err) {
       throw new AgentValidationError('Failed to parse skills-index.json', { cause: err });
     }
   };
 
-  const saveExternalIndex = (entries: Record<string, ExternalSkillIndexEntry>): void => {
-    atomicWrite0600(indexFile, `${JSON.stringify({ version: 1, entries }, null, 2)}\n`);
+  const saveIndex = (index: SkillIndexData): void => {
+    const payload = {
+      version: 1,
+      entries: index.entries,
+      ...(Object.keys(index.meta).length > 0 ? { meta: index.meta } : {})
+    };
+    atomicWrite0600(indexFile, `${JSON.stringify(payload, null, 2)}\n`);
   };
 
-  const readManagedSkill = (slug: string): SkillEntryRecord | null => {
+  const readManagedSkill = (
+    slug: string,
+    metaMap?: Record<string, SkillMetaEntry>
+  ): SkillEntryRecord | null => {
     const normalized = normalizeSkillSlug(slug);
     const dir = path.join(skillsRoot, normalized);
     let stat: fs.Stats;
@@ -327,21 +385,64 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
     } catch {
       return null;
     }
+    const stored = (metaMap ?? loadIndex().meta)[normalized];
+    const fallbackTime = stat.mtime.toISOString();
     return {
       slug: normalized,
       name: meta.name,
       description: meta.description,
       sourceDir: dir,
-      source: 'managed'
+      source: 'managed',
+      archived: stored?.archived === true,
+      revision: stored?.revision ?? 1,
+      registeredAt: stored?.registeredAt ?? fallbackTime,
+      updatedAt: stored?.updatedAt ?? stored?.registeredAt ?? fallbackTime,
+      ...(stored?.metadata !== undefined ? { metadata: { ...stored.metadata } } : {})
     };
   };
 
+  const buildExternalRecord = (
+    entry: ExternalSkillIndexEntry,
+    meta: SkillMetaEntry | undefined
+  ): SkillEntryRecord => ({
+    ...entry,
+    source: 'external',
+    archived: meta?.archived === true,
+    revision: meta?.revision ?? 1,
+    registeredAt: meta?.registeredAt ?? entry.registeredAt,
+    updatedAt: meta?.updatedAt ?? meta?.registeredAt ?? entry.registeredAt,
+    ...(meta?.metadata !== undefined ? { metadata: { ...meta.metadata } } : {})
+  });
+
+  const nextSkillMeta = (
+    existing: SkillMetaEntry | undefined,
+    now: string
+  ): { revision: number; registeredAt: string; updatedAt: string } => ({
+    revision: existing ? existing.revision + 1 : 1,
+    registeredAt: existing?.registeredAt ?? now,
+    updatedAt: now
+  });
+
   const registry: SkillRegistry = {
-    upsertSkill(input: UpsertSkillInput): SkillEntryRecord {
+    upsertSkill(input: UpsertSkillInput, options?: AssetMutationOptions): SkillEntryRecord {
       const files = collectFilesInput(input.files);
       const skillMdContent = files.get('SKILL.md')!.toString('utf8');
       const meta = parseSkillFrontmatter(skillMdContent);
       const slug = normalizeSkillSlug(input.slug ?? meta.name);
+      const index = loadIndex();
+      const existingManaged = readManagedSkill(slug, index.meta);
+      const existingExternal = index.entries[slug]
+        ? buildExternalRecord(index.entries[slug]!, index.meta[slug])
+        : null;
+      const existing = existingManaged ?? existingExternal;
+      const existingRevision = existing ? (existing.revision ?? 1) : undefined;
+      const currentRevision = checkRevision('skill', slug, existingRevision, options);
+      const now = new Date().toISOString();
+      const next = nextSkillMeta(index.meta[slug], now);
+      const archived = input.archived ?? existing?.archived ?? false;
+      const metadata =
+        input.metadata !== undefined ? cloneMetadata(input.metadata) : existing?.metadata;
+
       fs.mkdirSync(skillsRoot, { recursive: true, mode: 0o700 });
       const tempDir = path.join(
         skillsRoot,
@@ -360,28 +461,42 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
           fs.writeFileSync(dest, content, { mode: 0o644 });
         }
         const targetDir = path.join(skillsRoot, slug);
-        let existing: fs.Stats | null = null;
+        let existingDir: fs.Stats | null = null;
         try {
-          existing = fs.lstatSync(targetDir);
+          existingDir = fs.lstatSync(targetDir);
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
-        if (existing) {
-          if (existing.isSymbolicLink()) {
+        if (existingDir) {
+          if (existingDir.isSymbolicLink()) {
             fs.unlinkSync(targetDir);
-          } else if (existing.isDirectory()) {
+          } else if (existingDir.isDirectory()) {
             fs.rmSync(targetDir, { recursive: true, force: true });
           } else {
             fs.unlinkSync(targetDir);
           }
         }
         fs.renameSync(tempDir, targetDir);
+        const nextMeta: SkillMetaEntry = {
+          revision: existing ? currentRevision + 1 : next.revision,
+          registeredAt: next.registeredAt,
+          updatedAt: next.updatedAt,
+          archived,
+          ...(metadata !== undefined ? { metadata } : {})
+        };
+        index.meta[slug] = nextMeta;
+        saveIndex(index);
         return {
           slug,
           name: meta.name,
           description: meta.description,
           sourceDir: targetDir,
-          source: 'managed'
+          source: 'managed',
+          archived: nextMeta.archived === true,
+          revision: nextMeta.revision,
+          registeredAt: nextMeta.registeredAt,
+          updatedAt: nextMeta.updatedAt,
+          ...(nextMeta.metadata !== undefined ? { metadata: { ...nextMeta.metadata } } : {})
         };
       } catch (err) {
         try {
@@ -393,7 +508,11 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
       }
     },
 
-    registerSkillDirectory(sourceDir: string, slug?: string): SkillEntryRecord {
+    registerSkillDirectory(
+      sourceDir: string,
+      slug?: string,
+      options?: { readonly metadata?: Readonly<Record<string, unknown>> }
+    ): SkillEntryRecord {
       if (!sourceDir || sourceDir.includes('\0')) {
         throw new AgentValidationError('Skill sourceDir must be a non-empty path');
       }
@@ -411,25 +530,42 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
       }
       const meta = readSkillMdFromDir(resolved);
       const normalizedSlug = normalizeSkillSlug(slug ?? meta.name);
-      if (readManagedSkill(normalizedSlug)) {
+      const index = loadIndex();
+      if (readManagedSkill(normalizedSlug, index.meta)) {
         throw new AgentValidationError(
           `Skill slug "${normalizedSlug}" already exists in managed skills`
         );
       }
-      const index = loadExternalIndex();
+      const existingEntry = index.entries[normalizedSlug];
+      const existingMeta = index.meta[normalizedSlug];
+      const now = new Date().toISOString();
+      const next = nextSkillMeta(existingMeta, now);
+      const metadata =
+        options?.metadata !== undefined
+          ? cloneMetadata(options.metadata)
+          : cloneMetadata(existingMeta?.metadata);
       const record: ExternalSkillIndexEntry = {
         slug: normalizedSlug,
         name: meta.name,
         description: meta.description,
         sourceDir: resolved,
-        registeredAt: new Date().toISOString()
+        registeredAt: next.registeredAt
       };
-      index[normalizedSlug] = record;
-      saveExternalIndex(index);
-      return { ...record, source: 'external' };
+      index.entries[normalizedSlug] = record;
+      const nextMeta: SkillMetaEntry = {
+        revision: existingEntry || existingMeta ? next.revision : 1,
+        registeredAt: next.registeredAt,
+        updatedAt: next.updatedAt,
+        archived: existingMeta?.archived === true,
+        ...(metadata !== undefined ? { metadata } : {})
+      };
+      index.meta[normalizedSlug] = nextMeta;
+      saveIndex(index);
+      return buildExternalRecord(record, nextMeta);
     },
 
-    listSkills(): readonly SkillEntryRecord[] {
+    listSkills(options?: AssetListOptions): readonly SkillEntryRecord[] {
+      const index = loadIndex();
       const records = new Map<string, SkillEntryRecord>();
       let entries: fs.Dirent[] = [];
       try {
@@ -439,23 +575,28 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
       }
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-        const record = readManagedSkill(entry.name);
+        const record = readManagedSkill(entry.name, index.meta);
         if (record) records.set(record.slug, record);
       }
-      for (const [slug, entry] of Object.entries(loadExternalIndex())) {
+      for (const [slug, entry] of Object.entries(index.entries)) {
         if (!records.has(slug)) {
-          records.set(slug, { ...entry, source: 'external' });
+          records.set(slug, buildExternalRecord(entry, index.meta[slug]));
         }
       }
-      return [...records.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+      const all = [...records.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+      if (options?.includeArchived === false) {
+        return all.filter((record) => record.archived !== true);
+      }
+      return all;
     },
 
     getSkill(slug: string): SkillEntryRecord | null {
       const normalized = normalizeSkillSlug(slug);
-      const managed = readManagedSkill(normalized);
+      const index = loadIndex();
+      const managed = readManagedSkill(normalized, index.meta);
       if (managed) return managed;
-      const external = loadExternalIndex()[normalized];
-      return external ? { ...external, source: 'external' } : null;
+      const external = index.entries[normalized];
+      return external ? buildExternalRecord(external, index.meta[normalized]) : null;
     },
 
     removeSkill(slug: string): boolean {
@@ -474,13 +615,119 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
       }
-      const index = loadExternalIndex();
-      if (Object.hasOwn(index, normalized)) {
-        delete index[normalized];
-        saveExternalIndex(index);
+      const index = loadIndex();
+      let indexChanged = false;
+      if (Object.hasOwn(index.entries, normalized)) {
+        delete index.entries[normalized];
+        indexChanged = true;
         removed = true;
       }
+      if (Object.hasOwn(index.meta, normalized)) {
+        delete index.meta[normalized];
+        indexChanged = true;
+        removed = true;
+      }
+      if (indexChanged) {
+        saveIndex(index);
+      }
       return removed;
+    },
+
+    setArchived(
+      slug: string,
+      archived: boolean,
+      options?: AssetMutationOptions
+    ): SkillEntryRecord {
+      const normalized = normalizeSkillSlug(slug);
+      const index = loadIndex();
+      const existingManaged = readManagedSkill(normalized, index.meta);
+      const existingExternal = index.entries[normalized]
+        ? buildExternalRecord(index.entries[normalized]!, index.meta[normalized])
+        : null;
+      const existing = existingManaged ?? existingExternal;
+      if (!existing) throw new AgentNotFoundError('skill', normalized);
+      const currentRevision = checkRevision('skill', normalized, existing.revision ?? 1, options);
+      const now = new Date().toISOString();
+      const nextMeta: SkillMetaEntry = {
+        revision: currentRevision + 1,
+        registeredAt: existing.registeredAt ?? now,
+        updatedAt: now,
+        archived,
+        ...(existing.metadata !== undefined ? { metadata: { ...existing.metadata } } : {})
+      };
+      index.meta[normalized] = nextMeta;
+      saveIndex(index);
+      return {
+        ...existing,
+        archived,
+        revision: nextMeta.revision,
+        registeredAt: nextMeta.registeredAt,
+        updatedAt: nextMeta.updatedAt
+      };
+    },
+
+    updateSkillMetadata(
+      slug: string,
+      patch: { readonly archived?: boolean; readonly metadata?: Readonly<Record<string, unknown>> },
+      options?: AssetMutationOptions
+    ): SkillEntryRecord {
+      const normalized = normalizeSkillSlug(slug);
+      const index = loadIndex();
+      const existingManaged = readManagedSkill(normalized, index.meta);
+      const existingExternal = index.entries[normalized]
+        ? buildExternalRecord(index.entries[normalized]!, index.meta[normalized])
+        : null;
+      const existing = existingManaged ?? existingExternal;
+      if (!existing) throw new AgentNotFoundError('skill', normalized);
+      const currentRevision = checkRevision('skill', normalized, existing.revision ?? 1, options);
+      const now = new Date().toISOString();
+      const archived = patch.archived !== undefined ? patch.archived : existing.archived === true;
+      const metadata =
+        patch.metadata !== undefined ? cloneMetadata(patch.metadata) : cloneMetadata(existing.metadata);
+      const nextMeta: SkillMetaEntry = {
+        revision: currentRevision + 1,
+        registeredAt: existing.registeredAt ?? now,
+        updatedAt: now,
+        archived,
+        ...(metadata !== undefined ? { metadata } : {})
+      };
+      index.meta[normalized] = nextMeta;
+      saveIndex(index);
+      return {
+        slug: existing.slug,
+        name: existing.name,
+        description: existing.description,
+        sourceDir: existing.sourceDir,
+        source: existing.source,
+        registeredAt: nextMeta.registeredAt,
+        archived,
+        revision: nextMeta.revision,
+        updatedAt: nextMeta.updatedAt,
+        ...(metadata !== undefined ? { metadata: { ...metadata } } : {})
+      };
+    },
+
+    readSkillFiles(slug: string): Readonly<Record<string, Uint8Array>> {
+      const normalized = normalizeSkillSlug(slug);
+      const record = registry.getSkill(normalized);
+      if (!record) throw new AgentNotFoundError('skill', normalized);
+      const files = new Map<string, Buffer>();
+      collectDirectoryFiles(record.sourceDir, record.sourceDir, files);
+      const out: Record<string, Uint8Array> = {};
+      for (const key of [...files.keys()].sort()) {
+        out[key] = new Uint8Array(files.get(key)!);
+      }
+      return out;
+    },
+
+    computePackageHash(slug: string): string {
+      const files = registry.readSkillFiles(slug);
+      const root = createHash('sha256');
+      for (const relPath of Object.keys(files).sort()) {
+        const fileHex = createHash('sha256').update(files[relPath]!).digest('hex');
+        root.update(`${relPath}\0${fileHex}\n`);
+      }
+      return `sha256:${root.digest('hex')}`;
     },
 
     resolveMountEntries(

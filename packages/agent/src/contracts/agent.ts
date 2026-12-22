@@ -7,6 +7,7 @@ import type { AgentPlugin } from './plugin.js';
 import type {
   RuntimeCompactionCheckpoint,
   RuntimeId,
+  RuntimePermissionMode,
   RuntimePort,
   RuntimePromptImage,
   RuntimeSessionControlOutcome,
@@ -54,6 +55,17 @@ export type AgentSessionEvent =
       readonly seq: number;
       readonly kind: 'queue_updated';
       readonly queuedInputs: readonly QueuedAgentInput[];
+      readonly queuePaused?: boolean;
+    }
+  | {
+      readonly seq: number;
+      readonly kind: 'session_updated';
+      readonly state: SessionState;
+    }
+  | {
+      readonly seq: number;
+      readonly kind: 'user_question_resolved';
+      readonly requestId: string;
     }
   | {
       readonly seq: number;
@@ -82,13 +94,57 @@ export interface AgentSendOptions {
   readonly attachments?: readonly AgentAttachment[];
 }
 
+export interface SessionMetadataPatch {
+  readonly title?: string;
+  readonly archived?: boolean;
+  readonly pinnedAt?: string | null;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface SessionSettingsPatch {
+  readonly model?: string | null;
+  readonly providerId?: string | null;
+  readonly effort?: string | null;
+  readonly permissionMode?: RuntimePermissionMode | null;
+}
+
+export interface SessionMutationOptions {
+  readonly expectedRevision?: number;
+  readonly mergeMetadata?: boolean;
+}
+
+export interface QueuedAgentInputPatch {
+  readonly text?: string;
+  readonly attachments?: readonly AgentAttachment[];
+  readonly images?: readonly RuntimePromptImage[];
+}
+
+export interface AgentUserQuestionItem {
+  readonly id?: string;
+  readonly question: string;
+  readonly options?: readonly string[];
+  readonly multiSelect?: boolean;
+}
+
+export interface PendingUserQuestion {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly questions: readonly AgentUserQuestionItem[];
+  readonly source: 'native' | 'mcp';
+  readonly createdAt: string;
+}
+
+export type UserQuestionAnswers = Readonly<Record<string, string | readonly string[]>>;
+
 export interface TurnExecutionResult {
   readonly turnNumber: number;
   readonly turnId: string;
   readonly runtimeId: RuntimeId;
+  readonly providerId?: string | null;
   readonly model: string | null;
   readonly userText: string;
   readonly assistantText: string;
+  readonly reasoningText?: string;
   readonly toolSummaries: readonly LedgerToolSummary[];
   readonly fileChanges?: readonly LedgerFileChange[];
   readonly usage?: RuntimeUsageSummary;
@@ -129,8 +185,12 @@ export interface AgentOpenSessionOptions {
   readonly cwd?: string;
   readonly runtimeId?: RuntimeId;
   readonly profileId?: string;
+  readonly providerId?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly title?: string;
+  readonly permissionMode?: RuntimePermissionMode | null;
+  readonly metadata?: Readonly<Record<string, unknown>>;
   readonly name?: string;
 }
 
@@ -149,6 +209,25 @@ export interface AgentSession {
     options?: { readonly model?: string; readonly effort?: string }
   ): Promise<void>;
   setProfile(profileId: string): Promise<void>;
+  updateMetadata(
+    patch: SessionMetadataPatch,
+    options?: SessionMutationOptions
+  ): Promise<SessionState>;
+  updateSettings(
+    patch: SessionSettingsPatch,
+    options?: { readonly expectedRevision?: number }
+  ): Promise<SessionState>;
+  setCwd(
+    newCwd: string,
+    options?: { readonly expectedRevision?: number }
+  ): Promise<SessionState>;
+  setQueuePaused(paused: boolean): Promise<SessionState>;
+  updateQueuedInput(
+    queueId: string,
+    patch: QueuedAgentInputPatch
+  ): Promise<QueuedAgentInput | null>;
+  listPendingQuestions(): readonly PendingUserQuestion[];
+  replyUserQuestion(requestId: string, answers: UserQuestionAnswers): Promise<boolean>;
   compact(options?: {
     readonly customPrompt?: string;
     readonly timeoutMs?: number;

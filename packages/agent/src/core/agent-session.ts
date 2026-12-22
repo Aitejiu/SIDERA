@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   AgentError,
   AgentNotFoundError,
+  AgentRevisionConflictError,
   AgentValidationError,
   type AgentAttachment,
   type AgentCompactionResult,
@@ -16,6 +17,7 @@ import {
   type AgentSessionEvent,
   type AgentSideQuestionOptions,
   type AgentSideQuestionResult,
+  type AgentUserQuestionItem,
   type BeforeMountPluginContext,
   type HandoffAppliedDetails,
   type LedgerCompactionCheckpointEntry,
@@ -26,8 +28,10 @@ import {
   type LedgerToolSummary,
   type LedgerTurnCompletedEntry,
   type McpRegistry,
+  type PendingUserQuestion,
   type PromptEnvelope,
   type QueuedAgentInput,
+  type QueuedAgentInputPatch,
   type RuntimeCompactionCheckpoint,
   type RuntimeCompactionMountConfig,
   type RuntimeInstructionMountInput,
@@ -45,10 +49,14 @@ import {
   type RuntimeStaticCapabilities,
   type RuntimeTokenTotals,
   type SecretStorePort,
+  type SessionMetadataPatch,
+  type SessionMutationOptions,
+  type SessionSettingsPatch,
   type SessionState,
   type SessionStorePort,
   type SkillRegistry,
-  type TurnExecutionResult
+  type TurnExecutionResult,
+  type UserQuestionAnswers
 } from '../contracts/index.js';
 import {
   createToolPreview,
@@ -69,6 +77,38 @@ function toRuntimeInputId(id: string | undefined): string {
   return id !== undefined && UUID_RE.test(id) ? id : randomUUID();
 }
 
+function normalizeUserQuestionItems(raw: unknown): AgentUserQuestionItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: AgentUserQuestionItem[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.question !== 'string' || record.question.trim().length === 0) continue;
+    let options: string[] | undefined;
+    if (Array.isArray(record.options)) {
+      const collected: string[] = [];
+      for (const option of record.options) {
+        if (typeof option === 'string' && option.length > 0) {
+          collected.push(option);
+        } else if (typeof option === 'object' && option !== null && !Array.isArray(option)) {
+          const label = (option as Record<string, unknown>).label;
+          if (typeof label === 'string' && label.length > 0) {
+            collected.push(label);
+          }
+        }
+      }
+      if (collected.length > 0) options = collected;
+    }
+    items.push({
+      ...(typeof record.id === 'string' && record.id.length > 0 ? { id: record.id } : {}),
+      question: record.question,
+      ...(options !== undefined ? { options } : {}),
+      ...(typeof record.multiSelect === 'boolean' ? { multiSelect: record.multiSelect } : {})
+    });
+  }
+  return items;
+}
+
 interface ToolCallAccumulator {
   readonly callId: string;
   toolName: string;
@@ -86,6 +126,7 @@ interface ActiveTurnState {
   readonly images: readonly RuntimePromptImage[];
   readonly attachments?: readonly AgentAttachment[];
   assistantText: string;
+  reasoningText: string;
   readonly toolCalls: Map<string, ToolCallAccumulator>;
   readonly toolOrder: string[];
   readonly fileChanges: LedgerFileChange[];
@@ -152,10 +193,19 @@ class AgentSessionImpl implements AgentSession {
   private eventSeq = 0;
   private readonly retainedEvents: AgentSessionEvent[] = [];
   private readonly subscribers = new Set<(event: AgentSessionEvent) => void>();
+  private readonly pendingQuestions = new Map<
+    string,
+    {
+      readonly snapshot: PendingUserQuestion;
+      readonly resolveMcp?: (answers: UserQuestionAnswers) => void;
+      readonly rejectMcp?: (err: Error) => void;
+    }
+  >();
 
   constructor(deps: AgentSessionDeps) {
     this.id = deps.sessionId;
     this.stateValue = deps.initialState;
+    this.queuePaused = deps.initialState.queuePaused === true;
     this.dataDir = deps.dataDir;
     this.runtime = deps.runtime;
     this.sessionStore = deps.sessionStore;
@@ -227,9 +277,34 @@ class AgentSessionImpl implements AgentSession {
     await this.persistState({
       ...this.stateValue,
       queuedInputs,
+      queuePaused: this.queuePaused,
       updatedAt: new Date().toISOString()
     });
-    this.emitAgentEvent({ kind: 'queue_updated', queuedInputs });
+    this.emitAgentEvent({
+      kind: 'queue_updated',
+      queuedInputs,
+      queuePaused: this.queuePaused
+    });
+  }
+
+  private checkSessionRevision(expectedRevision?: number): number {
+    const currentRev = this.stateValue.revision ?? 1;
+    if (expectedRevision !== undefined && expectedRevision !== currentRev) {
+      throw new AgentRevisionConflictError('session', this.id, expectedRevision, currentRev);
+    }
+    return currentRev;
+  }
+
+  private emitSessionUpdated(): void {
+    this.emitAgentEvent({ kind: 'session_updated', state: this.snapshotState() });
+  }
+
+  private clearNativePendingQuestions(): void {
+    for (const [requestId, entry] of [...this.pendingQuestions.entries()]) {
+      if (entry.snapshot.source === 'native') {
+        this.pendingQuestions.delete(requestId);
+      }
+    }
   }
 
   private resolveProfile(): AgentProfile {
@@ -291,12 +366,13 @@ class AgentSessionImpl implements AgentSession {
     const appendSystemPrompts: string[] = [];
     const pluginMcpServers: RuntimeMcpServerConfig[] = [];
     const pluginSkills: RuntimeSkillMountEntry[] = [];
+    const effectiveMode = this.stateValue.permissionMode ?? profile.permissions?.mode;
     const permissions: {
       mode?: RuntimePermissionMode;
       readonly disallowedTools: string[];
       readonly writablePaths: string[];
     } = {
-      ...(profile.permissions?.mode ? { mode: profile.permissions.mode } : {}),
+      ...(effectiveMode ? { mode: effectiveMode } : {}),
       disallowedTools: [...(profile.permissions?.disallowedTools ?? [])],
       writablePaths: [...(profile.permissions?.writablePaths ?? [])]
     };
@@ -336,6 +412,35 @@ class AgentSessionImpl implements AgentSession {
       setCompaction(value: RuntimeCompactionMountConfig) {
         compaction = { ...value };
         pluginContext.compaction = compaction;
+      },
+      waitForUserQuestion: ({
+        requestId,
+        questions
+      }: {
+        readonly requestId: string;
+        readonly questions: readonly AgentUserQuestionItem[];
+      }): Promise<UserQuestionAnswers> => {
+        this.assertAlive();
+        const snapshot: PendingUserQuestion = {
+          requestId,
+          sessionId: this.id,
+          questions: [...questions],
+          source: 'mcp',
+          createdAt: new Date().toISOString()
+        };
+        return new Promise<UserQuestionAnswers>((resolve, reject) => {
+          this.pendingQuestions.set(requestId, {
+            snapshot,
+            resolveMcp: resolve,
+            rejectMcp: reject
+          });
+          this.emitAgentEvent({
+            kind: 'user_question',
+            requestId,
+            questions: snapshot.questions,
+            agentPath: []
+          });
+        });
       }
     };
 
@@ -411,6 +516,12 @@ class AgentSessionImpl implements AgentSession {
         (path.resolve(cursor.cwd) === path.resolve(cwd) || supportsCrossCwdResume);
 
       const profileRoot = path.join(this.dataDir, 'sessions', this.id, 'runtime-profiles');
+      const refusedOptions = (
+        runtimeCapabilities as
+          | { readonly refusedSessionOptions?: Readonly<Record<string, unknown>> }
+          | undefined
+      )?.refusedSessionOptions;
+      const supportsNativeUserQuestions = refusedOptions?.userQuestions === undefined;
       const mountOptions: RuntimeOpenSessionOptions = {
         runtimeId,
         cwd,
@@ -421,11 +532,32 @@ class AgentSessionImpl implements AgentSession {
         ...(Object.keys(instructions).length > 0 ? { instructions } : {}),
         ...(skillEntries.length > 0 ? { skills: { entries: skillEntries } } : {}),
         ...(mcpServers.length > 0 ? { mcp: { servers: mcpServers } } : {}),
-        ...(Object.keys(permissionInput).length > 0 ? { permissions: permissionInput } : {})
+        ...(Object.keys(permissionInput).length > 0 ? { permissions: permissionInput } : {}),
+        ...(supportsNativeUserQuestions ? { userQuestions: 'host' as const } : {})
+      };
+
+      const isUnsupportedUserQuestionsError = (err: unknown): boolean =>
+        err instanceof Error &&
+        (err.name === 'RuntimeUnsupportedOptionError' ||
+          (err as { code?: unknown }).code === 'unsupported_option') &&
+        (err as { option?: unknown }).option === 'userQuestions';
+
+      const openWithUserQuestionFallback = async (
+        options: RuntimeOpenSessionOptions
+      ): Promise<RuntimeSessionPort> => {
+        try {
+          return await this.runtime.openSession(options);
+        } catch (err) {
+          if (isUnsupportedUserQuestionsError(err) && options.userQuestions !== undefined) {
+            const { userQuestions: _userQuestions, ...withoutUserQuestions } = options;
+            return this.runtime.openSession(withoutUserQuestions);
+          }
+          throw err;
+        }
       };
 
       try {
-        runtimeSession = await this.runtime.openSession(mountOptions);
+        runtimeSession = await openWithUserQuestionFallback(mountOptions);
       } catch (err) {
         if (mountOptions.resume === undefined) throw err;
         const { [runtimeId]: _staleCursor, ...remainingCursors } = this.stateValue.nativeCursors;
@@ -435,7 +567,7 @@ class AgentSessionImpl implements AgentSession {
           updatedAt: new Date().toISOString()
         });
         const { resume: _staleResume, ...retryOptions } = mountOptions;
-        runtimeSession = await this.runtime.openSession(retryOptions);
+        runtimeSession = await openWithUserQuestionFallback(retryOptions);
       }
     } catch (err) {
       await this.disposeActivePlugins();
@@ -450,12 +582,28 @@ class AgentSessionImpl implements AgentSession {
   }
 
   private handleRuntimeEvent(event: RuntimeSessionEvent): void {
+    if (event.kind === 'user_question') {
+      this.pendingQuestions.set(event.requestId, {
+        snapshot: {
+          requestId: event.requestId,
+          sessionId: this.id,
+          questions: normalizeUserQuestionItems(event.questions),
+          source: 'native',
+          createdAt: new Date().toISOString()
+        }
+      });
+    }
     const activeTurn = this.activeTurn;
     if (activeTurn) {
       switch (event.kind) {
         case 'text_delta':
           if (event.agentPath.length === 0) {
             activeTurn.assistantText += event.text;
+          }
+          break;
+        case 'reasoning_delta':
+          if (event.agentPath.length === 0) {
+            activeTurn.reasoningText += event.text;
           }
           break;
         case 'tool_call': {
@@ -572,6 +720,7 @@ class AgentSessionImpl implements AgentSession {
       images,
       ...(attachments && attachments.length > 0 ? { attachments: [...attachments] } : {}),
       assistantText: '',
+      reasoningText: '',
       toolCalls: new Map(),
       toolOrder: [],
       fileChanges: [],
@@ -602,6 +751,8 @@ class AgentSessionImpl implements AgentSession {
       this.activeTurn = null;
       this.currentTurnActive = false;
       throw err;
+    } finally {
+      this.clearNativePendingQuestions();
     }
 
     const capturedTurn = activeTurn;
@@ -628,7 +779,11 @@ class AgentSessionImpl implements AgentSession {
         toolName: call.toolName,
         status: call.status,
         preview,
-        ...(blobId !== undefined ? { blobId } : {})
+        ...(blobId !== undefined ? { blobId } : {}),
+        ...(call.input !== undefined ? { input: call.input } : {}),
+        ...(call.fileChanges && call.fileChanges.length > 0
+          ? { fileChanges: [...call.fileChanges] }
+          : {})
       });
     }
 
@@ -668,15 +823,25 @@ class AgentSessionImpl implements AgentSession {
       turnNumber,
       turnId,
       runtimeId,
+      ...(this.stateValue.providerId !== undefined
+        ? { providerId: this.stateValue.providerId }
+        : {}),
       model,
       userText: capturedTurn.cleanUserText,
       ...(capturedTurn.attachments ? { attachments: capturedTurn.attachments } : {}),
       assistantText: capturedTurn.assistantText,
+      ...(capturedTurn.reasoningText.length > 0
+        ? { reasoningText: capturedTurn.reasoningText }
+        : {}),
       toolSummaries,
       ...(capturedTurn.fileChanges.length > 0
         ? { fileChanges: [...capturedTurn.fileChanges] }
         : {}),
       ...(usage !== undefined ? { usage } : {}),
+      outcome,
+      ...(capturedTurn.errorMessage !== undefined
+        ? { errorMessage: capturedTurn.errorMessage }
+        : {}),
       timestamp
     };
     await this.sessionStore.appendLedgerEntry(this.id, ledgerEntry);
@@ -706,9 +871,15 @@ class AgentSessionImpl implements AgentSession {
       turnNumber,
       turnId,
       runtimeId,
+      ...(this.stateValue.providerId !== undefined
+        ? { providerId: this.stateValue.providerId }
+        : {}),
       model,
       userText: capturedTurn.cleanUserText,
       assistantText: capturedTurn.assistantText,
+      ...(capturedTurn.reasoningText.length > 0
+        ? { reasoningText: capturedTurn.reasoningText }
+        : {}),
       toolSummaries,
       ...(capturedTurn.fileChanges.length > 0
         ? { fileChanges: [...capturedTurn.fileChanges] }
@@ -799,7 +970,16 @@ class AgentSessionImpl implements AgentSession {
       throw new AgentError('turn_active', 'A turn is already active; use enqueue() or steer()');
     }
     const parsed = this.parseInput(input, options);
-    this.queuePaused = false;
+    if (this.queuePaused) {
+      this.queuePaused = false;
+      const currentRev = this.stateValue.revision ?? 1;
+      await this.persistState({
+        ...this.stateValue,
+        queuePaused: false,
+        revision: currentRev + 1,
+        updatedAt: new Date().toISOString()
+      });
+    }
     this.busy = true;
     try {
       const result = await this.runTurnLocked(parsed.text, options, parsed.attachments);
@@ -820,9 +1000,8 @@ class AgentSessionImpl implements AgentSession {
       ...(parsed.attachments ? { attachments: parsed.attachments } : {}),
       ...(options?.images ? { images: options.images } : {})
     });
-    this.queuePaused = false;
     await this.persistQueueState();
-    if (!this.busy) this.scheduleQueueDrain();
+    if (!this.queuePaused && !this.busy) this.scheduleQueueDrain();
     return item;
   }
 
@@ -857,6 +1036,13 @@ class AgentSessionImpl implements AgentSession {
     const outcome = await this.runtimeSession.interrupt();
     if (outcome.accepted) {
       this.queuePaused = true;
+      const currentRev = this.stateValue.revision ?? 1;
+      await this.persistState({
+        ...this.stateValue,
+        queuePaused: true,
+        revision: currentRev + 1,
+        updatedAt: new Date().toISOString()
+      });
     }
     return outcome;
   }
@@ -944,6 +1130,192 @@ class AgentSessionImpl implements AgentSession {
       profileId,
       updatedAt: new Date().toISOString()
     });
+  }
+
+  private async disposeRuntimeSessionForReconfigure(): Promise<void> {
+    try {
+      if (this.runtimeSession) {
+        this.unsubscribeRuntime?.();
+        this.unsubscribeRuntime = null;
+        const oldSession = this.runtimeSession;
+        this.runtimeSession = null;
+        await oldSession.dispose();
+      }
+    } finally {
+      await this.disposeActivePlugins();
+      this.activeRuntimeCapabilities = undefined;
+    }
+  }
+
+  async updateMetadata(
+    patch: SessionMetadataPatch,
+    options?: SessionMutationOptions
+  ): Promise<SessionState> {
+    this.assertAlive();
+    const currentRev = this.checkSessionRevision(options?.expectedRevision);
+    const now = new Date().toISOString();
+    let metadata = this.stateValue.metadata;
+    if (patch.metadata !== undefined) {
+      metadata =
+        options?.mergeMetadata === false
+          ? { ...patch.metadata }
+          : { ...(this.stateValue.metadata ?? {}), ...patch.metadata };
+    } else if (metadata !== undefined) {
+      metadata = { ...metadata };
+    }
+    const nextState: SessionState = {
+      ...this.stateValue,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+      ...(patch.pinnedAt !== undefined ? { pinnedAt: patch.pinnedAt } : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
+      revision: currentRev + 1,
+      updatedAt: now
+    };
+    await this.persistState(nextState);
+    this.emitSessionUpdated();
+    return this.snapshotState();
+  }
+
+  async updateSettings(
+    patch: SessionSettingsPatch,
+    options?: { readonly expectedRevision?: number }
+  ): Promise<SessionState> {
+    this.assertAlive();
+    if (this.busy || this.currentTurnActive) {
+      throw new AgentError('turn_active', 'Cannot update session settings while a turn is active');
+    }
+    const currentRev = this.checkSessionRevision(options?.expectedRevision);
+    const previousModel = this.stateValue.model ?? null;
+    const nextModel = patch.model !== undefined ? patch.model : previousModel;
+    const previousProvider = this.stateValue.providerId ?? null;
+    const nextProvider = patch.providerId !== undefined ? patch.providerId : previousProvider;
+    const previousEffort = this.stateValue.effort ?? null;
+    const nextEffort = patch.effort !== undefined ? patch.effort : previousEffort;
+    const previousPermissionMode = this.stateValue.permissionMode ?? null;
+    const nextPermissionMode =
+      patch.permissionMode !== undefined ? patch.permissionMode : previousPermissionMode;
+    const runtimeChanged =
+      previousModel !== nextModel ||
+      previousProvider !== nextProvider ||
+      previousEffort !== nextEffort ||
+      previousPermissionMode !== nextPermissionMode;
+    if (runtimeChanged && this.runtimeSession) {
+      await this.disposeRuntimeSessionForReconfigure();
+    }
+    await this.persistState({
+      ...this.stateValue,
+      model: nextModel,
+      providerId: nextProvider,
+      effort: nextEffort,
+      permissionMode: nextPermissionMode,
+      revision: currentRev + 1,
+      updatedAt: new Date().toISOString()
+    });
+    this.emitSessionUpdated();
+    return this.snapshotState();
+  }
+
+  async setCwd(
+    newCwd: string,
+    options?: { readonly expectedRevision?: number }
+  ): Promise<SessionState> {
+    this.assertAlive();
+    if (this.busy || this.currentTurnActive) {
+      throw new AgentError('turn_active', 'Cannot change session cwd while a turn is active');
+    }
+    if (typeof newCwd !== 'string' || newCwd.trim().length === 0 || newCwd.includes('\0')) {
+      throw new AgentValidationError('Session cwd must be a non-empty path without NUL bytes');
+    }
+    const resolvedCwd = path.resolve(newCwd);
+    const currentRev = this.checkSessionRevision(options?.expectedRevision);
+    if (this.runtimeSession && path.resolve(this.stateValue.cwd) !== resolvedCwd) {
+      await this.disposeRuntimeSessionForReconfigure();
+    }
+    await this.persistState({
+      ...this.stateValue,
+      cwd: resolvedCwd,
+      revision: currentRev + 1,
+      updatedAt: new Date().toISOString()
+    });
+    this.emitSessionUpdated();
+    return this.snapshotState();
+  }
+
+  async setQueuePaused(paused: boolean): Promise<SessionState> {
+    this.assertAlive();
+    const currentRev = this.checkSessionRevision();
+    this.queuePaused = paused;
+    await this.persistState({
+      ...this.stateValue,
+      queuePaused: paused,
+      revision: currentRev + 1,
+      updatedAt: new Date().toISOString()
+    });
+    this.emitAgentEvent({
+      kind: 'queue_updated',
+      queuedInputs: this.queue.list(),
+      queuePaused: paused
+    });
+    if (!paused && !this.busy && this.queue.size() > 0) {
+      this.scheduleQueueDrain();
+    }
+    return this.snapshotState();
+  }
+
+  async updateQueuedInput(
+    queueId: string,
+    patch: QueuedAgentInputPatch
+  ): Promise<QueuedAgentInput | null> {
+    this.assertAlive();
+    const updated = this.queue.update(queueId, patch);
+    if (!updated) return null;
+    const currentRev = this.checkSessionRevision();
+    const queuedInputs = this.queue.list();
+    await this.persistState({
+      ...this.stateValue,
+      queuedInputs,
+      revision: currentRev + 1,
+      updatedAt: new Date().toISOString()
+    });
+    this.emitAgentEvent({
+      kind: 'queue_updated',
+      queuedInputs,
+      queuePaused: this.queuePaused
+    });
+    return updated;
+  }
+
+  listPendingQuestions(): readonly PendingUserQuestion[] {
+    this.assertAlive();
+    return [...this.pendingQuestions.values()].map((entry) => ({
+      ...entry.snapshot,
+      questions: entry.snapshot.questions.map((question) => ({
+        ...question,
+        ...(question.options !== undefined ? { options: [...question.options] } : {})
+      }))
+    }));
+  }
+
+  async replyUserQuestion(
+    requestId: string,
+    answers: UserQuestionAnswers
+  ): Promise<boolean> {
+    this.assertAlive();
+    const entry = this.pendingQuestions.get(requestId);
+    if (!entry) return false;
+    if (entry.snapshot.source === 'mcp') {
+      this.pendingQuestions.delete(requestId);
+      entry.resolveMcp?.({ ...answers });
+      this.emitAgentEvent({ kind: 'user_question_resolved', requestId });
+      return true;
+    }
+    const answerFn = this.runtimeSession?.answerQuestion;
+    if (typeof answerFn !== 'function') return false;
+    await answerFn.call(this.runtimeSession, requestId, answers);
+    this.pendingQuestions.delete(requestId);
+    this.emitAgentEvent({ kind: 'user_question_resolved', requestId });
+    return true;
   }
 
   async compact(options?: {
@@ -1198,6 +1570,18 @@ class AgentSessionImpl implements AgentSession {
     if (this.disposePromise !== null) return this.disposePromise;
     this.disposed = true;
     this.disposePromise = (async () => {
+      for (const [requestId, entry] of [...this.pendingQuestions.entries()]) {
+        this.pendingQuestions.delete(requestId);
+        if (entry.snapshot.source === 'mcp' && entry.rejectMcp) {
+          try {
+            entry.rejectMcp(
+              new AgentError('session_disposed', `Session "${this.id}" has been disposed`)
+            );
+          } catch {
+            // Preserve dispose progress even if an MCP waiter handler throws synchronously.
+          }
+        }
+      }
       if (this.queueTimer !== null) {
         clearTimeout(this.queueTimer);
         this.queueTimer = null;

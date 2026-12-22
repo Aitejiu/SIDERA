@@ -36,3 +36,27 @@ export class AgentCapabilityConflictError extends AgentError {
     this.issues = [...issues];
   }
 }
+
+export class AgentRevisionConflictError extends AgentError {
+  readonly entity: string;
+  readonly id: string;
+  readonly expectedRevision: number;
+  readonly actualRevision: number;
+
+  constructor(
+    entity: string,
+    id: string,
+    expectedRevision: number,
+    actualRevision: number
+  ) {
+    super(
+      'revision_conflict',
+      `${entity} "${id}" revision conflict: expected ${expectedRevision}, actual ${actualRevision}`
+    );
+    this.name = 'AgentRevisionConflictError';
+    this.entity = entity;
+    this.id = id;
+    this.expectedRevision = expectedRevision;
+    this.actualRevision = actualRevision;
+  }
+}

@@ -45,12 +45,17 @@ export interface FakeUsageConfig {
   readonly cacheReadTokens?: number;
   readonly cacheWriteTokens?: number;
   readonly reasoningTokens?: number;
+  readonly costUsd?: number;
 }
 
 export interface FakeTurnConfig {
   readonly matchText?: string | RegExp;
   readonly replyText?: string;
   readonly deltas?: readonly string[];
+  readonly userQuestions?: readonly {
+    readonly requestId: string;
+    readonly questions: unknown;
+  }[];
   readonly toolCalls?: readonly FakeToolCallConfig[];
   readonly fileChanges?: readonly {
     readonly path: string;
@@ -85,9 +90,16 @@ export interface FakeOpenedSessionRecord {
   readonly options: RuntimeOpenSessionOptions;
 }
 
+export interface FakeAnsweredQuestionRecord {
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly answers: Readonly<Record<string, string | readonly string[]>>;
+}
+
 export interface FakeRuntime extends RuntimePort {
   getOpenedSessions(): readonly FakeOpenedSessionRecord[];
   getLastOpenedSession(runtimeId?: RuntimeId): FakeOpenedSessionRecord | undefined;
+  getAnsweredQuestions(sessionId?: string): readonly FakeAnsweredQuestionRecord[];
   getInjectedHistories(): readonly {
     readonly sessionId: string;
     readonly items: readonly RuntimeHistoryInjectionItem[];
@@ -156,7 +168,8 @@ function toTotals(usage: FakeUsageConfig): RuntimeTokenTotals {
     outputTokens: usage.outputTokens ?? 0,
     ...(usage.cacheReadTokens !== undefined ? { cacheReadTokens: usage.cacheReadTokens } : {}),
     ...(usage.cacheWriteTokens !== undefined ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
-    ...(usage.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {})
+    ...(usage.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
+    ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {})
   };
 }
 
@@ -179,6 +192,9 @@ function addTotals(
   }
   if (base.reasoningTokens !== undefined || add.reasoningTokens !== undefined) {
     merged.reasoningTokens = (base.reasoningTokens ?? 0) + (add.reasoningTokens ?? 0);
+  }
+  if (base.costUsd !== undefined || add.costUsd !== undefined) {
+    merged.costUsd = (base.costUsd ?? 0) + (add.costUsd ?? 0);
   }
   return merged;
 }
@@ -209,6 +225,8 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
   const injectedBySession = new Map<string, RuntimeHistoryInjectionItem[]>();
   const promptsBySession = new Map<string, string[]>();
   const steeredBySession = new Map<string, string[]>();
+  const answeredQuestions: FakeAnsweredQuestionRecord[] = [];
+  const binaryOverrides = new Map<RuntimeId, string>();
   const barriers = new Map<string, BarrierState>();
   const releasedBarriers = new Set<string>();
   let sessionCounter = 0;
@@ -271,6 +289,24 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
         if (openedSessions[i]!.runtimeId === runtimeId) return openedSessions[i];
       }
       return undefined;
+    },
+
+    getAnsweredQuestions(sessionId?: string): readonly FakeAnsweredQuestionRecord[] {
+      return answeredQuestions
+        .filter((entry) => sessionId === undefined || entry.sessionId === sessionId)
+        .map((entry) => ({ ...entry, answers: { ...entry.answers } }));
+    },
+
+    setBinaryOverride(runtimeId: RuntimeId, binaryPath: string | null): void {
+      if (binaryPath === null || binaryPath.trim().length === 0) {
+        binaryOverrides.delete(runtimeId);
+        return;
+      }
+      binaryOverrides.set(runtimeId, binaryPath.trim());
+    },
+
+    getBinaryOverrides(): Readonly<Record<string, string>> {
+      return { ...Object.fromEntries(binaryOverrides.entries()) };
     },
 
     getInjectedHistories(): readonly {
@@ -491,6 +527,15 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
             emit({ kind: 'text_delta', text: delta, agentPath: [] });
           }
 
+          for (const question of turn?.userQuestions ?? []) {
+            emit({
+              kind: 'user_question',
+              requestId: question.requestId,
+              questions: question.questions,
+              agentPath: []
+            });
+          }
+
           for (const call of turn?.toolCalls ?? []) {
             const callId = call.callId ?? `call-${nextSeq}`;
             emit({
@@ -702,6 +747,17 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
           emit({ kind: 'compaction', phase: 'started', agentPath: [] });
           emit({ kind: 'compaction', phase: 'ended', checkpoint, agentPath: [] });
           return { accepted: true, checkpoint };
+        },
+
+        async answerQuestion(
+          requestId: string,
+          answers: Readonly<Record<string, string | readonly string[]>>
+        ): Promise<void> {
+          answeredQuestions.push({
+            sessionId,
+            requestId,
+            answers: { ...answers }
+          });
         },
 
         async injectHistory(

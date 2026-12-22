@@ -147,6 +147,11 @@ function wrapSession(l1: L1RuntimeSession): RuntimeSessionPort {
     const sideQuestionFn = l1.askSideQuestion;
     session.askSideQuestion = async (input) => sideQuestionFn.call(l1, input);
   }
+  if (typeof l1.answerQuestion === 'function') {
+    const answerQuestionFn = l1.answerQuestion;
+    session.answerQuestion = async (requestId, answers) =>
+      answerQuestionFn.call(l1, requestId, answers);
+  }
 
   return session;
 }
@@ -170,6 +175,10 @@ export function createSideraRuntimeAdapter(engine?: RuntimeEngine): RuntimePort 
     async openSession(options): Promise<RuntimeSessionPort> {
       const session = await runtime.openSession(options as SessionMountOptions);
       return wrapSession(session);
-    }
+    },
+    setBinaryOverride: (runtimeId, binaryPath) => {
+      runtime.setBinaryOverride(runtimeId, binaryPath);
+    },
+    getBinaryOverrides: () => runtime.getBinaryOverrides()
   };
 }

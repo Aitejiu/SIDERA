@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AgentNotFoundError,
+  AgentRevisionConflictError,
   AgentValidationError,
+  type AssetListOptions,
+  type AssetMutationOptions,
   type DiscoverHostMcpOptions,
   type DiscoveredHostMcp,
   type McpProbeResult,
@@ -95,11 +98,22 @@ function normalizeServerRecord(
   assertServerName(input.name);
   const now = new Date().toISOString();
   const createdAt = existing?.createdAt ?? input.createdAt ?? now;
+  const revision = existing ? (existing.revision ?? 1) + 1 : 1;
+  const archived = input.archived ?? existing?.archived ?? false;
+  const metadata =
+    input.metadata !== undefined
+      ? { ...input.metadata }
+      : existing?.metadata !== undefined
+        ? { ...existing.metadata }
+        : undefined;
   const base = {
     name: input.name,
     ...(input.description !== undefined ? { description: input.description } : {}),
     createdAt,
-    updatedAt: now
+    updatedAt: now,
+    archived,
+    revision,
+    ...(metadata !== undefined ? { metadata } : {})
   };
   if (input.transport === 'stdio') {
     if (!input.command || input.command.trim().length === 0 || input.command.includes('\0')) {
@@ -649,9 +663,26 @@ export function createMcpRegistry(dataDir: string): McpRegistry {
   };
 
   const registry: McpRegistry = {
-    upsertServer(server: McpServerRecord): McpServerRecord {
+    upsertServer(
+      server: McpServerRecord,
+      options?: AssetMutationOptions
+    ): McpServerRecord {
+      assertServerName(server.name);
       const data = load();
       const existing = data.servers[server.name] ?? null;
+      const existingRevision = existing ? existing.revision ?? 1 : undefined;
+      const currentRevision = existingRevision ?? 1;
+      if (
+        options?.expectedRevision !== undefined &&
+        options.expectedRevision !== currentRevision
+      ) {
+        throw new AgentRevisionConflictError(
+          'mcpServer',
+          server.name,
+          options.expectedRevision,
+          currentRevision
+        );
+      }
       const normalized = normalizeServerRecord(server, existing);
       data.servers[normalized.name] = normalized;
       save(data);
@@ -664,8 +695,46 @@ export function createMcpRegistry(dataDir: string): McpRegistry {
       return record ?? null;
     },
 
-    listServers(): readonly McpServerRecord[] {
-      return Object.values(load().servers).sort((a, b) => a.name.localeCompare(b.name));
+    listServers(options?: AssetListOptions): readonly McpServerRecord[] {
+      const servers = Object.values(load().servers).sort((a, b) =>
+        a.name.localeCompare(b.name)
+      );
+      if (options?.includeArchived === false) {
+        return servers.filter((server) => server.archived !== true);
+      }
+      return servers;
+    },
+
+    setArchived(
+      name: string,
+      archived: boolean,
+      options?: AssetMutationOptions
+    ): McpServerRecord {
+      assertServerName(name);
+      const data = load();
+      const existing = data.servers[name];
+      if (!existing) throw new AgentNotFoundError('mcpServer', name);
+      const currentRevision = existing.revision ?? 1;
+      if (
+        options?.expectedRevision !== undefined &&
+        options.expectedRevision !== currentRevision
+      ) {
+        throw new AgentRevisionConflictError(
+          'mcpServer',
+          name,
+          options.expectedRevision,
+          currentRevision
+        );
+      }
+      const updated: McpServerRecord = {
+        ...existing,
+        archived,
+        revision: currentRevision + 1,
+        updatedAt: new Date().toISOString()
+      };
+      data.servers[name] = updated;
+      save(data);
+      return updated;
     },
 
     removeServer(name: string): boolean {

@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  AgentAttachment,
-  QueuedAgentInput,
-  RuntimePromptImage
+import {
+  AgentValidationError,
+  type AgentAttachment,
+  type QueuedAgentInput,
+  type QueuedAgentInputPatch,
+  type RuntimePromptImage
 } from '../contracts/index.js';
 
 export interface EnqueueAgentInput {
@@ -46,6 +48,23 @@ export class InputQueue {
     };
     this.items.push(item);
     return cloneQueuedInput(item);
+  }
+
+  update(queueId: string, patch: QueuedAgentInputPatch): QueuedAgentInput | null {
+    const index = this.items.findIndex((item) => item.queueId === queueId);
+    if (index === -1) return null;
+    const existing = this.items[index]!;
+    if (patch.text !== undefined && typeof patch.text !== 'string') {
+      throw new AgentValidationError('Queued input text must be a string');
+    }
+    const next: QueuedAgentInput = {
+      ...existing,
+      ...(patch.text !== undefined ? { text: patch.text } : {}),
+      ...(patch.attachments !== undefined ? { attachments: [...patch.attachments] } : {}),
+      ...(patch.images !== undefined ? { images: [...patch.images] } : {})
+    };
+    this.items[index] = next;
+    return cloneQueuedInput(next);
   }
 
   withdraw(queueId: string): boolean {

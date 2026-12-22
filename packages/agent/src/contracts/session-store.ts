@@ -1,4 +1,9 @@
-import type { MaybePromise, RuntimeId, RuntimeUsageSummary } from './runtime.js';
+import type {
+  MaybePromise,
+  RuntimeId,
+  RuntimePermissionMode,
+  RuntimeUsageSummary
+} from './runtime.js';
 
 export interface AgentAttachment {
   readonly path: string;
@@ -13,6 +18,8 @@ export interface LedgerToolSummary {
   readonly status: 'started' | 'completed' | 'failed';
   readonly preview: string;
   readonly blobId?: string;
+  readonly input?: unknown;
+  readonly fileChanges?: readonly LedgerFileChange[];
 }
 
 export interface LedgerFileChange {
@@ -26,13 +33,17 @@ export interface LedgerTurnCompletedEntry {
   readonly turnNumber: number;
   readonly turnId: string;
   readonly runtimeId: RuntimeId;
+  readonly providerId?: string | null;
   readonly model: string | null;
   readonly userText: string;
   readonly attachments?: readonly AgentAttachment[];
   readonly assistantText: string;
+  readonly reasoningText?: string;
   readonly toolSummaries: readonly LedgerToolSummary[];
   readonly fileChanges?: readonly LedgerFileChange[];
   readonly usage?: RuntimeUsageSummary;
+  readonly outcome?: 'completed' | 'aborted' | 'failed';
+  readonly errorMessage?: string;
   readonly timestamp: string;
 }
 
@@ -100,8 +111,16 @@ export interface SessionState {
   readonly runtimeId: RuntimeId;
   readonly cwd: string;
   readonly profileId?: string;
+  readonly providerId?: string | null;
   readonly model?: string | null;
   readonly effort?: string | null;
+  readonly title?: string;
+  readonly archived?: boolean;
+  readonly pinnedAt?: string | null;
+  readonly permissionMode?: RuntimePermissionMode | null;
+  readonly queuePaused?: boolean;
+  readonly revision?: number;
+  readonly metadata?: Readonly<Record<string, unknown>>;
   readonly turnCount: number;
   readonly nativeCursors: Readonly<Record<string, NativeCursor>>;
   readonly queuedInputs: readonly QueuedAgentInput[];

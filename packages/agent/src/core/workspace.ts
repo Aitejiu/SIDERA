@@ -89,13 +89,27 @@ export function createAgentWorkspace(options: AgentWorkspaceOptions): AgentWorks
     const runtimeId: RuntimeId =
       sessionOptions.runtimeId ?? profile?.preferredRuntimeId ?? 'claude';
     const now = new Date().toISOString();
+    const initialStateMetadata = {
+      ...(profile?.metadata ?? {}),
+      ...(sessionOptions.metadata ?? {})
+    };
     const state: SessionState = {
       sessionId,
       runtimeId,
       cwd,
       ...(sessionOptions.profileId !== undefined ? { profileId: sessionOptions.profileId } : {}),
+      providerId: sessionOptions.providerId ?? profile?.preferredProviderId ?? null,
       model: sessionOptions.model ?? profile?.preferredModel ?? null,
-      effort: sessionOptions.effort ?? null,
+      effort: sessionOptions.effort ?? profile?.preferredEffort ?? null,
+      title: sessionOptions.title ?? sessionOptions.name ?? '',
+      archived: false,
+      pinnedAt: null,
+      permissionMode: sessionOptions.permissionMode ?? null,
+      queuePaused: false,
+      revision: 1,
+      ...(Object.keys(initialStateMetadata).length > 0
+        ? { metadata: initialStateMetadata }
+        : {}),
       turnCount: 0,
       nativeCursors: {},
       queuedInputs: [],

@@ -2,9 +2,13 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  AgentNotFoundError,
+  AgentRevisionConflictError,
   AgentValidationError,
   type AgentProfile,
   type AgentProfileRegistry,
+  type AssetListOptions,
+  type AssetMutationOptions,
   type ProfileCompatibilityIssue,
   type ProfileValidationResult,
   type RuntimeStaticCapabilities
@@ -164,7 +168,8 @@ function normalizeProfile(profile: AgentProfile): AgentProfile {
           }
         }
       : {}),
-    ...(profile.pluginIds ? { pluginIds: [...profile.pluginIds] } : {})
+    ...(profile.pluginIds ? { pluginIds: [...profile.pluginIds] } : {}),
+    ...(profile.metadata !== undefined ? { metadata: { ...profile.metadata } } : {})
   };
 }
 
@@ -205,12 +210,16 @@ export function createProfileRegistry(dataDir: string): AgentProfileRegistry {
       }));
     },
 
-    listProfiles(): readonly AgentProfile[] {
+    listProfiles(options?: AssetListOptions): readonly AgentProfile[] {
       const custom = loadCustom();
       const merged = new Map<string, AgentProfile>();
       for (const preset of builtinPresets) merged.set(preset.id, preset);
       for (const [id, profile] of Object.entries(custom)) merged.set(id, profile);
-      return [...merged.values()].sort((a, b) => a.id.localeCompare(b.id));
+      const all = [...merged.values()].sort((a, b) => a.id.localeCompare(b.id));
+      if (options?.includeArchived === false) {
+        return all.filter((profile) => profile.archived !== true);
+      }
+      return all;
     },
 
     getProfile(id: string): AgentProfile | null {
@@ -219,12 +228,74 @@ export function createProfileRegistry(dataDir: string): AgentProfileRegistry {
       return PRESET_MAP.get(id) ?? null;
     },
 
-    upsertProfile(profile: AgentProfile): AgentProfile {
+    upsertProfile(profile: AgentProfile, options?: AssetMutationOptions): AgentProfile {
       const normalized = normalizeProfile(profile);
       const custom = loadCustom();
-      custom[normalized.id] = normalized;
+      const existing = Object.hasOwn(custom, normalized.id) ? custom[normalized.id]! : null;
+      const existingRevision = existing ? existing.revision ?? 1 : undefined;
+      const currentRevision = existingRevision ?? 1;
+      if (
+        options?.expectedRevision !== undefined &&
+        options.expectedRevision !== currentRevision
+      ) {
+        throw new AgentRevisionConflictError(
+          'profile',
+          normalized.id,
+          options.expectedRevision,
+          currentRevision
+        );
+      }
+      const now = new Date().toISOString();
+      const metadata =
+        normalized.metadata !== undefined
+          ? { ...normalized.metadata }
+          : existing?.metadata !== undefined
+            ? { ...existing.metadata }
+            : undefined;
+      const persisted: AgentProfile = {
+        ...normalized,
+        archived: normalized.archived ?? existing?.archived ?? false,
+        revision: existing ? currentRevision + 1 : 1,
+        createdAt: existing?.createdAt ?? normalized.createdAt ?? now,
+        updatedAt: now,
+        ...(metadata !== undefined ? { metadata } : {})
+      };
+      custom[persisted.id] = persisted;
       saveCustom(custom);
-      return normalized;
+      return persisted;
+    },
+
+    setArchived(
+      id: string,
+      archived: boolean,
+      options?: AssetMutationOptions
+    ): AgentProfile {
+      const custom = loadCustom();
+      const existing = Object.hasOwn(custom, id) ? custom[id]! : null;
+      const preset = existing ? null : PRESET_MAP.get(id) ?? null;
+      if (!existing && !preset) throw new AgentNotFoundError('profile', id);
+      const base = existing ?? preset!;
+      const currentRevision = existing ? existing.revision ?? 1 : 1;
+      if (
+        options?.expectedRevision !== undefined &&
+        options.expectedRevision !== currentRevision
+      ) {
+        throw new AgentRevisionConflictError(
+          'profile',
+          id,
+          options.expectedRevision,
+          currentRevision
+        );
+      }
+      const updated: AgentProfile = {
+        ...base,
+        archived,
+        revision: existing ? currentRevision + 1 : 2,
+        updatedAt: new Date().toISOString()
+      };
+      custom[id] = updated;
+      saveCustom(custom);
+      return updated;
     },
 
     removeProfile(id: string): boolean {

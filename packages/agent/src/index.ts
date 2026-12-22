@@ -5,6 +5,7 @@ export {
 } from './adapters/sidera-runtime.js';
 export {
   createFakeRuntime,
+  type FakeAnsweredQuestionRecord,
   type FakeOpenedSessionRecord,
   type FakeRuntime,
   type FakeRuntimeConfig,

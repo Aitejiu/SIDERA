@@ -13,11 +13,22 @@ export type McpValue =
   | { readonly kind: 'literal'; readonly value: string }
   | { readonly kind: 'secret'; readonly secretKey: string };
 
+export interface AssetListOptions {
+  readonly includeArchived?: boolean;
+}
+
+export interface AssetMutationOptions {
+  readonly expectedRevision?: number;
+}
+
 interface McpServerRecordBase {
   readonly name: string;
   readonly description?: string;
   readonly createdAt?: string;
   readonly updatedAt?: string;
+  readonly archived?: boolean;
+  readonly revision?: number;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface McpStdioServerRecord extends McpServerRecordBase {
@@ -78,9 +89,17 @@ export interface McpRegistryProbeOptions {
 }
 
 export interface McpRegistry {
-  upsertServer(server: McpServerRecord): MaybePromise<McpServerRecord>;
+  upsertServer(
+    server: McpServerRecord,
+    options?: AssetMutationOptions
+  ): MaybePromise<McpServerRecord>;
   getServer(name: string): MaybePromise<McpServerRecord | null>;
-  listServers(): MaybePromise<readonly McpServerRecord[]>;
+  listServers(options?: AssetListOptions): MaybePromise<readonly McpServerRecord[]>;
+  setArchived(
+    name: string,
+    archived: boolean,
+    options?: AssetMutationOptions
+  ): MaybePromise<McpServerRecord>;
   removeServer(name: string): MaybePromise<boolean>;
   resolveForMount(
     names: readonly string[],
@@ -102,6 +121,10 @@ export interface SkillEntryRecord {
   readonly sourceDir: string;
   readonly source?: 'managed' | 'external' | 'host';
   readonly registeredAt?: string;
+  readonly archived?: boolean;
+  readonly revision?: number;
+  readonly updatedAt?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface DiscoveredHostSkill {
@@ -130,14 +153,35 @@ export type SkillFilesInput =
 export interface UpsertSkillInput {
   readonly slug?: string;
   readonly files: SkillFilesInput;
+  readonly archived?: boolean;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface SkillRegistry {
-  upsertSkill(input: UpsertSkillInput): SkillEntryRecord;
-  registerSkillDirectory(sourceDir: string, slug?: string): SkillEntryRecord;
-  listSkills(): readonly SkillEntryRecord[];
+  upsertSkill(input: UpsertSkillInput, options?: AssetMutationOptions): SkillEntryRecord;
+  registerSkillDirectory(
+    sourceDir: string,
+    slug?: string,
+    options?: { readonly metadata?: Readonly<Record<string, unknown>> }
+  ): SkillEntryRecord;
+  listSkills(options?: AssetListOptions): readonly SkillEntryRecord[];
   getSkill(slug: string): SkillEntryRecord | null;
   removeSkill(slug: string): boolean;
+  setArchived(
+    slug: string,
+    archived: boolean,
+    options?: AssetMutationOptions
+  ): SkillEntryRecord;
+  updateSkillMetadata(
+    slug: string,
+    patch: {
+      readonly archived?: boolean;
+      readonly metadata?: Readonly<Record<string, unknown>>;
+    },
+    options?: AssetMutationOptions
+  ): SkillEntryRecord;
+  readSkillFiles(slug: string): Readonly<Record<string, Uint8Array>>;
+  computePackageHash(slug: string): string;
   resolveMountEntries(
     slugs: readonly string[]
   ): readonly { readonly slug: string; readonly sourceDir: string }[];
@@ -163,6 +207,13 @@ export interface AgentProfile {
   readonly permissions?: AgentProfilePermissions;
   readonly preferredRuntimeId?: RuntimeId;
   readonly preferredModel?: string;
+  readonly preferredProviderId?: string;
+  readonly preferredEffort?: string;
+  readonly archived?: boolean;
+  readonly revision?: number;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
   readonly compaction?: RuntimeCompactionMountConfig;
   readonly nativeAutoMemory?: 'inherit' | 'off';
   readonly pluginIds?: readonly string[];
@@ -181,9 +232,10 @@ export interface ProfileValidationResult {
 
 export interface AgentProfileRegistry {
   listPresets(): readonly AgentProfile[];
-  listProfiles(): readonly AgentProfile[];
+  listProfiles(options?: AssetListOptions): readonly AgentProfile[];
   getProfile(id: string): AgentProfile | null;
-  upsertProfile(profile: AgentProfile): AgentProfile;
+  upsertProfile(profile: AgentProfile, options?: AssetMutationOptions): AgentProfile;
+  setArchived(id: string, archived: boolean, options?: AssetMutationOptions): AgentProfile;
   removeProfile(id: string): boolean;
   validateForRuntime(
     profile: AgentProfile,

@@ -1,8 +1,10 @@
 import type { AgentProfile } from './assets.js';
 import type {
   AgentCompactionResult,
+  AgentUserQuestionItem,
   HandoffAppliedDetails,
-  TurnExecutionResult
+  TurnExecutionResult,
+  UserQuestionAnswers
 } from './agent.js';
 import type {
   AgentAttachment,
@@ -46,6 +48,10 @@ export interface BeforeMountPluginContext {
   addSkill(entry: RuntimeSkillMountEntry): void;
   setNativeAutoMemory(value: 'off'): void;
   setCompaction(compaction: RuntimeCompactionMountConfig): void;
+  waitForUserQuestion?(input: {
+    readonly requestId: string;
+    readonly questions: readonly AgentUserQuestionItem[];
+  }): Promise<UserQuestionAnswers>;
 }
 
 export interface PromptEnvelope {

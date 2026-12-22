@@ -23,7 +23,7 @@ export interface AskUserResponse {
 }
 
 export interface AskUserPluginOptions {
-  readonly handler: (request: AskUserRequest) => AskUserResponse | Promise<AskUserResponse>;
+  readonly handler?: (request: AskUserRequest) => AskUserResponse | Promise<AskUserResponse>;
   readonly timeoutMs?: number;
   readonly serverName?: string;
 }
@@ -81,7 +81,7 @@ function formatAnswers(request: AskUserRequest, response: AskUserResponse): stri
   return `User answers (${request.requestId}):\n${lines.join('\n')}`;
 }
 
-export function createAskUserPlugin(options: AskUserPluginOptions): AgentPlugin {
+export function createAskUserPlugin(options: AskUserPluginOptions = {}): AgentPlugin {
   const serverName = options.serverName ?? 'sidera_ask_user';
   const timeoutMs = options.timeoutMs ?? 300_000;
   const servers = new Map<string, LocalHttpMcpServer>();
@@ -141,8 +141,19 @@ export function createAskUserPlugin(options: AskUserPluginOptions): AgentPlugin 
             sessionId,
             questions
           };
+          let responsePromise: Promise<AskUserResponse>;
+          if (options.handler) {
+            const handler = options.handler;
+            responsePromise = Promise.resolve().then(() => handler(request));
+          } else if (typeof ctx.waitForUserQuestion === 'function') {
+            responsePromise = ctx
+              .waitForUserQuestion({ requestId, questions })
+              .then((answers) => ({ answers }));
+          } else {
+            return { text: 'Host does not support interactive user questions', isError: true };
+          }
           const response = await withTimeout(
-            Promise.resolve().then(() => options.handler(request)),
+            responsePromise,
             timeoutMs,
             'ask_user handler'
           );
