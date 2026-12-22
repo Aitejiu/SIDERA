@@ -364,9 +364,18 @@ async function validateGitBranchFormat(projectPath: string, branch: string): Pro
 async function checkpointDirtyWorktreeBeforeMerge(
   worktreePath: string,
   branch: string
-): Promise<void> {
-  await runGitCommand(worktreePath, ['add', '-A']);
-  await runGitCommand(worktreePath, [
+): Promise<{ readonly ok: boolean; readonly error?: string }> {
+  const addRes = await runGitCommand(worktreePath, ['add', '-A']);
+  if (addRes.code !== 0) {
+    return {
+      ok: false,
+      error:
+        addRes.stderr.trim() ||
+        addRes.stdout.trim() ||
+        'git add -A failed during merge checkpoint'
+    };
+  }
+  const commitRes = await runGitCommand(worktreePath, [
     '-c',
     'user.name=Sidera',
     '-c',
@@ -375,6 +384,20 @@ async function checkpointDirtyWorktreeBeforeMerge(
     '-m',
     `chore: checkpoint ${branch} before merge`
   ]);
+  if (commitRes.code !== 0) {
+    const statusRes = await runGitCommand(worktreePath, ['status', '--porcelain', '-uall']);
+    if (statusRes.code === 0 && statusRes.stdout.trim().length === 0) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error:
+        commitRes.stderr.trim() ||
+        commitRes.stdout.trim() ||
+        'git commit failed during merge checkpoint'
+    };
+  }
+  return { ok: true };
 }
 
 function normalizeStringArray(raw: unknown): string[] {
@@ -871,7 +894,15 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
 
   const runs = new Map<string, OrchestrationRun>();
   const runEventUnsubscribers = new Map<string, () => void>();
-  const inFlightReceiptMailIds = new Set<string>();
+  const inFlightReceiptMailIdsBySpace = new Map<string, Set<string>>();
+  const getInFlightMailIds = (spaceId: string): Set<string> => {
+    let set = inFlightReceiptMailIdsBySpace.get(spaceId);
+    if (!set) {
+      set = new Set<string>();
+      inFlightReceiptMailIdsBySpace.set(spaceId, set);
+    }
+    return set;
+  };
   const l3ManagerTurnDepth = new Map<string, number>();
   const typingHolds = new Map<
     string,
@@ -1343,7 +1374,8 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         }
       }
       if (receipts.length === 0) return ctx.defaultPrompt;
-      for (const id of receiptMessageIds) inFlightReceiptMailIds.add(id);
+      const inFlight = getInFlightMailIds(spaceId);
+      for (const id of receiptMessageIds) inFlight.add(id);
       const managerChatId =
         ctx.seat.boundSessionId ?? spaces[spaceId]?.agentPool.managerChatId ?? '';
       if (managerChatId) {
@@ -1351,7 +1383,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           (message) =>
             message.status === 'active' &&
             message.subject.startsWith(RECEIPT_SUBJECT_PREFIX) &&
-            !inFlightReceiptMailIds.has(message.messageId)
+            !inFlight.has(message.messageId)
         ).length;
         publishChatEvent(managerChatId, {
           kind: 'inbox_updated',
@@ -1370,18 +1402,20 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
   };
 
   const listManagerReceipts = async (
+    spaceId: string,
     run: OrchestrationRun
   ): Promise<{
     readonly receipts: WakeupReceipt[];
     readonly mailIds: string[];
   }> => {
     const mails = await run.bus.listInbox(MANAGER_SEAT_ID);
+    const inFlight = getInFlightMailIds(spaceId);
     const receipts: WakeupReceipt[] = [];
     const mailIds: string[] = [];
     for (const message of mails) {
       if (message.status !== 'active') continue;
       if (!message.subject.startsWith(RECEIPT_SUBJECT_PREFIX)) continue;
-      if (inFlightReceiptMailIds.has(message.messageId)) continue;
+      if (inFlight.has(message.messageId)) continue;
       try {
         const parsed = JSON.parse(message.body) as WakeupReceipt;
         if (parsed && typeof parsed === 'object') {
@@ -1403,11 +1437,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     if (!managerChatId) return;
     try {
       const mails = await run.bus.listInbox(MANAGER_SEAT_ID);
+      const inFlight = getInFlightMailIds(space.spaceId);
       const count = mails.filter(
         (message) =>
           message.status === 'active' &&
           message.subject.startsWith(RECEIPT_SUBJECT_PREFIX) &&
-          !inFlightReceiptMailIds.has(message.messageId)
+          !inFlight.has(message.messageId)
       ).length;
       publishChatEvent(managerChatId, {
         kind: 'inbox_updated',
@@ -1418,6 +1453,46 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     } catch {
       // Inbox notifications are best effort.
     }
+  };
+
+  const triggerManagerReceiptFlush = async (
+    space: StoredTaskSpace,
+    run: OrchestrationRun,
+    mailIds: readonly string[]
+  ): Promise<void> => {
+    const inFlight = getInFlightMailIds(space.spaceId);
+    for (const id of mailIds) inFlight.add(id);
+    if (mailIds.length === 0) {
+      await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
+      return;
+    }
+    void run
+      .flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true })
+      .then((res) => {
+        if (res !== null) return;
+        void (async () => {
+          try {
+            if ((l3ManagerTurnDepth.get(space.spaceId) ?? 0) === 0) {
+              const activeMails = await run.bus.listInbox(MANAGER_SEAT_ID);
+              const activeIds = new Set(
+                activeMails
+                  .filter((message) => message.status === 'active')
+                  .map((message) => message.messageId)
+              );
+              for (const id of mailIds) {
+                if (activeIds.has(id)) inFlight.delete(id);
+              }
+            }
+            await broadcastManagerInboxUpdated(space, run);
+          } catch {
+            // Rollback is best effort.
+          }
+        })();
+      })
+      .catch(() => {
+        for (const id of mailIds) inFlight.delete(id);
+        void broadcastManagerInboxUpdated(space, run).catch(() => {});
+      });
   };
 
   const getManagerInboxSnapshot = async (chatId: string): Promise<Record<string, unknown>> => {
@@ -1440,7 +1515,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     }
     const run = await ensureRun(space);
     const seat = await run.seats.getSeat(MANAGER_SEAT_ID);
-    const raw = await listManagerReceipts(run);
+    const raw = await listManagerReceipts(space.spaceId, run);
     const wakes = await run.gates.listWakeItems(MANAGER_SEAT_ID);
     const typing = getTypingHoldForSpace(space.spaceId);
     if (!seat?.onHold && typing.active) {
@@ -1464,6 +1539,171 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       presenceActive: presence.active,
       managerRunning
     };
+  };
+
+  const setManagerPresenceInternal = async (
+    chatId: string,
+    active: boolean,
+    reason: string | null
+  ): Promise<{
+    readonly presence: {
+      readonly active: boolean;
+      readonly reason: string | null;
+      readonly expiresAt: string | null;
+    };
+    readonly inboxCount: number;
+    readonly flushResult: Record<string, unknown> | null;
+  }> => {
+    const space = findSpaceByManagerChat(chatId);
+    if (active) {
+      const ttlMs = Math.max(1, presenceTtlMs ?? 15_000);
+      const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+      if (!space) {
+        unboundTypingHolds.set(chatId, { active: true, reason, expiresAt });
+        return {
+          presence: { active: true, reason, expiresAt },
+          inboxCount: 0,
+          flushResult: null
+        };
+      }
+      const run = await ensureRun(space);
+      await ensureManagerSeatIfPossible(space, run);
+      let updatedSeat: SeatDefinition | null = null;
+      try {
+        updatedSeat = await run.seats.setHold(MANAGER_SEAT_ID, true, {
+          reason: reason ?? 'typing',
+          ttlMs
+        });
+      } catch {
+        updatedSeat = null;
+      }
+      typingHolds.set(space.spaceId, {
+        active: true,
+        reason,
+        expiresAt: updatedSeat?.holdExpiresAt ?? expiresAt
+      });
+      const snapshot = await getManagerInboxSnapshot(chatId);
+      return {
+        presence: getPresenceForChat(chatId, space),
+        inboxCount: typeof snapshot.count === 'number' ? snapshot.count : 0,
+        flushResult: null
+      };
+    }
+    if (!space) {
+      unboundTypingHolds.delete(chatId);
+      const managerRunning = runtimeStatus.isRunning(chatId);
+      return {
+        presence: { active: false, reason: null, expiresAt: null },
+        inboxCount: 0,
+        flushResult: {
+          chatId,
+          delivered: false,
+          held: managerRunning,
+          count: 0,
+          reason: 'presence_released',
+          receipts: []
+        }
+      };
+    }
+    const run = await ensureRun(space);
+    await ensureManagerSeatIfPossible(space, run);
+    typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
+    unboundTypingHolds.delete(chatId);
+    const presence = getPresenceForChat(chatId, space);
+    const raw = await listManagerReceipts(space.spaceId, run);
+    if (runtimeStatus.isRunning(chatId)) {
+      await run.seats
+        .setHold(MANAGER_SEAT_ID, true, { reason: 'chat_running' })
+        .catch(() => {});
+      return {
+        presence,
+        inboxCount: raw.receipts.length,
+        flushResult: {
+          chatId,
+          delivered: false,
+          held: true,
+          count: raw.receipts.length,
+          reason: 'presence_released',
+          receipts: raw.receipts
+        }
+      };
+    }
+    if (raw.receipts.length > 0) {
+      await triggerManagerReceiptFlush(space, run, raw.mailIds);
+      return {
+        presence,
+        inboxCount: 0,
+        flushResult: {
+          chatId,
+          delivered: true,
+          held: false,
+          count: raw.receipts.length,
+          reason: 'presence_released',
+          receipts: raw.receipts
+        }
+      };
+    }
+    await triggerManagerReceiptFlush(space, run, []);
+    return {
+      presence,
+      inboxCount: 0,
+      flushResult: {
+        chatId,
+        delivered: false,
+        held: false,
+        count: 0,
+        reason: 'presence_released',
+        receipts: []
+      }
+    };
+  };
+
+  const flushManagerInboxInternal = async (
+    chatId: string
+  ): Promise<{
+    readonly chatId: string;
+    readonly delivered: boolean;
+    readonly held: boolean;
+    readonly count: number;
+    readonly reason: string;
+    readonly receipts: readonly WakeupReceipt[];
+    readonly message?: string;
+  }> => {
+    const space = findSpaceByManagerChat(chatId);
+    if (!space) {
+      unboundTypingHolds.delete(chatId);
+      const held = runtimeStatus.isRunning(chatId);
+      return { chatId, delivered: false, held, count: 0, reason: 'manual', receipts: [] };
+    }
+    const run = await ensureRun(space);
+    await ensureManagerSeatIfPossible(space, run);
+    const raw = await listManagerReceipts(space.spaceId, run);
+    if (runtimeStatus.isRunning(chatId)) {
+      return {
+        chatId,
+        delivered: false,
+        held: true,
+        count: raw.receipts.length,
+        reason: 'manual',
+        receipts: raw.receipts
+      };
+    }
+    typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
+    unboundTypingHolds.delete(chatId);
+    if (raw.receipts.length > 0) {
+      await triggerManagerReceiptFlush(space, run, raw.mailIds);
+      return {
+        chatId,
+        delivered: true,
+        held: false,
+        count: raw.receipts.length,
+        reason: 'manual',
+        receipts: raw.receipts,
+        message: buildWakeupText(chatId, raw.receipts)
+      };
+    }
+    await triggerManagerReceiptFlush(space, run, []);
+    return { chatId, delivered: false, held: false, count: 0, reason: 'manual', receipts: [] };
   };
 
   const ensureManagerSeat = async (
@@ -1692,12 +1932,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         kind,
         question: input.question,
         ...(input.options !== undefined ? { options: [...input.options] } : {}),
-        ...(input.requestedBySeatId !== undefined
-          ? { requestedBySeatId: input.requestedBySeatId }
-          : {}),
         metadata: {
           demandId,
           gateType,
+          ...(input.requestedBySeatId !== undefined
+            ? { requestedBySeatId: input.requestedBySeatId }
+            : {}),
           ...(input.askId !== undefined ? { askId: input.askId } : {})
         }
       });
@@ -1775,8 +2015,9 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
               )
               .map((message) => message.messageId)
           );
-          for (const id of [...inFlightReceiptMailIds]) {
-            if (!activeIds.has(id)) inFlightReceiptMailIds.delete(id);
+          const inFlight = getInFlightMailIds(spaceId);
+          for (const id of [...inFlight]) {
+            if (!activeIds.has(id)) inFlight.delete(id);
           }
           await broadcastManagerInboxUpdated(space, run);
           const typing = getTypingHoldForSpace(spaceId);
@@ -1799,12 +2040,13 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       void (async () => {
         try {
           const activeMails = await run.bus.listInbox(MANAGER_SEAT_ID);
+          const inFlight = getInFlightMailIds(spaceId);
           for (const message of activeMails) {
             if (
               message.status === 'active' &&
               message.subject.startsWith(RECEIPT_SUBJECT_PREFIX)
             ) {
-              inFlightReceiptMailIds.delete(message.messageId);
+              inFlight.delete(message.messageId);
             }
           }
           await broadcastManagerInboxUpdated(space, run);
@@ -1883,13 +2125,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     if (typing.active) return;
     void (async () => {
       try {
-        const run = await ensureRun(space);
-        const raw = await listManagerReceipts(run);
-        await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
-        if (raw.receipts.length > 0) {
-          for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
-          void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
-        }
+        await flushManagerInboxInternal(chatId);
       } catch {
         // Chat idle auto-flush is best effort.
       }
@@ -1926,13 +2162,44 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     }
     const run = await hub.openRun(space.runId, {
       defaultCwd: space.projectPath,
-      autoStart: true,
-      recover: true,
+      autoStart: false,
+      recover: false,
       defaultWakeQuietWindowMs: wakeupQuietWindowMs,
       formatSeatWakePrompt: formatSeatWakePromptForSpace(space.spaceId)
     });
+    for (const dispatch of await run.tasks.listDispatches()) {
+      if (dispatch.status === 'active') {
+        await run.tasks.fenceDispatch(dispatch.dispatchId, 'restart_recovery').catch(() => {});
+      }
+    }
+    const anchorIds = new Set(
+      Object.values(space.subtopics)
+        .map((subtopic) => subtopic.worktreeLeaseId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0)
+    );
+    for (const lease of await run.worktrees.listWorkspaceLeases()) {
+      if (lease.status !== 'active' || anchorIds.has(lease.leaseId)) continue;
+      await run.worktrees
+        .releaseWorkspace(lease.leaseId, { removeWorktree: false })
+        .catch(() => {});
+    }
+    for (const subtopic of Object.values(space.subtopics)) {
+      if (
+        subtopic.worktreeRemoved ||
+        subtopic.status === 'merged' ||
+        subtopic.status === 'archived'
+      ) {
+        continue;
+      }
+      const leaseId = subtopic.worktreeLeaseId;
+      if (!leaseId) continue;
+      const lease = await run.worktrees.getWorkspaceLease(leaseId).catch(() => null);
+      if (!lease || lease.status === 'active') continue;
+      await run.worktrees.reattachWorkspace(leaseId).catch(() => {});
+    }
     runs.set(space.spaceId, run);
     subscribeRunEvents(space, run);
+    await run.start({ defaultCwd: space.projectPath });
     return run;
   };
 
@@ -2200,6 +2467,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     space.demands[demandId] = demand;
     space.updatedAt = now;
     saveIndex();
+    if (demand.status === 'awaiting_plan') {
+      await syncOpenL3DemandGate(space, demandId, 'awaiting_plan', {
+        question: demand.goal || demand.title,
+        requestedBySeatId: MANAGER_SEAT_ID
+      });
+    }
     let managerChatId: string | null = null;
     if (destination !== 'memo') {
       const callerChatId = optionsForDemand.callerChatId?.trim();
@@ -2316,6 +2589,31 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     saveIndex();
     if (shouldArchiveEphemeral) {
       archiveEphemeralForDemand(space, demand);
+    }
+    if (demand.status === 'awaiting_plan') {
+      await syncOpenL3DemandGate(space, demandId, 'awaiting_plan', {
+        question: demand.goal || demand.title,
+        requestedBySeatId: MANAGER_SEAT_ID
+      });
+    } else if (demand.status === 'awaiting_merge') {
+      await syncOpenL3DemandGate(space, demandId, 'awaiting_merge', {
+        question: demand.planSummary ?? demand.goal ?? demand.title,
+        requestedBySeatId: MANAGER_SEAT_ID
+      });
+    } else if (demand.status === 'in_progress') {
+      await syncResolveL3DemandGates(
+        space,
+        demandId,
+        ['awaiting_plan'],
+        'Demand moved to in_progress'
+      );
+    } else if (demand.status === 'archived' || demand.status === 'done') {
+      await syncResolveL3DemandGates(
+        space,
+        demandId,
+        ['awaiting_plan', 'awaiting_merge', 'worker_ask'],
+        `Demand ${demand.status}`
+      );
     }
     let managerChatId: string | null = null;
     if (promoteRequested) {
@@ -2581,9 +2879,13 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     const demand = getDemandOrThrow(space, input.demandId);
     if (input.subtopicId) {
       const existing = getSubtopicOrThrow(space, input.subtopicId);
-      if (existing.worktreeRemoved || !fs.existsSync(path.join(existing.worktreePath, '.git'))) {
-        const run = await ensureRun(space);
-        const anchor = await ensureSubtopicAnchorLease(space, run, existing);
+      const run = await ensureRun(space);
+      const anchor = await ensureSubtopicAnchorLease(space, run, existing);
+      if (
+        anchor.status !== 'active' ||
+        existing.worktreeRemoved ||
+        !fs.existsSync(path.join(existing.worktreePath, '.git'))
+      ) {
         try {
           const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
           existing.worktreePath = reattached.lease.cwd;
@@ -2847,7 +3149,21 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           .inspectWorkspaceDiff(anchor.leaseId)
           .catch(() => null);
         if (liveDiff && !liveDiff.clean) {
-          await checkpointDirtyWorktreeBeforeMerge(subtopic.worktreePath, subtopic.branch);
+          const cp = await checkpointDirtyWorktreeBeforeMerge(
+            subtopic.worktreePath,
+            subtopic.branch
+          );
+          const verifyClean = await run.worktrees
+            .inspectWorkspaceDiff(anchor.leaseId)
+            .catch(() => null);
+          if (!cp.ok || (verifyClean !== null && !verifyClean.clean)) {
+            return {
+              ok: false,
+              error:
+                cp.error ?? 'Worktree still has uncommitted changes after checkpoint attempt',
+              merged: false
+            };
+          }
         }
       }
       await releaseOtherActiveLeasesOnWorktree(run, subtopic.worktreePath, anchor.leaseId);
@@ -2924,6 +3240,10 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
             }
           }
           saveIndex();
+          await syncOpenL3DemandGate(space, demand.demandId, 'awaiting_merge', {
+            question: demand.planSummary ?? demand.goal ?? demand.title,
+            requestedBySeatId: MANAGER_SEAT_ID
+          });
           return;
         }
       }
@@ -2960,6 +3280,10 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     }
     space.updatedAt = now;
     saveIndex();
+    await syncOpenL3DemandGate(space, demand.demandId, 'awaiting_merge', {
+      question: demand.planSummary ?? demand.goal ?? demand.title,
+      requestedBySeatId: MANAGER_SEAT_ID
+    });
   };
 
   const syncTaskExtrasFromPeer = (
@@ -3233,6 +3557,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     const run = await ensureRun(space);
     const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
     if (
+      anchor.status !== 'active' ||
       subtopic.worktreeRemoved ||
       !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
     ) {
@@ -3253,7 +3578,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     try {
       dispatchWorkspaceLease = await run.worktrees.acquireWorkspace({
         baseDir: space.projectPath,
-        ownerId: `${subtopic.subtopicId}:${profileId}`,
+        ownerId: `dispatch:${subtopic.subtopicId}:${profileId}:${randomUUID()}`,
         isolation: 'worktree',
         access: readOnly ? 'read-only' : 'full-access',
         branchName: subtopic.branch,
@@ -3263,10 +3588,13 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       });
     } catch (err) {
       if (err instanceof OrchestrationConflictError) {
-        throw conflict(
-          `Subtopic already has a running write role: ${err.message}`,
-          'subtopic_write_locked'
-        );
+        if (/already held/i.test(err.message)) {
+          throw conflict(
+            `Subtopic already has a running write role: ${err.message}`,
+            'subtopic_write_locked'
+          );
+        }
+        throw conflict(err.message, 'worktree_error');
       }
       throw conflict(
         err instanceof Error ? err.message : 'Unable to acquire subtopic worktree lease',
@@ -3734,12 +4062,13 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           );
       if (rework) {
         for (const subtopic of targets) {
+          const run = await ensureRun(space);
+          const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
           if (
+            anchor.status !== 'active' ||
             subtopic.worktreeRemoved ||
             !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
           ) {
-            const run = await ensureRun(space);
-            const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
             try {
               const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
               subtopic.worktreePath = reattached.lease.cwd;
@@ -3905,12 +4234,13 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       throw notFound(`Profile not found: ${profileId}`, 'profile_not_found');
     }
     const now = new Date().toISOString();
+    const run = await ensureRun(space);
+    const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
     if (
+      anchor.status !== 'active' ||
       subtopic.worktreeRemoved ||
       !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
     ) {
-      const run = await ensureRun(space);
-      const anchor = await ensureSubtopicAnchorLease(space, run, subtopic);
       try {
         const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
         subtopic.worktreePath = reattached.lease.cwd;
@@ -4545,9 +4875,13 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     let rehydrated = false;
     if (target.subtopic && target.space) {
       const subtopic = target.subtopic;
-      if (subtopic.worktreeRemoved || !fs.existsSync(path.join(subtopic.worktreePath, '.git'))) {
-        const run = await ensureRun(target.space);
-        const anchor = await ensureSubtopicAnchorLease(target.space, run, subtopic);
+      const run = await ensureRun(target.space);
+      const anchor = await ensureSubtopicAnchorLease(target.space, run, subtopic);
+      if (
+        anchor.status !== 'active' ||
+        subtopic.worktreeRemoved ||
+        !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
+      ) {
         try {
           const reattached = await run.worktrees.reattachWorkspace(anchor.leaseId);
           rehydrated = reattached.recreated || subtopic.worktreeRemoved;
@@ -7121,6 +7455,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         runs.delete(spaceId);
         typingHolds.delete(spaceId);
         l3ManagerTurnDepth.delete(spaceId);
+        inFlightReceiptMailIdsBySpace.delete(spaceId);
         await hub.deleteRun(space.runId);
         delete spaces[spaceId];
         saveIndex();
@@ -7517,113 +7852,21 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         }
         const chatId = body.chatId.trim();
         const reason = typeof body.reason === 'string' ? body.reason : null;
-        const space = findSpaceByManagerChat(chatId);
-        if (body.active === true) {
-          const ttlMs = Math.max(1, presenceTtlMs ?? 15_000);
-          const expiresAt = new Date(Date.now() + ttlMs).toISOString();
-          let presence: { active: boolean; reason: string | null; expiresAt: string | null };
-          let inboxCount = 0;
-          if (!space) {
-            unboundTypingHolds.set(chatId, { active: true, reason, expiresAt });
-            presence = { active: true, reason, expiresAt };
-          } else {
-            const run = await ensureRun(space);
-            await ensureManagerSeatIfPossible(space, run);
-            let updatedSeat: SeatDefinition | null = null;
-            try {
-              updatedSeat = await run.seats.setHold(MANAGER_SEAT_ID, true, {
-                reason: reason ?? 'typing',
-                ttlMs
-              });
-            } catch {
-              updatedSeat = null;
-            }
-            typingHolds.set(space.spaceId, {
-              active: true,
-              reason,
-              expiresAt: updatedSeat?.holdExpiresAt ?? expiresAt
-            });
-            const snapshot = await getManagerInboxSnapshot(chatId);
-            presence = getPresenceForChat(chatId, space);
-            inboxCount = typeof snapshot.count === 'number' ? snapshot.count : 0;
-          }
-          return { ok: true, chatId, active: true, presence, inboxCount };
-        }
-        let presence: { active: boolean; reason: string | null; expiresAt: string | null };
-        let flushResult: Record<string, unknown> | null = null;
-        let inboxCount = 0;
-        if (!space) {
-          unboundTypingHolds.delete(chatId);
-          presence = { active: false, reason: null, expiresAt: null };
-          const managerRunning = runtimeStatus.isRunning(chatId);
-          flushResult = {
-            chatId,
-            delivered: false,
-            held: managerRunning,
-            count: 0,
-            reason: 'presence_released',
-            receipts: []
-          };
-        } else {
-          const run = await ensureRun(space);
-          await ensureManagerSeatIfPossible(space, run);
-          typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
-          unboundTypingHolds.delete(chatId);
-          presence = getPresenceForChat(chatId, space);
-          const raw = await listManagerReceipts(run);
-          if (runtimeStatus.isRunning(chatId)) {
-            await run.seats
-              .setHold(MANAGER_SEAT_ID, true, { reason: 'chat_running' })
-              .catch(() => {});
-            flushResult = {
-              chatId,
-              delivered: false,
-              held: true,
-              count: raw.receipts.length,
-              reason: 'presence_released',
-              receipts: raw.receipts
-            };
-            inboxCount = raw.receipts.length;
-          } else {
-            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
-            if (raw.receipts.length > 0) {
-              for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
-              void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
-              flushResult = {
-                chatId,
-                delivered: true,
-                held: false,
-                count: raw.receipts.length,
-                reason: 'presence_released',
-                receipts: raw.receipts
-              };
-              inboxCount = 0;
-            } else {
-              flushResult = {
-                chatId,
-                delivered: false,
-                held: false,
-                count: 0,
-                reason: 'presence_released',
-                receipts: []
-              };
-            }
-          }
-        }
+        const result = await setManagerPresenceInternal(chatId, body.active, reason);
         return {
           ok: true,
           chatId,
-          active: false,
-          presence,
-          inboxCount,
-          ...(flushResult !== null
+          active: body.active,
+          presence: result.presence,
+          inboxCount: result.inboxCount,
+          ...(result.flushResult !== null
             ? {
-                flushed: flushResult.delivered,
-                delivered: flushResult.delivered,
-                held: flushResult.held,
-                count: flushResult.count,
-                receipts: flushResult.receipts,
-                result: flushResult
+                flushed: result.flushResult.delivered,
+                delivered: result.flushResult.delivered,
+                held: result.flushResult.held,
+                count: result.flushResult.count,
+                receipts: result.flushResult.receipts,
+                result: result.flushResult
               }
             : {})
         };
@@ -7644,71 +7887,18 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           throw badRequest('chatId must be a non-empty string');
         }
         const chatId = body.chatId.trim();
-        const space = findSpaceByManagerChat(chatId);
-        let result: Record<string, unknown>;
-        if (!space) {
-          unboundTypingHolds.delete(chatId);
-          const held = runtimeStatus.isRunning(chatId);
-          result = {
-            chatId,
-            delivered: false,
-            held,
-            count: 0,
-            reason: 'manual',
-            receipts: []
-          };
-        } else {
-          const run = await ensureRun(space);
-          await ensureManagerSeatIfPossible(space, run);
-          const raw = await listManagerReceipts(run);
-          if (runtimeStatus.isRunning(chatId)) {
-            result = {
-              chatId,
-              delivered: false,
-              held: true,
-              count: raw.receipts.length,
-              reason: 'manual',
-              receipts: raw.receipts
-            };
-          } else {
-            typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
-            unboundTypingHolds.delete(chatId);
-            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
-            if (raw.receipts.length > 0) {
-              for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
-              void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
-              result = {
-                chatId,
-                delivered: true,
-                held: false,
-                count: raw.receipts.length,
-                reason: 'manual',
-                receipts: raw.receipts,
-                message: buildWakeupText(chatId, raw.receipts)
-              };
-            } else {
-              result = {
-                chatId,
-                delivered: false,
-                held: false,
-                count: 0,
-                reason: 'manual',
-                receipts: []
-              };
-            }
-          }
-        }
+        const result = await flushManagerInboxInternal(chatId);
         const snapshot = await getManagerInboxSnapshot(chatId);
         const inbox = Array.isArray(snapshot.receipts)
           ? (snapshot.receipts as WakeupReceipt[])
           : [];
         return {
           chatId,
-          flushed: result.delivered === true,
-          delivered: result.delivered === true,
-          held: result.held === true,
-          count: typeof result.count === 'number' ? result.count : 0,
-          message: typeof result.message === 'string' ? result.message : null,
+          flushed: result.delivered,
+          delivered: result.delivered,
+          held: result.held,
+          count: result.count,
+          message: result.message ?? null,
           inbox,
           inboxCount: inbox.length,
           presence: snapshot.presence,
@@ -8182,6 +8372,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           demand.archivedAt = now;
           demand.updatedAt = now;
           archiveEphemeralForDemand(space, demand);
+          await syncResolveL3DemandGates(
+            space,
+            demandId,
+            ['awaiting_plan', 'awaiting_merge', 'worker_ask'],
+            'Demand archived'
+          );
         } else if (action === 'reopen') {
           demand.status = 'in_progress';
           demand.archivedAt = null;
@@ -8917,56 +9113,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         if (typeof body.active !== 'boolean') throw badRequest('active must be a boolean');
         const chatId = body.chatId.trim();
         const reason = typeof body.reason === 'string' ? body.reason : null;
-        const space = findSpaceByManagerChat(chatId);
-        if (body.active === true) {
-          const ttlMs = Math.max(1, presenceTtlMs ?? 15_000);
-          const expiresAt = new Date(Date.now() + ttlMs).toISOString();
-          if (!space) {
-            unboundTypingHolds.set(chatId, { active: true, reason, expiresAt });
-          } else {
-            const run = await ensureRun(space);
-            await ensureManagerSeatIfPossible(space, run);
-            let updatedSeat: SeatDefinition | null = null;
-            try {
-              updatedSeat = await run.seats.setHold(MANAGER_SEAT_ID, true, {
-                reason: reason ?? 'typing',
-                ttlMs
-              });
-            } catch {
-              updatedSeat = null;
-            }
-            typingHolds.set(space.spaceId, {
-              active: true,
-              reason,
-              expiresAt: updatedSeat?.holdExpiresAt ?? expiresAt
-            });
-          }
-        } else if (!space) {
-          unboundTypingHolds.delete(chatId);
-        } else {
-          const run = await ensureRun(space);
-          await ensureManagerSeatIfPossible(space, run);
-          typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
-          unboundTypingHolds.delete(chatId);
-          const raw = await listManagerReceipts(run);
-          if (runtimeStatus.isRunning(chatId)) {
-            await run.seats
-              .setHold(MANAGER_SEAT_ID, true, { reason: 'chat_running' })
-              .catch(() => {});
-          } else {
-            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
-            if (raw.receipts.length > 0) {
-              for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
-              void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
-            }
-          }
-        }
-        const snapshot = await getManagerInboxSnapshot(chatId);
+        const result = await setManagerPresenceInternal(chatId, body.active, reason);
         return {
           ok: true,
           data: {
             ok: true,
-            parkedCount: typeof snapshot.count === 'number' ? snapshot.count : 0
+            parkedCount: result.inboxCount
           }
         };
       });
@@ -9001,60 +9153,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           throw badRequest('chatId is required');
         }
         const chatId = body.chatId.trim();
-        const space = findSpaceByManagerChat(chatId);
-        let result: Record<string, unknown>;
-        if (!space) {
-          unboundTypingHolds.delete(chatId);
-          const held = runtimeStatus.isRunning(chatId);
-          result = {
-            chatId,
-            delivered: false,
-            held,
-            count: 0,
-            reason: 'manual',
-            receipts: []
-          };
-        } else {
-          const run = await ensureRun(space);
-          await ensureManagerSeatIfPossible(space, run);
-          const raw = await listManagerReceipts(run);
-          if (runtimeStatus.isRunning(chatId)) {
-            result = {
-              chatId,
-              delivered: false,
-              held: true,
-              count: raw.receipts.length,
-              reason: 'manual',
-              receipts: raw.receipts
-            };
-          } else {
-            typingHolds.set(space.spaceId, { active: false, reason: null, expiresAt: null });
-            unboundTypingHolds.delete(chatId);
-            await run.seats.setHold(MANAGER_SEAT_ID, false).catch(() => {});
-            if (raw.receipts.length > 0) {
-              for (const id of raw.mailIds) inFlightReceiptMailIds.add(id);
-              void run.flushSeatWake(MANAGER_SEAT_ID, { releaseHold: true }).catch(() => {});
-              result = {
-                chatId,
-                delivered: true,
-                held: false,
-                count: raw.receipts.length,
-                reason: 'manual',
-                receipts: raw.receipts,
-                message: buildWakeupText(chatId, raw.receipts)
-              };
-            } else {
-              result = {
-                chatId,
-                delivered: false,
-                held: false,
-                count: 0,
-                reason: 'manual',
-                receipts: []
-              };
-            }
-          }
-        }
+        const result = await flushManagerInboxInternal(chatId);
         publishUiEvent('chats.changed', { chatId });
         return { ok: true, data: result };
       });
@@ -9533,7 +9632,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         }
       }
       runEventUnsubscribers.clear();
-      inFlightReceiptMailIds.clear();
+      inFlightReceiptMailIdsBySpace.clear();
       l3ManagerTurnDepth.clear();
       typingHolds.clear();
       unboundTypingHolds.clear();

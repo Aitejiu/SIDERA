@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createFakeRuntime } from '@sidera/agent';
+import { createFakeActorHost, type ActorPort } from '@sidera/orchestration';
 import { createSideraServer, type SideraServerInstance } from '../src/index.js';
 import {
   cleanupTempDirs,
@@ -68,8 +69,10 @@ async function startServer(options: {
   readonly fakeRuntime?: ReturnType<typeof createFakeRuntime>;
   readonly wakeupQuietWindowMs?: number;
   readonly presenceTtlMs?: number;
+  readonly dataDir?: string;
+  readonly actorHost?: ActorPort;
 }) {
-  const dataDir = makeTempDir('sdr-step2b-data-');
+  const dataDir = options.dataDir ?? makeTempDir('sdr-step2b-data-');
   const defaultWorkspaceCwd = makeTempDir('sdr-step2b-cwd-');
   const fakeRuntime = options.fakeRuntime ?? createFakeRuntime();
   const server = await createSideraServer({
@@ -77,6 +80,7 @@ async function startServer(options: {
     defaultWorkspaceCwd,
     runtimeEngine: createStubRuntimeEngine(),
     runtimePort: fakeRuntime,
+    ...(options.actorHost !== undefined ? { actorHost: options.actorHost } : {}),
     ...(options.wakeupQuietWindowMs !== undefined
       ? { wakeupQuietWindowMs: options.wakeupQuietWindowMs }
       : {}),
@@ -752,5 +756,733 @@ describe('Step 2B task-space on L3 OrchestrationHub', () => {
         (gate) => gate.gateId === mergeGate!.gateId
       )
     ).toMatchObject({ status: 'resolved', resolvedBy: 'human' });
+  }, 30_000);
+
+  it('CR-01: preserves uncommitted worktree files when git checkpoint fails before merge', async () => {
+    const { repoDir } = createTempGitRepo('sdr-step2b-cr01-repo-');
+    const { server, app, dataDir } = await startServer({ wakeupQuietWindowMs: 40 });
+    const spaceRes = await app.inject({
+      method: 'POST',
+      url: '/api/task-spaces',
+      payload: {
+        title: 'CR01 Space',
+        projectPath: repoDir,
+        autonomyMode: 'auto_until_merge_gate'
+      }
+    });
+    expect(spaceRes.statusCode).toBe(201);
+    const spaceId = spaceRes.json().spaceId as string;
+    const runId = spaceRes.json().space.runId as string;
+    const managerRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/open-manager`
+    });
+    const managerChatId = managerRes.json().chatId as string;
+    const demandRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/demands`,
+      payload: { destination: 'manager', title: 'CR01 Demand', goal: 'protect dirty files' }
+    });
+    const demandId = demandRes.json().demandId as string;
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+      return detail.json().running === false;
+    });
+    const subtopicRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/subtopics`,
+      payload: { demandId, title: 'CR01 Dirty Worktree' }
+    });
+    const subtopicId = subtopicRes.json().subtopicId as string;
+    const worktreePath = subtopicRes.json().worktreePath as string;
+    const dirtyFile = path.join(worktreePath, 'dirty-uncommitted.txt');
+    writeFile(dirtyFile, 'must survive failed checkpoint\n');
+
+    const gitDirRaw = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--git-dir'], {
+      encoding: 'utf8'
+    }).trim();
+    const gitDir = path.resolve(worktreePath, gitDirRaw);
+    const lockFile = path.join(gitDir, 'index.lock');
+    writeFile(lockFile, 'locked\n');
+
+    const cliHeaders = { 'x-sidera-cli-token': server.composition.cliToken } as const;
+    const openGate = await app.inject({
+      method: 'POST',
+      url: '/api/cli/demand/open-gate',
+      headers: cliHeaders,
+      payload: { asChatId: managerChatId, spaceId, demandId, kind: 'awaiting_merge' }
+    });
+    expect(openGate.statusCode).toBe(200);
+    const resolve = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/demands/${demandId}/resolve-gate`,
+      payload: { decision: 'approve' }
+    });
+    expect(resolve.statusCode).toBe(409);
+    expect(resolve.json().error).toBe('merge_conflict');
+    expect(fs.existsSync(path.join(worktreePath, '.git'))).toBe(true);
+    expect(fs.existsSync(dirtyFile)).toBe(true);
+    expect(fs.readFileSync(dirtyFile, 'utf8')).toBe('must survive failed checkpoint\n');
+    const state = readRunState(dataDir, runId);
+    const gate = (Object.values(state.gates ?? {}) as Array<Record<string, any>>).find(
+      (entry) =>
+        entry.metadata?.demandId === demandId && entry.metadata?.gateType === 'awaiting_merge'
+    );
+    expect(gate).toMatchObject({ status: 'pending' });
+    expect(readEvents(dataDir, runId).some((event) => event.kind === 'workspace_merged')).toBe(
+      false
+    );
+    expect(subtopicId.length).toBeGreaterThan(0);
+  }, 30_000);
+
+  it('CR-02: reactivates dirty archived/restarted anchors and locks same-profile concurrent dispatch', async () => {
+    // ① Dirty archive preserves worktree and subsequent dispatch succeeds.
+    {
+      const { repoDir } = createTempGitRepo('sdr-step2b-cr02-dirty-repo-');
+      const fakeRuntime = createFakeRuntime({
+        turns: [{ matchText: '[cr02-dirty]', replyText: 'dirty archive dispatch done' }]
+      });
+      const { app } = await startServer({ fakeRuntime, wakeupQuietWindowMs: 40 });
+      const spaceRes = await app.inject({
+        method: 'POST',
+        url: '/api/task-spaces',
+        payload: { title: 'CR02 Dirty Space', projectPath: repoDir, autonomyMode: 'auto_until_merge_gate' }
+      });
+      const spaceId = spaceRes.json().spaceId as string;
+      const managerRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/open-manager`
+      });
+      const managerChatId = managerRes.json().chatId as string;
+      const demandRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/demands`,
+        payload: { destination: 'manager', title: 'CR02 Dirty Demand' }
+      });
+      const demandId = demandRes.json().demandId as string;
+      await waitForCondition(async () => {
+        const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+        return detail.json().running === false;
+      });
+      const subtopicRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/subtopics`,
+        payload: { demandId, title: 'CR02 Dirty Subtopic' }
+      });
+      const subtopicId = subtopicRes.json().subtopicId as string;
+      const branch = subtopicRes.json().branch as string;
+      const worktreePath = subtopicRes.json().worktreePath as string;
+      const dirtyFile = path.join(worktreePath, 'dirty-archive.txt');
+      writeFile(dirtyFile, 'keep dirty worktree\n');
+      const archiveRes = await app.inject({
+        method: 'POST',
+        url: '/api/cli/worktrees/archive-branch',
+        payload: { project: repoDir, branch, releaseWorktree: true }
+      });
+      expect(archiveRes.statusCode).toBe(200);
+      expect(archiveRes.json().data).toMatchObject({
+        worktreeReleased: false,
+        releaseSkipReason: 'worktree_dirty'
+      });
+      const dispatchRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/subtopics/${subtopicId}/dispatch`,
+        payload: { profileId: 'coder', prompt: '[cr02-dirty] dispatch after dirty archive' }
+      });
+      expect(dispatchRes.statusCode).toBe(202);
+      await waitForCondition(async () => {
+        const snapshot = await app.inject({ method: 'GET', url: `/api/task-spaces/${spaceId}` });
+        const subtopic = (snapshot.json().subtopics as Array<Record<string, any>>).find(
+          (entry) => entry.subtopicId === subtopicId
+        );
+        return subtopic?.sessions?.coder?.status === 'completed';
+      });
+      expect(fs.existsSync(dirtyFile)).toBe(true);
+      expect(fs.readFileSync(dirtyFile, 'utf8')).toBe('keep dirty worktree\n');
+    }
+
+    // ② Cold restart preserves clean active subtopic worktree and allows dispatch.
+    {
+      const { repoDir } = createTempGitRepo('sdr-step2b-cr02-restart-repo-');
+      const first = await startServer({
+        fakeRuntime: createFakeRuntime(),
+        wakeupQuietWindowMs: 40
+      });
+      const spaceRes = await first.app.inject({
+        method: 'POST',
+        url: '/api/task-spaces',
+        payload: { title: 'CR02 Restart Space', projectPath: repoDir, autonomyMode: 'auto_until_merge_gate' }
+      });
+      const spaceId = spaceRes.json().spaceId as string;
+      const runId = spaceRes.json().space.runId as string;
+      const managerRes = await first.app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/open-manager`
+      });
+      const managerChatId = managerRes.json().chatId as string;
+      const demandRes = await first.app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/demands`,
+        payload: { destination: 'manager', title: 'CR02 Restart Demand' }
+      });
+      const demandId = demandRes.json().demandId as string;
+      await waitForCondition(async () => {
+        const detail = await first.app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+        return detail.json().running === false;
+      });
+      const subtopicRes = await first.app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/subtopics`,
+        payload: { demandId, title: 'CR02 Restart Subtopic' }
+      });
+      const subtopicId = subtopicRes.json().subtopicId as string;
+      const branch = subtopicRes.json().branch as string;
+      const worktreePath = subtopicRes.json().worktreePath as string;
+      expect(fs.existsSync(path.join(worktreePath, '.git'))).toBe(true);
+      await first.server.close();
+
+      const second = await startServer({
+        dataDir: first.dataDir,
+        fakeRuntime: createFakeRuntime({
+          turns: [{ matchText: '[cr02-restart]', replyText: 'restart dispatch done' }]
+        }),
+        wakeupQuietWindowMs: 40
+      });
+      const reopened = await second.app.inject({
+        method: 'GET',
+        url: `/api/task-spaces/${spaceId}`
+      });
+      expect(reopened.statusCode).toBe(200);
+      expect(fs.existsSync(path.join(worktreePath, '.git'))).toBe(true);
+      const state = readRunState(first.dataDir, runId);
+      const anchorLease = (Object.values(state.workspaceLeases ?? {}) as Array<Record<string, any>>).find(
+        (lease) => lease.branchName === branch && lease.ownerId === subtopicId
+      );
+      expect(anchorLease).toMatchObject({ status: 'active' });
+      const dispatchRes = await second.app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/subtopics/${subtopicId}/dispatch`,
+        payload: { profileId: 'coder', prompt: '[cr02-restart] continue after restart' }
+      });
+      expect(dispatchRes.statusCode).toBe(202);
+      await waitForCondition(async () => {
+        const snapshot = await second.app.inject({ method: 'GET', url: `/api/task-spaces/${spaceId}` });
+        const subtopic = (snapshot.json().subtopics as Array<Record<string, any>>).find(
+          (entry) => entry.subtopicId === subtopicId
+        );
+        return subtopic?.sessions?.coder?.status === 'completed';
+      });
+    }
+
+    // ③ Same-profile concurrent dispatch is rejected by the unique L3 dispatch ownerId.
+    {
+      const { repoDir } = createTempGitRepo('sdr-step2b-cr02-lock-repo-');
+      const fakeRuntime = createFakeRuntime({
+        turns: [
+          {
+            matchText: '[cr02-concurrent]',
+            barrierId: 'cr02-concurrent-barrier',
+            replyText: 'concurrent done'
+          }
+        ]
+      });
+      const { server, app, dataDir } = await startServer({ fakeRuntime, wakeupQuietWindowMs: 40 });
+      const spaceRes = await app.inject({
+        method: 'POST',
+        url: '/api/task-spaces',
+        payload: { title: 'CR02 Lock Space', projectPath: repoDir, autonomyMode: 'auto_until_merge_gate' }
+      });
+      const spaceId = spaceRes.json().spaceId as string;
+      const runId = spaceRes.json().space.runId as string;
+      const managerRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/open-manager`
+      });
+      const managerChatId = managerRes.json().chatId as string;
+      const demandRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/demands`,
+        payload: { destination: 'manager', title: 'CR02 Lock Demand' }
+      });
+      const demandId = demandRes.json().demandId as string;
+      await waitForCondition(async () => {
+        const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+        return detail.json().running === false;
+      });
+      const subtopicRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/subtopics`,
+        payload: { demandId, title: 'CR02 Lock Subtopic' }
+      });
+      const subtopicId = subtopicRes.json().subtopicId as string;
+      const firstDispatch = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/subtopics/${subtopicId}/dispatch`,
+        payload: { profileId: 'coder', prompt: '[cr02-concurrent] first' }
+      });
+      expect(firstDispatch.statusCode).toBe(202);
+      const coderChatId = firstDispatch.json().chatId as string;
+      await fakeRuntime.waitForBarrier('cr02-concurrent-barrier', 6000);
+      // Simulate the pre-beginExternalTurn window where runtimeStatus has not flipped yet.
+      server.composition.runtimeStatus.markRunning(coderChatId, false);
+      const secondDispatch = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/subtopics/${subtopicId}/dispatch`,
+        payload: { profileId: 'coder', prompt: '[cr02-concurrent] second' }
+      });
+      expect(secondDispatch.statusCode).toBe(409);
+      expect(secondDispatch.json().error).toBe('subtopic_write_locked');
+      fakeRuntime.releaseBarrier('cr02-concurrent-barrier');
+      await waitForCondition(async () => {
+        const snapshot = await app.inject({ method: 'GET', url: `/api/task-spaces/${spaceId}` });
+        const subtopic = (snapshot.json().subtopics as Array<Record<string, any>>).find(
+          (entry) => entry.subtopicId === subtopicId
+        );
+        return subtopic?.sessions?.coder?.status === 'completed';
+      });
+      const state = readRunState(dataDir, runId);
+      const coderLeases = (Object.values(state.workspaceLeases ?? {}) as Array<Record<string, any>>).filter(
+        (lease) => String(lease.ownerId ?? '').startsWith(`dispatch:${subtopicId}:coder:`)
+      );
+      expect(coderLeases).toHaveLength(1);
+    }
+  }, 40_000);
+
+  it('CR-03: mirrors built-in demand gates without spurious L3 wake turns and keeps worker_ask single-turn', async () => {
+    const { repoDir } = createTempGitRepo('sdr-step2b-cr03-repo-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        { matchText: 'CR03 Plan Demand', replyText: 'plan demand created reply' },
+        { matchText: 'CR03 Plan Demand', replyText: 'plan approved reply' },
+        { matchText: '[cr03-ask]', replyText: 'cr03 initial worker done' },
+        { matchText: 'Choose A', replyText: 'cr03 reply worker done' }
+      ]
+    });
+    const { server, app, dataDir } = await startServer({
+      fakeRuntime,
+      wakeupQuietWindowMs: 40
+    });
+    const spaceRes = await app.inject({
+      method: 'POST',
+      url: '/api/task-spaces',
+      payload: {
+        title: 'CR03 Space',
+        projectPath: repoDir,
+        autonomyMode: 'plan_then_merge_gate'
+      }
+    });
+    expect(spaceRes.statusCode).toBe(201);
+    const spaceId = spaceRes.json().spaceId as string;
+    const runId = spaceRes.json().space.runId as string;
+    const managerRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/open-manager`
+    });
+    const managerChatId = managerRes.json().chatId as string;
+    const demandRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/demands`,
+      payload: { destination: 'manager', title: 'CR03 Plan Demand', goal: 'CR03 plan goal' }
+    });
+    expect(demandRes.statusCode).toBe(200);
+    const demandId = demandRes.json().demandId as string;
+    expect(demandRes.json().demand.status).toBe('awaiting_plan');
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+      return detail.json().running === false && detail.json().state.turnCount >= 1;
+    });
+    const statePlanPending = readRunState(dataDir, runId);
+    const planGate = (Object.values(statePlanPending.gates ?? {}) as Array<Record<string, any>>).find(
+      (gate) =>
+        gate.status === 'pending' &&
+        gate.kind === 'approval' &&
+        gate.metadata?.demandId === demandId &&
+        gate.metadata?.gateType === 'awaiting_plan'
+    );
+    expect(planGate).toBeTruthy();
+    const managerBeforeApprove = (
+      await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` })
+    ).json().ledger.length as number;
+    const approvePlan = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/demands/${demandId}/resolve-gate`,
+      payload: { decision: 'approve' }
+    });
+    expect(approvePlan.statusCode).toBe(200);
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+      return (
+        detail.json().running === false &&
+        (detail.json().ledger.length as number) === managerBeforeApprove + 1
+      );
+    }, 6000);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const managerAfterApprove = await app.inject({
+      method: 'GET',
+      url: `/api/chats/${managerChatId}`
+    });
+    expect(managerAfterApprove.json().ledger).toHaveLength(managerBeforeApprove + 1);
+    expect(JSON.stringify(managerAfterApprove.json().ledger)).not.toContain('# Orchestration Wake');
+    const statePlanResolved = readRunState(dataDir, runId);
+    expect(
+      (Object.values(statePlanResolved.gates ?? {}) as Array<Record<string, any>>).find(
+        (gate) => gate.gateId === planGate!.gateId
+      )
+    ).toMatchObject({ status: 'resolved', resolvedBy: 'human' });
+
+    // Suppress manager wakeups while testing the worker_ask single leased turn.
+    await app.inject({
+      method: 'POST',
+      url: '/api/task-spaces/presence',
+      payload: { chatId: managerChatId, active: true, reason: 'typing' }
+    });
+    const subtopicRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/subtopics`,
+      payload: { demandId, title: 'CR03 Ask Subtopic' }
+    });
+    const subtopicId = subtopicRes.json().subtopicId as string;
+    const dispatchRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/subtopics/${subtopicId}/dispatch`,
+      payload: { profileId: 'coder', prompt: '[cr03-ask] initial work' }
+    });
+    expect(dispatchRes.statusCode).toBe(202);
+    const coderChatId = dispatchRes.json().chatId as string;
+    await waitForCondition(async () => {
+      const snapshot = await app.inject({ method: 'GET', url: `/api/task-spaces/${spaceId}` });
+      const subtopic = (snapshot.json().subtopics as Array<Record<string, any>>).find(
+        (entry) => entry.subtopicId === subtopicId
+      );
+      return subtopic?.sessions?.coder?.status === 'completed';
+    });
+    const cliHeaders = { 'x-sidera-cli-token': server.composition.cliToken } as const;
+    const askRes = await app.inject({
+      method: 'POST',
+      url: '/api/cli/dispatch/ask',
+      headers: cliHeaders,
+      payload: {
+        asChatId: coderChatId,
+        spaceId,
+        subtopicId,
+        question: 'CR03 question?',
+        options: ['A', 'B']
+      }
+    });
+    expect(askRes.statusCode).toBe(200);
+    const askId = askRes.json().askId as string;
+    const stateAskPending = readRunState(dataDir, runId);
+    const askGate = (Object.values(stateAskPending.gates ?? {}) as Array<Record<string, any>>).find(
+      (gate) =>
+        gate.status === 'pending' &&
+        gate.kind === 'clarification' &&
+        gate.metadata?.demandId === demandId &&
+        gate.metadata?.gateType === 'worker_ask'
+    );
+    expect(askGate).toBeTruthy();
+    expect(askGate!.requestedBySeatId).toBeUndefined();
+    expect(askGate!.metadata?.requestedBySeatId).toBe(`peer:${subtopicId}:coder`);
+
+    const replyRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/demands/${demandId}/resolve-gate`,
+      payload: { decision: 'reply', reply: 'Choose A', askId }
+    });
+    expect(replyRes.statusCode).toBe(200);
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${coderChatId}` });
+      return detail.json().running === false && detail.json().state.turnCount >= 2;
+    }, 6000);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const coderDetail = await app.inject({ method: 'GET', url: `/api/chats/${coderChatId}` });
+    expect(coderDetail.json().state.turnCount).toBe(2);
+    expect(coderDetail.json().ledger).toHaveLength(2);
+    expect(JSON.stringify(coderDetail.json().ledger)).not.toContain('# Orchestration Wake');
+    expect(fakeRuntime.getPrompts().filter((prompt) => prompt.includes('Choose A'))).toHaveLength(1);
+    const stateAskResolved = readRunState(dataDir, runId);
+    expect(
+      (Object.values(stateAskResolved.gates ?? {}) as Array<Record<string, any>>).find(
+        (gate) => gate.gateId === askGate!.gateId
+      )
+    ).toMatchObject({ status: 'resolved', resolvedBy: 'human' });
+    const coderLeases = (Object.values(stateAskResolved.workspaceLeases ?? {}) as Array<
+      Record<string, any>
+    >).filter((lease) => String(lease.ownerId ?? '').startsWith(`dispatch:${subtopicId}:coder:`));
+    expect(coderLeases).toHaveLength(2);
+  }, 30_000);
+
+  it('CR-04: routes enqueue_if_busy bound-session wake to L2 enqueue without fake idle/terminal records', async () => {
+    const { repoDir } = createTempGitRepo('sdr-step2b-cr04-repo-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        {
+          matchText: '[cr04-human]',
+          replyText: 'cr04 human reply',
+          barrierId: 'cr04-human-barrier'
+        },
+        { matchText: 'CR04 enqueue wake while busy', replyText: 'cr04 queued wake done' }
+      ]
+    });
+    const { server, app } = await startServer({
+      fakeRuntime,
+      actorHost: createFakeActorHost(),
+      wakeupQuietWindowMs: 40
+    });
+    const spaceRes = await app.inject({
+      method: 'POST',
+      url: '/api/task-spaces',
+      payload: {
+        title: 'CR04 Space',
+        projectPath: repoDir,
+        autonomyMode: 'auto_until_merge_gate'
+      }
+    });
+    expect(spaceRes.statusCode).toBe(201);
+    const spaceId = spaceRes.json().spaceId as string;
+    const runId = spaceRes.json().space.runId as string;
+    const managerRes = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/open-manager`
+    });
+    const managerChatId = managerRes.json().chatId as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${spaceId}/demands`,
+      payload: { destination: 'manager', title: 'CR04 Demand' }
+    });
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+      return detail.json().running === false && detail.json().state.turnCount >= 1;
+    });
+    const recordsBefore = await app.inject({
+      method: 'GET',
+      url: `/api/chats/${managerChatId}/records?limit=1000`
+    });
+    const terminalBefore = (
+      recordsBefore.json().data.records as Array<Record<string, any>>
+    ).filter((record) => record.kind === 'terminal').length;
+
+    const humanTurn = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${managerChatId}/messages`,
+      payload: { text: '[cr04-human] busy human turn' }
+    });
+    expect(humanTurn.statusCode).toBe(202);
+    await fakeRuntime.waitForBarrier('cr04-human-barrier', 6000);
+
+    const run = await server.composition.hub.openRun(runId);
+    await run.seats.setHold('manager', false);
+    const wakeResult = await run.wakeSeat('manager', {
+      prompt: 'CR04 enqueue wake while busy'
+    });
+    expect(wakeResult).toMatchObject({ outcome: 'queued' });
+
+    await waitForCondition(async () => {
+      const inputsRes = await app.inject({
+        method: 'GET',
+        url: `/api/chats/${managerChatId}/inputs`
+      });
+      const rows = inputsRes.json().data as Array<Record<string, any>>;
+      return rows.some(
+        (row) => row.text === 'CR04 enqueue wake while busy' && row.status === 'queued'
+      );
+    });
+    const inputsDuringBusy = (
+      await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}/inputs` })
+    ).json().data as Array<Record<string, any>>;
+    expect(
+      inputsDuringBusy.filter((row) => row.text === 'CR04 enqueue wake while busy')
+    ).toHaveLength(1);
+    const recordsDuringBusy = (
+      await app.inject({
+        method: 'GET',
+        url: `/api/chats/${managerChatId}/records?limit=1000`
+      })
+    ).json().data.records as Array<Record<string, any>>;
+    expect(recordsDuringBusy.filter((record) => record.kind === 'terminal')).toHaveLength(
+      terminalBefore
+    );
+    const chatDuringBusy = await app.inject({
+      method: 'GET',
+      url: `/api/chats/${managerChatId}`
+    });
+    expect(chatDuringBusy.json().running).toBe(true);
+
+    fakeRuntime.releaseBarrier('cr04-human-barrier');
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+      if (detail.json().running || detail.json().state.turnCount < 2) return false;
+      const inputsRes = await app.inject({
+        method: 'GET',
+        url: `/api/chats/${managerChatId}/inputs`
+      });
+      const rows = inputsRes.json().data as Array<Record<string, any>>;
+      return rows.some(
+        (row) => row.text === 'CR04 enqueue wake while busy' && row.status === 'succeeded'
+      );
+    }, 8000);
+    expect(
+      fakeRuntime
+        .getPrompts()
+        .filter((prompt) => prompt === 'CR04 enqueue wake while busy')
+    ).toHaveLength(1);
+    const finalInputs = (
+      await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}/inputs` })
+    ).json().data as Array<Record<string, any>>;
+    expect(
+      finalInputs.filter((row) => row.text === 'CR04 enqueue wake while busy')
+    ).toHaveLength(1);
+    const finalRecords = (
+      await app.inject({
+        method: 'GET',
+        url: `/api/chats/${managerChatId}/records?limit=1000`
+      })
+    ).json().data.records as Array<Record<string, any>>;
+    expect(
+      finalRecords.some(
+        (record) =>
+          record.kind === 'reply.delta' && record.data?.delta === 'cr04 queued wake done'
+      )
+    ).toBe(true);
+  }, 30_000);
+
+  it('CR-05: isolates in-flight receipt mail ids per Task Space across concurrent wakeups', async () => {
+    const { repoDir: repoA } = createTempGitRepo('sdr-step2b-cr05-repo-a-');
+    const { repoDir: repoB } = createTempGitRepo('sdr-step2b-cr05-repo-b-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        { matchText: '[cr05-a]', replyText: 'CR05 A worker done' },
+        { matchText: '[cr05-b]', replyText: 'CR05 B worker done' },
+        {
+          matchText: 'CR05 A worker done',
+          replyText: 'cr05 A wake done',
+          barrierId: 'cr05-wake-a'
+        },
+        {
+          matchText: 'CR05 B worker done',
+          replyText: 'cr05 B wake done',
+          barrierId: 'cr05-wake-b'
+        }
+      ]
+    });
+    const { app, dataDir, fakeRuntime: runtime } = await startServer({
+      fakeRuntime,
+      wakeupQuietWindowMs: 40
+    });
+    const setupSpace = async (label: string, projectPath: string) => {
+      const spaceRes = await app.inject({
+        method: 'POST',
+        url: '/api/task-spaces',
+        payload: {
+          title: `CR05 ${label} Space`,
+          projectPath,
+          autonomyMode: 'auto_until_merge_gate'
+        }
+      });
+      expect(spaceRes.statusCode).toBe(201);
+      const spaceId = spaceRes.json().spaceId as string;
+      const runId = spaceRes.json().space.runId as string;
+      const managerRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/open-manager`
+      });
+      const managerChatId = managerRes.json().chatId as string;
+      const demandRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/demands`,
+        payload: { destination: 'manager', title: `CR05 ${label} Demand` }
+      });
+      const demandId = demandRes.json().demandId as string;
+      await waitForCondition(async () => {
+        const detail = await app.inject({ method: 'GET', url: `/api/chats/${managerChatId}` });
+        return detail.json().running === false;
+      });
+      const subtopicRes = await app.inject({
+        method: 'POST',
+        url: `/api/task-spaces/${spaceId}/subtopics`,
+        payload: { demandId, title: `CR05 ${label} Subtopic` }
+      });
+      return {
+        spaceId,
+        runId,
+        managerChatId,
+        subtopicId: subtopicRes.json().subtopicId as string
+      };
+    };
+    const a = await setupSpace('A', repoA);
+    const b = await setupSpace('B', repoB);
+    const dispatchA = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${a.spaceId}/subtopics/${a.subtopicId}/dispatch`,
+      payload: { profileId: 'coder', prompt: '[cr05-a] run' }
+    });
+    expect(dispatchA.statusCode).toBe(202);
+    const dispatchB = await app.inject({
+      method: 'POST',
+      url: `/api/task-spaces/${b.spaceId}/subtopics/${b.subtopicId}/dispatch`,
+      payload: { profileId: 'coder', prompt: '[cr05-b] run' }
+    });
+    expect(dispatchB.statusCode).toBe(202);
+    await runtime.waitForBarrier('cr05-wake-a', 6000);
+    await runtime.waitForBarrier('cr05-wake-b', 6000);
+
+    const mailboxA = readMailbox(dataDir, a.runId, 'manager');
+    const mailboxB = readMailbox(dataDir, b.runId, 'manager');
+    expect(
+      mailboxA.filter(
+        (mail) =>
+          mail.status === 'active' && String(mail.subject ?? '').startsWith('sidera_receipt:')
+      )
+    ).toHaveLength(1);
+    expect(
+      mailboxB.filter(
+        (mail) =>
+          mail.status === 'active' && String(mail.subject ?? '').startsWith('sidera_receipt:')
+      )
+    ).toHaveLength(1);
+
+    runtime.releaseBarrier('cr05-wake-a');
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${a.managerChatId}` });
+      if (detail.json().running) return false;
+      const mailbox = readMailbox(dataDir, a.runId, 'manager');
+      return mailbox.some(
+        (mail) =>
+          String(mail.subject ?? '').startsWith('sidera_receipt:') && mail.status === 'settled'
+      );
+    }, 6000);
+    const bStillRunning = await app.inject({
+      method: 'GET',
+      url: `/api/chats/${b.managerChatId}`
+    });
+    expect(bStillRunning.json().running).toBe(true);
+    const inboxBWhileACompleted = await app.inject({
+      method: 'GET',
+      url: `/api/task-spaces/inbox?chatId=${encodeURIComponent(b.managerChatId)}`
+    });
+    expect(inboxBWhileACompleted.json()).toMatchObject({
+      managerRunning: true,
+      count: 0
+    });
+
+    runtime.releaseBarrier('cr05-wake-b');
+    await waitForCondition(async () => {
+      const detail = await app.inject({ method: 'GET', url: `/api/chats/${b.managerChatId}` });
+      if (detail.json().running) return false;
+      const mailbox = readMailbox(dataDir, b.runId, 'manager');
+      return mailbox.some(
+        (mail) =>
+          String(mail.subject ?? '').startsWith('sidera_receipt:') && mail.status === 'settled'
+      );
+    }, 6000);
+    const inboxBAfter = await app.inject({
+      method: 'GET',
+      url: `/api/task-spaces/inbox?chatId=${encodeURIComponent(b.managerChatId)}`
+    });
+    expect(inboxBAfter.json().count).toBe(0);
+    const detailB = await app.inject({ method: 'GET', url: `/api/chats/${b.managerChatId}` });
+    const ledgerB = detailB.json().ledger as Array<Record<string, any>>;
+    const wakePayloadB = extractWakeupPayload(String(ledgerB[ledgerB.length - 1]?.userText ?? ''));
+    expect(wakePayloadB?.count).toBe(1);
   }, 30_000);
 });

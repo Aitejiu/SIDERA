@@ -2386,9 +2386,13 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
 
   const beginExternalTurn: NonNullable<ChatCoordinationPort['beginExternalTurn']> = async (
     chatId: string,
-    promptText: string
+    promptText: string,
+    turnOptions?: { readonly skipIfBusy?: boolean }
   ): Promise<ExternalChatTurnHandle | null> => {
     const session = await ensureSession(chatId);
+    if (turnOptions?.skipIfBusy === true && (isRunning(chatId) || session.isBusy)) {
+      return null;
+    }
     const inputId = randomUUID();
     const executionId = `exec_${randomUUID()}`;
     const inputRecord = recordStore.createInput(chatId, {
@@ -2421,13 +2425,6 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       gitFinalizePromise: null
     };
     activeExecutions.set(chatId, active);
-    if (workspaceCwd && !skipTurnGitSnapshot) {
-      try {
-        active.beforeGit = await captureGitBaseline(workspaceCwd);
-      } catch {
-        active.beforeGit = null;
-      }
-    }
     outerSendDepth.set(chatId, (outerSendDepth.get(chatId) ?? 0) + 1);
     runtimeStatus.markRunning(chatId, true);
     const hub = ensureHub(chatId);
@@ -2440,6 +2437,13 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       timestamp: startedAt
     });
     metadataStore.upsert(chatId, { updatedAt: startedAt });
+    if (workspaceCwd && !skipTurnGitSnapshot) {
+      try {
+        active.beforeGit = await captureGitBaseline(workspaceCwd);
+      } catch {
+        active.beforeGit = null;
+      }
+    }
 
     let settledOnce = false;
     const settle = async (
@@ -2508,6 +2512,19 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
 
     return {
       complete: async (result) => {
+        if (result.outcome === 'queued') {
+          if (settledOnce) return;
+          settledOnce = true;
+          const depth = (outerSendDepth.get(chatId) ?? 1) - 1;
+          if (depth <= 0) outerSendDepth.delete(chatId);
+          else outerSendDepth.set(chatId, depth);
+          if (activeExecutions.get(chatId) === active && !active.settled) {
+            active.settled = true;
+            activeExecutions.delete(chatId);
+            recordStore.updateInput(chatId, inputId, { status: 'withdrawn' });
+          }
+          return;
+        }
         const rawOutcome = result.outcome ?? 'completed';
         const outcome =
           rawOutcome === 'failed'

@@ -87,7 +87,8 @@ export interface ChatCoordinationPort {
   }>;
   beginExternalTurn?(
     chatId: string,
-    promptText: string
+    promptText: string,
+    options?: { readonly skipIfBusy?: boolean }
   ): Promise<ExternalChatTurnHandle | null>;
   getSummary(chatId: string): Promise<Record<string, unknown> | null>;
 }

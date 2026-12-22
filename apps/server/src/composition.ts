@@ -290,37 +290,61 @@ export async function createSideraComposition(
   let chatsModuleRef: ChatsModule | null = null;
   const fallbackActorHost: ActorPort = options.actorHost ?? l2ActorHost;
   const trackedActorHost: ActorPort = {
-    interrupt(sessionKey) {
+    async interrupt(sessionKey) {
+      if (fallbackActorHost !== l2ActorHost) {
+        const results = await Promise.allSettled([
+          l2ActorHost.interrupt(sessionKey),
+          fallbackActorHost.interrupt(sessionKey)
+        ]);
+        const l2Result = results[0];
+        return l2Result?.status === 'fulfilled'
+          ? l2Result.value
+          : { accepted: false, reason: 'interrupt_failed' };
+      }
       return l2ActorHost.interrupt(sessionKey);
     },
-    disposeSession(sessionKey) {
-      return l2ActorHost.disposeSession(sessionKey);
+    async disposeSession(sessionKey) {
+      if (fallbackActorHost !== l2ActorHost) {
+        await Promise.allSettled([
+          l2ActorHost.disposeSession(sessionKey),
+          fallbackActorHost.disposeSession(sessionKey)
+        ]);
+        return;
+      }
+      await l2ActorHost.disposeSession(sessionKey);
     },
-    dispose() {
-      return l2ActorHost.dispose();
+    async dispose() {
+      if (fallbackActorHost !== l2ActorHost) {
+        await Promise.allSettled([l2ActorHost.dispose(), fallbackActorHost.dispose()]);
+        return;
+      }
+      await l2ActorHost.dispose();
     },
     async runTurn(request) {
       const targetChatId =
         typeof request.sessionId === 'string' && request.sessionId.trim().length > 0
           ? request.sessionId.trim()
           : null;
-      if (
-        !targetChatId ||
-        !chatsModuleRef?.coordination.beginExternalTurn ||
-        (request.deliveryMode === 'enqueue_if_busy' && runtimeStatus.isRunning(targetChatId))
-      ) {
+      if (!targetChatId) {
         return fallbackActorHost.runTurn(request);
+      }
+      if (!chatsModuleRef?.coordination.beginExternalTurn) {
+        return l2ActorHost.runTurn(request);
       }
       const handle = await chatsModuleRef.coordination.beginExternalTurn(
         targetChatId,
-        request.prompt
+        request.prompt,
+        { skipIfBusy: request.deliveryMode === 'enqueue_if_busy' }
       );
+      if (handle === null) {
+        return l2ActorHost.runTurn(request);
+      }
       try {
         const res = await l2ActorHost.runTurn(request);
-        await handle?.complete(res);
+        await handle.complete(res);
         return res;
       } catch (err) {
-        await handle?.fail(err);
+        await handle.fail(err);
         throw err;
       }
     }
