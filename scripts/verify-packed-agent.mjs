@@ -22,8 +22,9 @@ const repoRoot = path.resolve(__dirname, '..');
 const runtimePkgDir = path.join(repoRoot, 'packages', 'runtime');
 const agentPkgDir = path.join(repoRoot, 'packages', 'agent');
 const tscBin = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
-// Re-locked L1 freeze commit for the Step 2 R2 repair round (feat/lower-layers-l4-seams fix(l1) commit).
+// Re-locked L1 and L2 freeze commits for the Step 1B seams pass.
 const LOCKED_L1_COMMIT = '411e91412073511e220e22d840581af530a71bb4';
+const LOCKED_L2_COMMIT = '3ce7244a45e6ca0ca896d9533c2f12b84e901086';
 
 function run(cmd, args, cwd) {
   return execFileSync(cmd, args, {
@@ -36,12 +37,19 @@ function run(cmd, args, cwd) {
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sidera-agent-pack-verify-'));
 
 try {
-  // 0. Enforce L1 freeze (`0 diff` on `packages/runtime` without explicit approved bump)
+  // 0. Enforce L1 & L2 freeze (`0 diff` on locked lower layers without explicit approved bump)
   const l1Diff = run('git', ['diff', LOCKED_L1_COMMIT, '--', 'packages/runtime'], repoRoot);
   const l1WorkingDiff = run('git', ['status', '--porcelain', '--', 'packages/runtime'], repoRoot);
   if (l1Diff.length > 0 || l1WorkingDiff.length > 0) {
     throw new Error(
       `[L1_FREEZE_VIOLATION] packages/runtime has unauthorized changes relative to locked L1 commit ${LOCKED_L1_COMMIT}! Submit an L1 change request first.`
+    );
+  }
+  const l2Diff = run('git', ['diff', LOCKED_L2_COMMIT, '--', 'packages/agent'], repoRoot);
+  const l2WorkingDiff = run('git', ['status', '--porcelain', '--', 'packages/agent'], repoRoot);
+  if (l2Diff.length > 0 || l2WorkingDiff.length > 0) {
+    throw new Error(
+      `[L2_FREEZE_VIOLATION] packages/agent has unauthorized changes relative to locked L2 commit ${LOCKED_L2_COMMIT}! Submit an L2 change request first.`
     );
   }
 
@@ -160,6 +168,7 @@ try {
   type AgentPlugin,
   type AgentProfile,
   type AgentWorkspace,
+  type BeforeMountPluginContext,
   type RuntimePort,
   type SessionStorePort
 } from '@sidera/agent';
@@ -167,6 +176,11 @@ try {
 export function verifyExports(dataDir: string, rt?: RuntimePort, store?: SessionStorePort): AgentWorkspace {
   const fake = rt ?? createFakeRuntime();
   return createAgentWorkspace({ dataDir, runtime: fake, ...(store ? { sessionStore: store } : {}) });
+}
+export function verifyPluginEnv(ctx: BeforeMountPluginContext): Record<string, string | null> {
+  ctx.setEnv('SIDERA_CHAT_ID', ctx.sessionId);
+  ctx.setEnv('NULL_VAR', null);
+  return ctx.env;
 }
 export type ExportChecks = [AgentPlugin, AgentProfile];
 `,
@@ -192,9 +206,19 @@ const fakeRuntime = agentMod.createFakeRuntime({
   ]
 });
 
+const envPlugin = {
+  id: 'packed-l2-env-smoke',
+  onBeforeMount(ctx) {
+    ctx.setEnv('SIDERA_CHAT_ID', ctx.sessionId);
+    ctx.setEnv('NULL_VAR', null);
+  }
+};
+
 const workspace = agentMod.createAgentWorkspace({
   dataDir: path.join(process.cwd(), 'agent-data'),
-  runtime: fakeRuntime
+  runtime: fakeRuntime,
+  plugins: [envPlugin],
+  handoff: false
 });
 
 const presets = workspace.profiles.listPresets();
@@ -206,11 +230,23 @@ const session = await workspace.openSession({
 });
 const turn = await session.send('ping packed l2');
 assert.equal(turn.assistantText, 'hello from packed l2 agent');
+assert.equal(session.isBusy, false, 'isBusy getter must be available on AgentSession');
+const opened = fakeRuntime.getOpenedSessions()[0];
+assert.equal(
+  opened?.options.env?.SIDERA_CHAT_ID,
+  session.id,
+  'setEnv SIDERA_CHAT_ID must forward into RuntimePort.openSession options.env'
+);
+assert.equal(
+  opened?.options.env?.NULL_VAR,
+  null,
+  'setEnv null value must forward into RuntimePort.openSession options.env'
+);
 const ledger = await session.readLedger();
 assert.ok(ledger.length >= 1, 'Expected ledger entry recorded');
-await session.dispose();
+await workspace.dispose();
 
-console.log(JSON.stringify({ consumerOk: true, presets: presets.length, ledgerEntries: ledger.length }));
+console.log(JSON.stringify({ consumerOk: true, presets: presets.length, ledgerEntries: ledger.length, envForwarded: true }));
 `;
   fs.writeFileSync(path.join(consumerDir, 'smoke.mjs'), smokeScript, 'utf8');
   const consumerOut = JSON.parse(run(process.execPath, ['smoke.mjs'], consumerDir));
@@ -221,7 +257,9 @@ console.log(JSON.stringify({ consumerOk: true, presets: presets.length, ledgerEn
         result: 'PASS',
         target: gitHead,
         l1FreezeCommit: LOCKED_L1_COMMIT,
+        l2FreezeCommit: LOCKED_L2_COMMIT,
         l1ZeroDiff: true,
+        l2ZeroDiff: true,
         trackedTreeClean,
         pack: {
           filename: agentPack.filename,

@@ -24,9 +24,10 @@ const runtimePkgDir = path.join(repoRoot, 'packages', 'runtime');
 const agentPkgDir = path.join(repoRoot, 'packages', 'agent');
 const orchPkgDir = path.join(repoRoot, 'packages', 'orchestration');
 const tscBin = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
-// Re-locked L1 and L2 freeze commits for the Step 2 R2 repair round (feat/lower-layers-l4-seams fix(l1)/fix(l2) commits).
+// Re-locked L1, L2 and L3 freeze commits for the Step 1B seams pass.
 const LOCKED_L1_COMMIT = '411e91412073511e220e22d840581af530a71bb4';
-const LOCKED_L2_COMMIT = '4ae3ccef83cf2dcc1ad1b16a295493dd3e229b24';
+const LOCKED_L2_COMMIT = '3ce7244a45e6ca0ca896d9533c2f12b84e901086';
+const LOCKED_L3_COMMIT = '3ce7244a45e6ca0ca896d9533c2f12b84e901086';
 
 function run(cmd, args, cwd) {
   return execFileSync(cmd, args, {
@@ -53,6 +54,14 @@ try {
   if (l2Diff.length > 0 || l2Working.length > 0) {
     throw new Error(
       `[L2_FREEZE_VIOLATION] packages/agent has unauthorized changes relative to ${LOCKED_L2_COMMIT}!`
+    );
+  }
+
+  const l3Diff = run('git', ['diff', LOCKED_L3_COMMIT, '--', 'packages/orchestration'], repoRoot);
+  const l3Working = run('git', ['status', '--porcelain', '--', 'packages/orchestration'], repoRoot);
+  if (l3Diff.length > 0 || l3Working.length > 0) {
+    throw new Error(
+      `[L3_FREEZE_VIOLATION] packages/orchestration has unauthorized changes relative to ${LOCKED_L3_COMMIT}!`
     );
   }
 
@@ -176,15 +185,21 @@ try {
     path.join(consumerDir, 'typecheck.ts'),
     `import {
   createFakeActorHost,
+  createL2ActorHost,
+  createL3ActorMountPlugin,
   createOrchestrationHub,
+  createWorkspaceManager,
   narrowPermissions,
   type ActorPort,
   type DecisionGate,
+  type L3ActorMountPlugin,
   type MessageAct,
   type OrchestrationHub,
   type OrchestrationStorePort,
   type SeatDefinition,
-  type TaskRecord
+  type SeatWakePromptFormatter,
+  type TaskRecord,
+  type WorkspaceManager
 } from '@sidera/orchestration';
 
 export function verifyExports(
@@ -201,6 +216,15 @@ export function verifyExports(
 }
 export type ExportChecks = [DecisionGate, MessageAct, SeatDefinition, TaskRecord];
 export const checkNarrow = narrowPermissions;
+export const verifyMountPlugin = createL3ActorMountPlugin;
+export function verifyMountPluginType(plugin: L3ActorMountPlugin): L3ActorMountPlugin {
+  return plugin;
+}
+export function verifyWorkspaceManager(dataDir: string): WorkspaceManager {
+  return createWorkspaceManager({ worktreesRoot: dataDir });
+}
+export const verifyFormatter: SeatWakePromptFormatter = (context) => context.defaultPrompt.prompt;
+export const verifyL2Host = createL2ActorHost;
 `,
     'utf8'
   );
@@ -208,12 +232,17 @@ export const checkNarrow = narrowPermissions;
 
   const smokeScript = `
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import * as orchMod from '@sidera/orchestration';
+import * as agentMod from '@sidera/agent';
 
 assert.equal(typeof orchMod.createOrchestrationHub, 'function', 'createOrchestrationHub must be exported');
 assert.equal(typeof orchMod.createFakeActorHost, 'function', 'createFakeActorHost must be exported');
 assert.equal(typeof orchMod.createL2ActorHost, 'function', 'createL2ActorHost must be exported');
+assert.equal(typeof orchMod.createL3ActorMountPlugin, 'function', 'createL3ActorMountPlugin must be exported');
+assert.equal(typeof orchMod.createWorkspaceManager, 'function', 'createWorkspaceManager must be exported');
 
 const fakeHost = orchMod.createFakeActorHost({
   handlers: {
@@ -247,7 +276,110 @@ const task = await run.tasks.createTask({
 assert.equal(task.status, 'ready');
 await hub.dispose();
 
-console.log(JSON.stringify({ consumerOk: true, runId: run.id, taskStatus: task.status }));
+// Shared external L2 AgentWorkspace + createL3ActorMountPlugin + boundSessionId + env/permissions smoke.
+const mountPlugin = orchMod.createL3ActorMountPlugin();
+const fakeRuntime = agentMod.createFakeRuntime({
+  turns: [{ matchText: 'smoke bound turn', replyText: 'bound smoke reply' }]
+});
+const sharedWorkspace = agentMod.createAgentWorkspace({
+  dataDir: path.join(process.cwd(), 'agent-shared-data'),
+  runtime: fakeRuntime,
+  plugins: [mountPlugin],
+  handoff: false
+});
+await sharedWorkspace.openSession({
+  sessionId: 'smoke_bound_chat',
+  cwd: process.cwd(),
+  runtimeId: 'claude'
+});
+const l2Host = orchMod.createL2ActorHost({ workspace: sharedWorkspace, mountPlugin });
+const l2Hub = orchMod.createOrchestrationHub({
+  dataDir: path.join(process.cwd(), 'orch-l2-data'),
+  actorHost: l2Host
+});
+const l2Run = await l2Hub.createRun({ runId: 'smoke-l2-run', objective: 'Smoke bound session' });
+await l2Run.seats.registerSeat({
+  seatId: 'bound_seat',
+  name: 'Bound Seat',
+  runtimeId: 'claude',
+  boundSessionId: 'smoke_bound_chat',
+  wakeDeliveryMode: 'enqueue_if_busy',
+  wakeQuietWindowMs: 0,
+  env: { SIDERA_ROLE: 'packed-reviewer' },
+  permissions: { mode: 'read-only' }
+});
+assert.equal(typeof l2Run.flushSeatWake, 'function', 'flushSeatWake must be exported on OrchestrationRun');
+const boundResult = await l2Run.wakeSeat('bound_seat', { prompt: 'smoke bound turn' });
+assert.equal(boundResult?.outcome, 'completed');
+assert.equal(boundResult?.sessionId, 'smoke_bound_chat');
+const boundOpened = fakeRuntime.getOpenedSessions().at(-1);
+assert.equal(boundOpened?.options.env?.SIDERA_ROLE, 'packed-reviewer');
+assert.equal(boundOpened?.options.permissions?.mode, 'read-only');
+await l2Hub.dispose();
+await sharedWorkspace.dispose();
+
+// Worktree lifecycle smoke in a real git repository.
+function git(cwd, args) {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).trim();
+}
+const repoDir = path.join(process.cwd(), 'smoke-git-repo');
+fs.mkdirSync(repoDir, { recursive: true });
+git(repoDir, ['init']);
+git(repoDir, ['checkout', '-b', 'main']);
+git(repoDir, ['config', 'user.name', 'Packed Smoke']);
+git(repoDir, ['config', 'user.email', 'packed-smoke@example.test']);
+fs.writeFileSync(path.join(repoDir, 'base.txt'), 'base\\n');
+git(repoDir, ['add', '-A']);
+git(repoDir, ['commit', '-m', 'base commit']);
+const baseSha = git(repoDir, ['rev-parse', 'HEAD']);
+const manager = orchMod.createWorkspaceManager({
+  worktreesRoot: path.join(process.cwd(), 'smoke-worktrees')
+});
+const lease = await manager.acquireWorkspace({
+  baseDir: repoDir,
+  ownerId: 'packed-coder',
+  isolation: 'worktree',
+  access: 'full-access',
+  branchName: 'smoke/packed-branch',
+  baseBranch: 'main',
+  worktreeSlug: 'packed-slot'
+});
+assert.equal(lease.baseCommit, baseSha, 'baseCommit must be recorded on worktree leases');
+assert.equal(typeof manager.reattachWorkspace, 'function');
+assert.equal(typeof manager.inspectWorkspacePatch, 'function');
+assert.equal(typeof manager.mergeWorkspaceBranch, 'function');
+fs.writeFileSync(path.join(lease.cwd, 'committed.txt'), 'committed\\n');
+git(lease.cwd, ['add', 'committed.txt']);
+git(lease.cwd, ['commit', '-m', 'smoke feature']);
+fs.writeFileSync(path.join(lease.cwd, 'untracked.txt'), 'untracked line\\n');
+const patchSummary = await manager.inspectWorkspacePatch(lease.leaseId);
+assert.ok(patchSummary.diffStat.changedFiles.some((entry) => entry.path === 'committed.txt'));
+assert.ok(patchSummary.diffStat.changedFiles.some((entry) => entry.path === 'untracked.txt'));
+assert.ok(patchSummary.patch.includes('+untracked line'));
+fs.rmSync(lease.cwd, { recursive: true, force: true });
+const reattached = await manager.reattachWorkspace(lease.leaseId);
+assert.equal(reattached.recreated, true);
+assert.ok(fs.existsSync(path.join(lease.cwd, 'committed.txt')));
+const mergeResult = await manager.mergeWorkspaceBranch(lease.leaseId, { targetBranch: 'main' });
+assert.equal(mergeResult.merged, true);
+assert.ok(mergeResult.mergeCommit);
+assert.ok(fs.existsSync(path.join(repoDir, 'committed.txt')));
+await manager.releaseWorkspace(lease.leaseId, { removeWorktree: true, force: true });
+const fallbackPatch = await manager.inspectWorkspacePatch(lease.leaseId);
+assert.equal(fallbackPatch.cwd, null);
+assert.ok(fallbackPatch.diffStat.changedFiles.some((entry) => entry.path === 'committed.txt'));
+
+console.log(JSON.stringify({
+  consumerOk: true,
+  runId: run.id,
+  taskStatus: task.status,
+  boundSessionId: boundResult.sessionId,
+  worktreeBaseCommit: lease.baseCommit,
+  mergeCommit: mergeResult.mergeCommit
+}));
 `;
   fs.writeFileSync(path.join(consumerDir, 'smoke.mjs'), smokeScript, 'utf8');
   const consumerOut = JSON.parse(run(process.execPath, ['smoke.mjs'], consumerDir));
@@ -259,8 +391,10 @@ console.log(JSON.stringify({ consumerOk: true, runId: run.id, taskStatus: task.s
         target: gitHead,
         l1FreezeCommit: LOCKED_L1_COMMIT,
         l2FreezeCommit: LOCKED_L2_COMMIT,
+        l3FreezeCommit: LOCKED_L3_COMMIT,
         l1ZeroDiff: true,
         l2ZeroDiff: true,
+        l3ZeroDiff: true,
         trackedTreeClean,
         pack: {
           filename: orchPack.filename,
