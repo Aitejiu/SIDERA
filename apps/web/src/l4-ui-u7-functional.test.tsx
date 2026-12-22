@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
@@ -741,6 +743,218 @@ describe('L4-UI-U7 web functional repairs', () => {
           method: 'DELETE'
         })
       ])
+    );
+  });
+
+  it('U7-QA-01: federated Studio surfaces archived panorama assets and reloads panorama after archive/unarchive/delete', async () => {
+    const calls: Array<{ url: string; method: string; body: any }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+        if (url.includes('ephemeral-roles')) return jsonResponse({ ok: true, data: { items: [] } });
+        if (url.includes('skills/updates')) {
+          return jsonResponse({ ok: true, data: { items: {}, jobs: {}, checkedAt: null, cached: false } });
+        }
+        if (url.includes('/package?')) return jsonResponse({ ok: true, data: { files: [] } });
+        return jsonResponse({ ok: true, data: {} });
+      })
+    );
+    const selfMachine = makeMachine({
+      machineId: 'mch_self',
+      label: '主机甲',
+      isSelf: true,
+      online: true
+    });
+    const activeRoleAsset = {
+      assetKey: 'role:role_active',
+      name: '活跃角色',
+      description: '活跃描述',
+      avatar: 'pixel:coder',
+      ephemeral: false,
+      installedCount: 1,
+      applicableCount: 1,
+      unknownMachineIds: [],
+      hasVariantDiff: false,
+      activeSessionCount: 0,
+      instances: [
+        {
+          machineId: 'mch_self',
+          roleId: 'role_active',
+          name: '活跃角色',
+          definitionFingerprint: 'fp-active',
+          runtimeLabel: null,
+          missingSkillCount: 0,
+          activeSessionCount: 0,
+          archived: false,
+          isSnapshot: false,
+          updatedAt: '2026-12-22T00:00:00.000Z'
+        }
+      ]
+    };
+    const archivedRoleAsset = {
+      ...activeRoleAsset,
+      assetKey: 'role:role_arch',
+      name: '归档角色',
+      description: '归档描述',
+      instances: [
+        {
+          ...activeRoleAsset.instances[0],
+          roleId: 'role_arch',
+          name: '归档角色',
+          definitionFingerprint: 'fp-archived',
+          archived: true
+        }
+      ]
+    };
+    const reloadPanorama = vi.fn(async () => null);
+    const fed = makeFed({
+      isFederated: true,
+      selfMachine,
+      activeScopeMachineId: 'mch_self',
+      panorama: {
+        generatedAt: '2026-12-22T00:00:00.000Z',
+        selfMachineId: 'mch_self',
+        isFederated: true,
+        machines: [],
+        roleAssets: [activeRoleAsset, archivedRoleAsset],
+        skillAssets: []
+      } as any,
+      reloadPanorama
+    });
+    const refresh = vi.fn(async () => undefined);
+    const activeRole = {
+      roleId: 'role_active',
+      name: '活跃角色',
+      description: '活跃描述',
+      avatar: 'pixel:coder',
+      instructions: '',
+      runtimeConfigId: 'rcfg_a',
+      revision: 1,
+      archived: false,
+      resources: [],
+      runnable: true
+    };
+    const archivedRole = {
+      ...activeRole,
+      roleId: 'role_arch',
+      name: '归档角色',
+      description: '归档描述',
+      revision: 2,
+      archived: true
+    };
+    function Harness({ itemKey, roles = [] }: { itemKey?: string; roles?: any[] }) {
+      const [popup, pop] = useState<any>(null);
+      const popSpy = vi.fn();
+      const closeSpy = vi.fn();
+      const app = baseApp({
+        section: 'roles',
+        key: itemKey,
+        roles,
+        res: [],
+        configs: [],
+        rt: [],
+        federation: fed,
+        refresh,
+        pop: (node: any) => {
+          pop(node);
+          popSpy(node);
+        },
+        close: () => {
+          pop(null);
+          closeSpy();
+        }
+      });
+      return (
+        <ctx.Provider value={app}>
+          <Studio />
+          <ContextHost />
+          <ConfirmHost />
+          {popup}
+        </ctx.Provider>
+      );
+    }
+
+    renderNode(<Harness />);
+    await settle();
+    const archivedTab = findButton('已归档 1', container);
+    expect(archivedTab).toBeDefined();
+    click(archivedTab);
+    expect(container.textContent).toContain('归档角色');
+    expect(container.textContent).toContain('归档描述');
+
+    renderNode(<Harness itemKey="role_arch" roles={[archivedRole]} />);
+    await settle();
+    const archivedHeading = container.querySelector('.studio .heading')!;
+    expect(archivedHeading.textContent).toContain('已归档');
+    click(findButton('恢复', archivedHeading));
+    await settle();
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          url: '/api/roles/role_arch/unarchive',
+          method: 'POST',
+          body: { expectedRevision: 2 }
+        })
+      ])
+    );
+    expect(reloadPanorama).toHaveBeenCalledTimes(1);
+
+    renderNode(<Harness itemKey="role_active" roles={[activeRole]} />);
+    await settle();
+    const activeHeading = container.querySelector('.studio .heading')!;
+    click(findButton('归档', activeHeading));
+    const archiveConfirm = document.body.querySelector<HTMLElement>('[role="alertdialog"]')!;
+    expect(archiveConfirm).not.toBeNull();
+    click(
+      [...archiveConfirm.querySelectorAll('button')].find(
+        (btn) => btn.textContent?.trim() === '归档'
+      )
+    );
+    await settle();
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          url: '/api/roles/role_active/archive',
+          method: 'POST',
+          body: { expectedRevision: 1 }
+        })
+      ])
+    );
+    expect(reloadPanorama).toHaveBeenCalledTimes(2);
+
+    renderNode(<Harness itemKey="role_arch" roles={[archivedRole]} />);
+    await settle();
+    const deleteHeading = container.querySelector('.studio .heading')!;
+    click(findButton('永久删除', deleteHeading));
+    const deleteConfirm = document.body.querySelector<HTMLElement>('[role="alertdialog"]')!;
+    expect(deleteConfirm).not.toBeNull();
+    click(
+      [...deleteConfirm.querySelectorAll('button')].find(
+        (btn) => btn.textContent?.trim() === '永久删除'
+      )
+    );
+    await settle();
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ url: '/api/roles/role_arch', method: 'DELETE' })
+      ])
+    );
+    expect(reloadPanorama).toHaveBeenCalledTimes(3);
+  });
+
+  it('U7-QA-01: workspace.css reveals .rowMore on desktop hover/focus-within for thread and shelfItem rows', () => {
+    const css = readFileSync(join(import.meta.dirname, 'workspace.css'), 'utf8');
+    expect(css).toMatch(/\.rowMore\{display:none\}/);
+    expect(css).toMatch(/\.thread:hover \.rowMore/);
+    expect(css).toMatch(/\.thread:focus-within \.rowMore/);
+    expect(css).toMatch(/\.shelfItem:hover \.rowMore/);
+    expect(css).toMatch(/\.shelfItem:focus-within \.rowMore/);
+    expect(css).toMatch(
+      /\.thread:hover \.rowMore,[^{]*\{display:\s*inline-flex\}/
     );
   });
 

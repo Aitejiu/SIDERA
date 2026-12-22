@@ -692,7 +692,8 @@ export async function createSideraComposition(
       ...(profile.pluginIds !== undefined ? { pluginIds: [...profile.pluginIds] } : {})
     };
     const hash = computeFederationAssetHash('role', role);
-    return { kind: 'role', id: role.id, hash, role };
+    const archived = roleMetadataStore.get(profile.id).archived === true;
+    return { kind: 'role', id: role.id, hash, archived, role };
   };
 
   const buildSkillCatalogAsset = (skill: {
@@ -714,7 +715,8 @@ export async function createSideraComposition(
       content
     };
     const hash = computeFederationAssetHash('skill', skillAsset);
-    return { kind: 'skill', id: skill.slug, hash, skill: skillAsset };
+    const archived = resourceMetaStore.get('skill:' + skill.slug)?.archived === true;
+    return { kind: 'skill', id: skill.slug, hash, archived, skill: skillAsset };
   };
 
   const buildFederationLocalSnapshot = async (): Promise<FederationMachineSnapshot> => {

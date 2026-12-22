@@ -95,6 +95,7 @@ export interface FederationCatalogAsset {
   readonly kind: 'role' | 'skill';
   readonly id: string;
   readonly hash: string;
+  readonly archived?: boolean;
   readonly role?: FederationRoleAsset;
   readonly skill?: FederationSkillAsset;
 }
@@ -114,6 +115,7 @@ export interface FederationCatalogMatrixInstance {
   readonly present: boolean;
   readonly hash: string | null;
   readonly state: 'present' | 'missing' | 'diverged';
+  readonly archived?: boolean;
 }
 
 export interface FederationCatalogMatrixEntry {
@@ -121,6 +123,8 @@ export interface FederationCatalogMatrixEntry {
   readonly id: string;
   readonly slug: string;
   readonly name?: string;
+  readonly description?: string;
+  readonly avatar?: string;
   readonly hash?: string;
   readonly hashes: Readonly<Record<string, string | null>>;
   readonly states: Readonly<Record<string, 'present' | 'missing' | 'diverged'>>;

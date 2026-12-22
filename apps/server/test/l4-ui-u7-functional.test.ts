@@ -1028,6 +1028,259 @@ describe('L4-UI-U7 functional audit repairs', () => {
     expect(noSpawnStatus.json().data.keepAwakeSupported).toBe(false);
   });
 
+  it('U7-QA-01: propagates archived metadata, avatars, and descriptions through panorama/matrix and offline snapshots without changing spec hashes', async () => {
+    const { server } = await startServer(baseOptions('qa01'));
+    const app = server.app;
+    const roleCreate = await app.inject({
+      method: 'POST',
+      url: '/api/roles',
+      headers: UI,
+      payload: {
+        name: 'U7 Archived Role',
+        description: 'Archived role description',
+        avatar: 'pixel:coder',
+        instructions: 'archived role instructions',
+        resources: []
+      }
+    });
+    expect(roleCreate.statusCode, roleCreate.body).toBe(200);
+    const roleId = roleCreate.json().data.roleId as string;
+    const skillCreate = await app.inject({
+      method: 'POST',
+      url: '/api/resources',
+      headers: UI,
+      payload: {
+        kind: 'skill',
+        name: 'u7-archived-skill',
+        description: 'Archived skill description',
+        configuration: {}
+      }
+    });
+    expect(skillCreate.statusCode, skillCreate.body).toBe(200);
+    const skillResourceId = skillCreate.json().data.resourceId as string;
+    const skillSlug = skillResourceId.slice('skill:'.length);
+
+    const beforePanorama = await app.inject({
+      method: 'GET',
+      url: '/api/federation/panorama',
+      headers: UI
+    });
+    expect(beforePanorama.statusCode).toBe(200);
+    const beforeData = beforePanorama.json().data as Record<string, any>;
+    const beforeRole = (beforeData.roleAssets as any[]).find(
+      (asset) => asset.assetKey === `role:${roleId}`
+    );
+    const beforeSkill = (beforeData.skillAssets as any[]).find(
+      (asset) => asset.assetKey === `skill:${skillSlug}`
+    );
+    expect(beforeRole).toBeDefined();
+    expect(beforeSkill).toBeDefined();
+    expect(beforeRole).toMatchObject({
+      description: 'Archived role description',
+      avatar: 'pixel:coder'
+    });
+    expect(beforeSkill.description).toBe('Archived skill description');
+    expect(beforeRole.instances[0].archived).toBe(false);
+    expect(beforeSkill.instances[0].archived).toBe(false);
+    const fingerprintBefore = beforeRole.instances[0].definitionFingerprint as string;
+    const packageHashBefore = beforeSkill.instances[0].packageHash as string;
+
+    const roleArchive = await app.inject({
+      method: 'POST',
+      url: `/api/roles/${encodeURIComponent(roleId)}/archive`,
+      headers: UI,
+      payload: { expectedRevision: 1 }
+    });
+    expect(roleArchive.statusCode).toBe(200);
+    const skillArchive = await app.inject({
+      method: 'POST',
+      url: `/api/resources/${encodeURIComponent(skillResourceId)}/archive`,
+      headers: UI,
+      payload: { expectedRevision: 1 }
+    });
+    expect(skillArchive.statusCode).toBe(200);
+
+    const selfId = server.composition.modules.federation.getSelfMachineId();
+    const afterPanorama = await app.inject({
+      method: 'GET',
+      url: '/api/federation/panorama',
+      headers: UI
+    });
+    const afterData = afterPanorama.json().data as Record<string, any>;
+    const afterRole = (afterData.roleAssets as any[]).find(
+      (asset) => asset.assetKey === `role:${roleId}`
+    );
+    const afterSkill = (afterData.skillAssets as any[]).find(
+      (asset) => asset.assetKey === `skill:${skillSlug}`
+    );
+    expect(afterRole).toMatchObject({
+      description: 'Archived role description',
+      avatar: 'pixel:coder'
+    });
+    expect(afterRole.instances).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ machineId: selfId, archived: true })
+      ])
+    );
+    expect(afterRole.instances[0].definitionFingerprint).toBe(fingerprintBefore);
+    expect(afterSkill.description).toBe('Archived skill description');
+    expect(afterSkill.instances).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ machineId: selfId, archived: true })
+      ])
+    );
+    expect(afterSkill.instances[0].packageHash).toBe(packageHashBefore);
+
+    const legacyPanorama = await app.inject({
+      method: 'GET',
+      url: '/api/federation/panorama'
+    });
+    const matrix = legacyPanorama.json().catalogMatrix as Record<string, any>;
+    const roleMatrix = (matrix.roles as any[]).find((entry) => entry.id === roleId);
+    const skillMatrix = (matrix.skills as any[]).find((entry) => entry.id === skillSlug);
+    expect(roleMatrix).toMatchObject({
+      description: 'Archived role description',
+      avatar: 'pixel:coder'
+    });
+    expect(roleMatrix.instances[selfId]).toMatchObject({ present: true, archived: true });
+    expect(skillMatrix.description).toBe('Archived skill description');
+    expect(skillMatrix.instances[selfId]).toMatchObject({ present: true, archived: true });
+
+    const offlineSummary = {
+      chats: [],
+      runtimes: [{ id: 'claude', label: 'Claude Code', installed: true, version: '1.0.0' }],
+      catalog: {
+        roles: [
+          {
+            kind: 'role',
+            id: 'off-archived-role',
+            hash: 'hash-off-archived-role',
+            archived: true,
+            role: {
+              id: 'off-archived-role',
+              name: 'Offline Archived Role',
+              description: 'Offline archived role',
+              skillSlugs: [],
+              mcpServerNames: []
+            }
+          },
+          {
+            kind: 'role',
+            id: 'off-active-role',
+            hash: 'hash-off-active-role',
+            archived: false,
+            role: {
+              id: 'off-active-role',
+              name: 'Offline Active Role',
+              description: 'Offline active role',
+              skillSlugs: [],
+              mcpServerNames: []
+            }
+          }
+        ],
+        skills: [
+          {
+            kind: 'skill',
+            id: 'off-archived-skill',
+            hash: 'hash-off-archived-skill',
+            archived: true,
+            skill: {
+              slug: 'off-archived-skill',
+              name: 'Offline Archived Skill',
+              description: 'Offline archived skill',
+              content: '# archived'
+            }
+          },
+          {
+            kind: 'skill',
+            id: 'off-active-skill',
+            hash: 'hash-off-active-skill',
+            archived: false,
+            skill: {
+              slug: 'off-active-skill',
+              name: 'Offline Active Skill',
+              description: 'Offline active skill',
+              content: '# active'
+            }
+          }
+        ]
+      }
+    };
+    await server.composition.modules.federation.registerPeer({
+      machineId: 'mch_qa01_offline',
+      label: 'Offline QA Box',
+      hostname: 'offline-qa',
+      platform: 'darwin',
+      endpoints: [{ kind: 'lan', url: 'http://127.0.0.1:1' }],
+      peerToken: 'qa01-offline-token-1234567890abcdef',
+      summary: offlineSummary
+    });
+
+    const offlineRolesAll = await app.inject({
+      method: 'GET',
+      url: '/api/m/mch_qa01_offline/api/roles?includeArchived=true',
+      headers: UI
+    });
+    expect(offlineRolesAll.statusCode).toBe(200);
+    expect(offlineRolesAll.json().data).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ roleId: 'off-archived-role', archived: true }),
+        expect.objectContaining({ roleId: 'off-active-role', archived: false })
+      ])
+    );
+    const offlineRolesActive = await app.inject({
+      method: 'GET',
+      url: '/api/m/mch_qa01_offline/api/roles',
+      headers: UI
+    });
+    expect(
+      (offlineRolesActive.json().data as any[]).some(
+        (role) => role.roleId === 'off-archived-role'
+      )
+    ).toBe(false);
+    expect(
+      (offlineRolesActive.json().data as any[]).some(
+        (role) => role.roleId === 'off-active-role'
+      )
+    ).toBe(true);
+
+    const offlineResourcesAll = await app.inject({
+      method: 'GET',
+      url: '/api/m/mch_qa01_offline/api/resources?includeArchived=true',
+      headers: UI
+    });
+    expect(offlineResourcesAll.statusCode).toBe(200);
+    expect(offlineResourcesAll.json().data).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          resourceId: 'skill:off-archived-skill',
+          archived: true,
+          description: 'Offline archived skill'
+        }),
+        expect.objectContaining({
+          resourceId: 'skill:off-active-skill',
+          archived: false,
+          description: 'Offline active skill'
+        })
+      ])
+    );
+    const offlineResourcesActive = await app.inject({
+      method: 'GET',
+      url: '/api/m/mch_qa01_offline/api/resources',
+      headers: UI
+    });
+    expect(
+      (offlineResourcesActive.json().data as any[]).some(
+        (resource) => resource.resourceId === 'skill:off-archived-skill'
+      )
+    ).toBe(false);
+    expect(
+      (offlineResourcesActive.json().data as any[]).some(
+        (resource) => resource.resourceId === 'skill:off-active-skill'
+      )
+    ).toBe(true);
+  });
+
   it('FUNC-09: includes source_title, turns, and searchable attributes in conversation share envelopes', async () => {
     const dataDir = makeTempDir('sdr-u7-func09-shares-');
     const transcript = {

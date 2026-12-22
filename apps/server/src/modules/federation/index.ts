@@ -354,6 +354,7 @@ function normalizeAsset(raw: unknown, expectedKind?: 'role' | 'skill'): Federati
       kind: 'role',
       id,
       hash,
+      archived: record.archived === true,
       role
     };
   }
@@ -381,7 +382,7 @@ function normalizeAsset(raw: unknown, expectedKind?: 'role' | 'skill'): Federati
       : {})
   };
   const hash = computeFederationAssetHash('skill', skill);
-  return { kind: 'skill', id, hash, skill };
+  return { kind: 'skill', id, hash, archived: record.archived === true, skill };
 }
 
 function normalizeCatalog(raw: unknown): { roles: FederationCatalogAsset[]; skills: FederationCatalogAsset[] } {
@@ -973,21 +974,36 @@ export function createFederationModule(options: FederationModuleOptions): Federa
   ): FederationCatalogMatrix => {
     const firstHash = new Map<string, string>();
     const present = new Map<string, Map<string, string>>();
+    const archivedByMachine = new Map<string, Map<string, boolean>>();
+    const detailMap = new Map<string, { readonly description: string; readonly avatar?: string }>();
     const nameMap = new Map<string, string>();
     const kinds: Array<{ kind: 'role' | 'skill'; id: string; asset: FederationCatalogAsset }> = [];
     for (const machineId of machineIds) {
       const snapshot = snapshots.get(machineId) ?? emptySnapshot();
       for (const asset of snapshot.catalog.roles) {
-        let perMachine = present.get(`role:${asset.id}`);
+        const key = `role:${asset.id}`;
+        let perMachine = present.get(key);
         if (!perMachine) {
           perMachine = new Map<string, string>();
-          present.set(`role:${asset.id}`, perMachine);
+          present.set(key, perMachine);
           kinds.push({ kind: 'role', id: asset.id, asset });
         }
         perMachine.set(machineId, asset.hash);
-        if (!firstHash.has(`role:${asset.id}`)) firstHash.set(`role:${asset.id}`, asset.hash);
-        if (asset.role?.name && !nameMap.has(`role:${asset.id}`)) {
-          nameMap.set(`role:${asset.id}`, asset.role.name);
+        let perArchived = archivedByMachine.get(key);
+        if (!perArchived) {
+          perArchived = new Map<string, boolean>();
+          archivedByMachine.set(key, perArchived);
+        }
+        perArchived.set(machineId, asset.archived === true);
+        if (!firstHash.has(key)) firstHash.set(key, asset.hash);
+        if (!detailMap.has(key)) {
+          detailMap.set(key, {
+            description: asset.role?.description ?? '',
+            ...(asset.role?.avatar ? { avatar: asset.role.avatar } : {})
+          });
+        }
+        if (asset.role?.name && !nameMap.has(key)) {
+          nameMap.set(key, asset.role.name);
         }
       }
       for (const asset of snapshot.catalog.skills) {
@@ -999,7 +1015,16 @@ export function createFederationModule(options: FederationModuleOptions): Federa
           kinds.push({ kind: 'skill', id: asset.id, asset });
         }
         perMachine.set(machineId, asset.hash);
+        let perArchived = archivedByMachine.get(key);
+        if (!perArchived) {
+          perArchived = new Map<string, boolean>();
+          archivedByMachine.set(key, perArchived);
+        }
+        perArchived.set(machineId, asset.archived === true);
         if (!firstHash.has(key)) firstHash.set(key, asset.hash);
+        if (!detailMap.has(key)) {
+          detailMap.set(key, { description: asset.skill?.description ?? '' });
+        }
         if ((asset.skill?.name ?? asset.skill?.slug) && !nameMap.has(key)) {
           nameMap.set(key, asset.skill?.name ?? asset.skill?.slug ?? asset.id);
         }
@@ -1028,7 +1053,15 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       const states: Record<string, 'present' | 'missing' | 'diverged'> = {};
       const machines: Record<string, 'present' | 'missing' | 'diverged'> = {};
       const instances: FederationCatalogMatrixEntry['instances'] = {};
-      const instanceRecord: Record<string, { readonly present: boolean; readonly hash: string | null; readonly state: 'present' | 'missing' | 'diverged' }> = {};
+      const instanceRecord: Record<
+        string,
+        {
+          readonly present: boolean;
+          readonly hash: string | null;
+          readonly state: 'present' | 'missing' | 'diverged';
+          readonly archived: boolean;
+        }
+      > = {};
       for (const machineId of machineIds) {
         const hash = perMachine.get(machineId) ?? null;
         const state: 'present' | 'missing' | 'diverged' =
@@ -1036,16 +1069,28 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         hashes[machineId] = hash;
         states[machineId] = state;
         machines[machineId] = state;
-        instanceRecord[machineId] = { present: hash !== null, hash, state };
+        instanceRecord[machineId] = {
+          present: hash !== null,
+          hash,
+          state,
+          archived: archivedByMachine.get(key)?.get(machineId) === true
+        };
       }
       for (const [machineId, value] of Object.entries(instanceRecord)) {
         (instances as Record<string, FederationCatalogMatrixEntry['instances'][string]>)[machineId] = value;
       }
+      const detail = detailMap.get(key);
       built.push({
         kind: item.kind,
         id: item.id,
         slug: item.id,
         ...(nameMap.has(key) ? { name: `${nameMap.get(key)}` } : {}),
+        ...(detail
+          ? {
+              description: detail.description,
+              ...(detail.avatar ? { avatar: detail.avatar } : {})
+            }
+          : {}),
         ...(canonical ? { hash: canonical } : {}),
         hashes,
         states,
@@ -1333,7 +1378,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
           runtimeLabel: null,
           missingSkillCount: 0,
           activeSessionCount: 0,
-          archived: false,
+          archived: Boolean(instance.archived),
           isSnapshot: offlineMachineIds.has(machineId),
           updatedAt: generatedAt
         }));
@@ -1342,8 +1387,8 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       return {
         assetKey: `role:${entry.id}`,
         name: entry.name ?? entry.id,
-        description: '',
-        avatar: null,
+        description: entry.description ?? '',
+        avatar: entry.avatar ?? null,
         ephemeral: false,
         installedCount,
         applicableCount: machineIds.size,
@@ -1365,7 +1410,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
           sourceKind: 'workspace',
           enabled: true,
           distributable: true,
-          archived: false,
+          archived: Boolean(instance.archived),
           isSnapshot: offlineMachineIds.has(machineId),
           updatedAt: generatedAt
         }));
@@ -1375,7 +1420,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         assetKey: `skill:${entry.id}`,
         skillSlug: entry.id,
         name: entry.name ?? entry.id,
-        description: '',
+        description: entry.description ?? '',
         installedCount,
         applicableCount: machineIds.size,
         unknownMachineIds: [],
@@ -1439,6 +1484,10 @@ export function createFederationModule(options: FederationModuleOptions): Federa
   } | null => {
     if (!peer.lastSnapshot) return null;
     const pathname = targetPath.split('?')[0] ?? targetPath;
+    const queryIndex = targetPath.indexOf('?');
+    const query = queryIndex === -1 ? null : new URLSearchParams(targetPath.slice(queryIndex + 1));
+    const includeArchivedParam = query?.get('includeArchived');
+    const includeArchived = includeArchivedParam === 'true' || includeArchivedParam === '1';
     const headers: Record<string, string> = {
       'content-type': 'application/json; charset=utf-8',
       'X-Sidera-Offline-Snapshot': '1',
@@ -1466,36 +1515,37 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       };
     }
     if (pathname === '/api/roles') {
-      const roles = peer.lastSnapshot.catalog.roles
-        .map((asset) => asset.role)
-        .filter((role): role is NonNullable<typeof role> => Boolean(role))
-        .map((role) => {
-          const permissionMode =
-            role.permissions?.mode === 'read-only'
-              ? 'plan'
-              : role.permissions?.mode === 'full-access' || role.permissions?.mode === 'inherit'
-                ? role.permissions.mode
-                : null;
-          return {
-            roleId: role.id,
-            name: role.name,
-            description: role.description,
-            instructions: role.appendSystemPrompt ?? role.systemPrompt ?? '',
-            avatar: role.avatar ?? null,
-            archived: false,
-            revision: 1,
-            runtimeConfigId: `rcfg_${role.id}`,
-            resources: [
-              ...role.skillSlugs.map((slug) => ({ resourceId: `skill:${slug}`, revision: 1 })),
-              ...role.mcpServerNames.map((name) => ({ resourceId: `mcp:${name}`, revision: 1 }))
-            ],
-            permissionMode,
-            studioAuthority: false,
-            model: null,
-            thinking: null,
-            runnable: Boolean(role.preferredRuntimeId)
-          };
+      const roles: Array<Record<string, unknown>> = [];
+      for (const asset of peer.lastSnapshot.catalog.roles) {
+        if (!includeArchived && asset.archived === true) continue;
+        const role = asset.role;
+        if (!role) continue;
+        const permissionMode =
+          role.permissions?.mode === 'read-only'
+            ? 'plan'
+            : role.permissions?.mode === 'full-access' || role.permissions?.mode === 'inherit'
+              ? role.permissions.mode
+              : null;
+        roles.push({
+          roleId: role.id,
+          name: role.name,
+          description: role.description,
+          instructions: role.appendSystemPrompt ?? role.systemPrompt ?? '',
+          avatar: role.avatar ?? null,
+          archived: asset.archived === true,
+          revision: 1,
+          runtimeConfigId: `rcfg_${role.id}`,
+          resources: [
+            ...role.skillSlugs.map((slug) => ({ resourceId: `skill:${slug}`, revision: 1 })),
+            ...role.mcpServerNames.map((name) => ({ resourceId: `mcp:${name}`, revision: 1 }))
+          ],
+          permissionMode,
+          studioAuthority: false,
+          model: null,
+          thinking: null,
+          runnable: Boolean(role.preferredRuntimeId)
         });
+      }
       return {
         statusCode: 200,
         headers,
@@ -1503,14 +1553,17 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       };
     }
     if (pathname === '/api/resources') {
-      const resources = (peer.lastSnapshot.catalog?.skills ?? []).map((skillAsset) => ({
-        resourceId: 'skill:' + skillAsset.id,
-        kind: 'skill',
-        name: skillAsset.skill?.name ?? skillAsset.id,
-        slug: skillAsset.id,
-        description: '',
-        enabled: true
-      }));
+      const resources = (peer.lastSnapshot.catalog?.skills ?? [])
+        .filter((skillAsset) => includeArchived || skillAsset.archived !== true)
+        .map((skillAsset) => ({
+          resourceId: 'skill:' + skillAsset.id,
+          kind: 'skill',
+          name: skillAsset.skill?.name ?? skillAsset.id,
+          slug: skillAsset.id,
+          description: skillAsset.skill?.description ?? '',
+          archived: skillAsset.archived === true,
+          enabled: true
+        }));
       return {
         statusCode: 200,
         headers,

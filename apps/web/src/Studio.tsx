@@ -219,17 +219,17 @@ function Library({skill}){
  const archive=async(item)=>{
    if(!item||!await askConfirm({title:'归档'+title+'「'+item.name+'」？',description:'归档后可在筛选器的「已归档」中随时查看。',action:'归档'}))return
    await api((skill?'resources':'roles')+'/'+item[pk]+'/archive',{expectedRevision:item.revision})
-   await refresh();go(section)
+   await refresh();void fed?.reloadPanorama?.();go(section)
  }
  const unarchive=async(item)=>{
    if(!item)return
    await api((skill?'resources':'roles')+'/'+item[pk]+'/unarchive',{expectedRevision:item.revision})
-   await refresh()
+   await refresh();void fed?.reloadPanorama?.()
  }
  const removeForever=async(item)=>{
    if(!item||!await askConfirm({title:'永久删除'+title+'「'+item.name+'」？',description:'永久删除后无法恢复，相关配置与文件将被移除。',tone:'danger',action:'永久删除'}))return
    await api((skill?'resources':'roles')+'/'+item[pk],undefined,'DELETE')
-   await refresh()
+   await refresh();void fed?.reloadPanorama?.()
    if(key===item[pk])go(section)
  }
  const next=skill?roles.filter(r=>active(r)&&by(r.resources,'resourceId',item?.resourceId)):[]
