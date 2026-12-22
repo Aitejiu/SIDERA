@@ -302,7 +302,8 @@ function DayGraph({usage,metric,index,effectiveFocus,day,setDay,dayOwnerRef,prev
     </button>
    })}
    {points.length>0&&(()=>{
-    const labelCount=Math.min(points.length,typeof window!=='undefined'&&window.innerWidth<=600?4:7)
+    const isNarrow=typeof window!=='undefined'&&(window.matchMedia?.('(max-width: 600px)').matches||window.innerWidth<=600)
+    const labelCount=Math.min(points.length,isNarrow?4:7)
     const indexes=labelCount===1?[0]:Array.from({length:labelCount},(_,k)=>Math.round(k*(points.length-1)/(labelCount-1)))
     return [...new Set(indexes)].map((i,k)=>{
      const point=points[i]
@@ -562,7 +563,6 @@ export function UsageTrend({kind}:{kind:string}){
   load(refresh>0)
   return ()=>{request++;events.removeEventListener('runtimes.usage_updated',reload)}
  },[path,refresh,scopeKey])
- const resetQueryFocus=()=>{}
  const analysisKey=`${path}|${scopeKey}`
  const colors=app.dark?darkColors:lightColors
  return <>

@@ -105,4 +105,9 @@ export interface ChatMetadataStore {
   ): ChatMetadata;
   filePath(): string;
   flush?(): Promise<void>;
+  syncFromSessionState?(state: {
+    readonly sessionId: string;
+    readonly revision?: number;
+    readonly updatedAt?: string;
+  }): ChatMetadata | null;
 }

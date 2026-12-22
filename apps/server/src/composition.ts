@@ -220,7 +220,9 @@ function ensureDataDirs(dataDir: string): {
   for (const dir of Object.values(dirs)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
-      fs.chmodSync(dir, 0o700);
+      if (!fs.lstatSync(dir).isSymbolicLink()) {
+        fs.chmodSync(dir, 0o700);
+      }
     } catch {
       // Best-effort mode enforcement.
     }
@@ -678,6 +680,13 @@ export async function createSideraComposition(
     ...(options.usageCacheTtlMs !== undefined
       ? { usageCacheTtlMs: options.usageCacheTtlMs }
       : {}),
+    isRuntimeBusy: async (runtimeId: string) => {
+      for (const chatId of runtimeStatus.listRunning()) {
+        const st = await workspace.sessionStore.loadSessionState(chatId);
+        if (st?.runtimeId === runtimeId) return true;
+      }
+      return false;
+    },
     uiEvents
   });
   const recentChatsPort =

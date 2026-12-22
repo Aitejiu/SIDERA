@@ -1040,10 +1040,6 @@ function compareVersionsForUpdate(
   };
 }
 
-function isVersionedInstallPath(executablePath: string): boolean {
-  return versionedOriginFamily(executablePath) !== null;
-}
-
 function matchVersionedOriginFamily(slashPath: string): string | null {
   const versionsMatch = /^(.*\/versions)\/([^/]+)(?:\/.*)?$/i.exec(slashPath);
   if (versionsMatch?.[1] && versionsMatch[2]?.toLowerCase() !== 'node') {
@@ -1512,6 +1508,30 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
     return normalized;
   }
 
+  async function probeManagedFallbackLatest(
+    target: ResolvedTarget
+  ): Promise<{ readonly latestVersion: string; readonly selectedRegistry?: string } | null> {
+    switch (target.kind) {
+      case 'homebrew':
+        return { latestVersion: await probeHomebrewLatest(target) };
+      case 'uv_tool':
+        return { latestVersion: await probeUvToolLatest(target.packageName) };
+      case 'npm_global':
+      case 'pnpm_global':
+      case 'bun_global':
+      case 'native_claude':
+      case 'native_opencode': {
+        const probed = await probeNpmLatest(target.packageName);
+        return {
+          latestVersion: probed.version,
+          selectedRegistry: probed.registry
+        };
+      }
+      default:
+        return null;
+    }
+  }
+
   async function probeInstallationUpdate(
     installation: RuntimeInstallation,
     higherSibling: RuntimeInstallation | null = null
@@ -1566,6 +1586,41 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
 
     try {
       const info = await host.checkUpdate(installation.runtimeId);
+      const hostLatest = typeof info?.latestVersion === 'string' ? info.latestVersion.trim() : '';
+      if (info === null || hostLatest.length === 0) {
+        const fallback = await probeManagedFallbackLatest(target);
+        if (fallback !== null) {
+          const effectiveInstalled =
+            info?.currentVersion?.trim() || installedVersion || '0.0.0';
+          const comparison = compareVersionsForUpdate(
+            effectiveInstalled,
+            fallback.latestVersion
+          );
+          const latestVersion = comparison.latestVersion ?? fallback.latestVersion;
+          const updateAvailable = comparison.updateAvailable;
+          return {
+            info: {
+              runtimeId: installation.runtimeId,
+              kind: installation.kind,
+              installedVersion: effectiveInstalled,
+              latestVersion,
+              status: updateAvailable ? 'update_available' : 'up_to_date',
+              updateAvailable,
+              canOneClickUpdate: updateAvailable,
+              strategy: target.strategy,
+              strategyLabel: target.strategyLabel,
+              packageName: target.packageName,
+              displayCommand: buildDisplayCommand(target, latestVersion),
+              reason: info?.unavailableReason ?? null,
+              checkedAt
+            },
+            expiresAtMs,
+            ...(fallback.selectedRegistry !== undefined
+              ? { selectedRegistry: fallback.selectedRegistry }
+              : {})
+          };
+        }
+      }
       if (info === null) {
         return {
           info: {
@@ -2041,6 +2096,28 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
     }
   }
 
+  function isPackageManagerUpgradeTarget(
+    target: ResolvedTarget
+  ): target is Extract<
+    ResolvedTarget,
+    {
+      readonly kind:
+        | 'npm_global'
+        | 'pnpm_global'
+        | 'bun_global'
+        | 'homebrew'
+        | 'uv_tool';
+    }
+  > {
+    return (
+      target.kind === 'npm_global' ||
+      target.kind === 'pnpm_global' ||
+      target.kind === 'bun_global' ||
+      target.kind === 'homebrew' ||
+      target.kind === 'uv_tool'
+    );
+  }
+
   async function executeQueuedUpdate(
     installation: RuntimeInstallation,
     target: ResolvedTarget,
@@ -2106,21 +2183,57 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
 
     const previousVersion = installation.version;
     const startedAtMs = Date.now();
+    const controller = new AbortController();
+    activeAbortControllers.add(controller);
     let result: V2RuntimeUpgradeResult;
     try {
-      result = await host.upgrade(runtimeId);
-    } catch (error) {
-      if (error instanceof RuntimeModuleError) throw error;
-      const rawMessage = error instanceof Error ? error.message : String(error);
-      const safeErr = sanitizeOutputText(rawMessage, baseEnv, 400);
-      const fallbackCmd = buildDisplayCommand(target, null) ?? '';
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        `无法启动更新命令（${safeErr}）${
-          fallbackCmd ? `。可尝试在终端手动执行：${fallbackCmd}` : ''
-        }`,
-        'runtime_update_failed'
-      );
+      try {
+        result = await host.upgrade(runtimeId, { signal: controller.signal });
+      } catch (error) {
+        if (error instanceof RuntimeModuleError) throw error;
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const safeErr = sanitizeOutputText(rawMessage, baseEnv, 400);
+        const fallbackCmd = buildDisplayCommand(target, null) ?? '';
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `无法启动更新命令（${safeErr}）${
+            fallbackCmd ? `。可尝试在终端手动执行：${fallbackCmd}` : ''
+          }`,
+          'runtime_update_failed'
+        );
+      }
+      if (
+        result.kind === 'unsupported' &&
+        result.reason !== 'managed_externally' &&
+        isPackageManagerUpgradeTarget(target)
+      ) {
+        const cachedCheck = cache.get(cacheKeyFor(installation, null));
+        const knownLatestVersion = cachedCheck?.info.latestVersion ?? null;
+        if (target.kind === 'npm_global') {
+          cleanupStaleNpmTempDirs(target, now().getTime());
+        }
+        const upgradeOutcome = await runUpgradeProcess(
+          installation,
+          target,
+          knownLatestVersion,
+          cachedCheck?.selectedRegistry
+        );
+        const daemonOutput = await maybeUpdateCodexDaemon(
+          installation,
+          upgradeOutcome.outputSummary
+        );
+        result = {
+          runtimeId,
+          kind: 'upgraded',
+          previousVersion,
+          ...(knownLatestVersion !== null
+            ? { installedVersion: knownLatestVersion }
+            : {}),
+          output: daemonOutput
+        };
+      }
+    } finally {
+      activeAbortControllers.delete(controller);
     }
     try {
       await host.refreshProbe?.(runtimeId);

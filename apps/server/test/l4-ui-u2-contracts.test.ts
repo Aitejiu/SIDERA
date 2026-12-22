@@ -371,7 +371,7 @@ describe('L4-UI-U2 U1-CR regressions', () => {
     expect(staleConfig.statusCode).toBe(409);
     expect(staleConfig.json().error).toBe('revision_conflict');
 
-    // Explicit model: null falls back to the bound config model.
+    // Explicit model: null clears the bound L2 profile preference and virtual config model.
     const rolePatch = await server.app.inject({
       method: 'PATCH',
       url: `/api/roles/${encodeURIComponent(roleId)}`,
@@ -379,7 +379,8 @@ describe('L4-UI-U2 U1-CR regressions', () => {
     });
     expect(rolePatch.statusCode).toBe(200);
     profile = server.composition.workspace.profiles.getProfile(roleId);
-    expect(profile?.preferredModel).toBe('gpt-6');
+    expect(profile?.preferredModel).toBeUndefined();
+    expect(profile?.preferredProviderId).toBeUndefined();
   });
 
   it('honors Last-Event-ID on workspace-terminal SSE reconnect cursor', async () => {

@@ -1020,10 +1020,10 @@ describe('L4-V2-C runtimes usage analytics and persistent upgrade jobs', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().totals).toMatchObject({
       requests: 1,
-      inputTokens: 300,
+      inputTokens: 330,
       outputTokens: 50,
       cacheReadTokens: 30,
-      totalTokens: 350
+      totalTokens: 380
     });
     expect(fs.statSync(logPath).mtimeMs).toBe(beforeStat.mtimeMs);
     expect(fs.readFileSync(logPath, 'utf8')).toBe(content);

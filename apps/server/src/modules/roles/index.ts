@@ -19,6 +19,7 @@ import {
 } from '../../shared/profile-meta-ports.js';
 import {
   applyRoleMetadataPatchToProfile,
+  createInMemoryRoleMetadataStore,
   type L2ProfileFacade
 } from '../../shared/l2-profile-facade.js';
 import { isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
@@ -231,128 +232,6 @@ export function seedCleanroomProfiles(profiles: AgentProfileRegistry): void {
       profiles.upsertProfile({ ...current, appendSystemPrompt: seed.appendSystemPrompt });
     }
   }
-}
-
-function createInMemoryRoleMetadataStore(): RoleMetadataStore {
-  const roles = new Map<string, RoleMetadata>();
-  const snapshot = (profileId: string): RoleMetadata =>
-    roles.get(profileId) ?? {
-      profileId,
-      studioAuthority: profileId === 'manager',
-      archived: false,
-      revision: 1,
-      memoryConnectionIds: []
-    };
-  const clone = (entry: RoleMetadata): RoleMetadata => ({
-    ...entry,
-    ...(entry.ephemeral ? { ephemeral: { ...entry.ephemeral } } : {}),
-    ...(entry.model ? { model: { ...entry.model } } : {}),
-    ...(entry.thinking ? { thinking: { ...entry.thinking } } : {}),
-    ...(entry.memoryConnectionIds ? { memoryConnectionIds: [...entry.memoryConnectionIds] } : {})
-  });
-  return {
-    get(profileId: string): RoleMetadata {
-      return clone(snapshot(profileId));
-    },
-    setStudioAuthority(profileId: string, studioAuthority: boolean): RoleMetadata {
-      const next: RoleMetadata = { ...snapshot(profileId), studioAuthority };
-      roles.set(profileId, next);
-      return clone(next);
-    },
-    update(profileId: string, patch: RoleMetadataPatch): RoleMetadata {
-      const existing = snapshot(profileId);
-      const next: RoleMetadata = {
-        ...existing,
-        ...(patch.studioAuthority !== undefined
-          ? { studioAuthority: patch.studioAuthority }
-          : {}),
-        ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
-        ...(patch.revision !== undefined
-          ? { revision: Math.max(1, Math.trunc(patch.revision)) }
-          : {}),
-        ...(patch.runtimeConfigId !== undefined
-          ? { runtimeConfigId: patch.runtimeConfigId }
-          : {}),
-        ...(patch.model !== undefined
-          ? {
-              model:
-                patch.model === null
-                  ? null
-                  : {
-                      ...(patch.model.providerId ? { providerId: patch.model.providerId } : {}),
-                      modelId: patch.model.modelId
-                    }
-            }
-          : {}),
-        ...(patch.thinking !== undefined
-          ? {
-              thinking:
-                patch.thinking === null
-                  ? null
-                  : { ...(patch.thinking.variant ? { variant: patch.thinking.variant } : {}) }
-            }
-          : {}),
-        ...(patch.memoryConnectionIds !== undefined
-          ? { memoryConnectionIds: [...patch.memoryConnectionIds] }
-          : {})
-      };
-      roles.set(profileId, next);
-      return clone(next);
-    },
-    setEphemeral(profileId, ephemeral) {
-      const next: RoleMetadata = {
-        ...snapshot(profileId),
-        studioAuthority: false,
-        ephemeral: {
-          demandId: ephemeral.demandId,
-          demandTitle: ephemeral.demandTitle,
-          spaceId: ephemeral.spaceId,
-          archived: ephemeral.archived === true,
-          createdAt: new Date().toISOString()
-        }
-      };
-      roles.set(profileId, next);
-      return clone(next);
-    },
-    clearEphemeral(profileId: string): RoleMetadata {
-      const existing = snapshot(profileId);
-      const { ephemeral: _ephemeral, ...rest } = existing;
-      const next: RoleMetadata = { ...rest };
-      roles.set(profileId, next);
-      return clone(next);
-    },
-    archiveEphemeralForDemand(demandId: string): readonly string[] {
-      const changed: string[] = [];
-      for (const [profileId, entry] of roles) {
-        if (entry.ephemeral?.demandId !== demandId || entry.ephemeral.archived) continue;
-        roles.set(profileId, {
-          ...entry,
-          ephemeral: { ...entry.ephemeral, archived: true, archivedAt: new Date().toISOString() }
-        });
-        changed.push(profileId);
-      }
-      return changed;
-    },
-    unarchiveEphemeralForDemand(demandId: string): readonly string[] {
-      const changed: string[] = [];
-      for (const [profileId, entry] of roles) {
-        if (entry.ephemeral?.demandId !== demandId || !entry.ephemeral.archived) continue;
-        const { archivedAt: _archivedAt, ...rest } = entry.ephemeral;
-        roles.set(profileId, { ...entry, ephemeral: { ...rest, archived: false } });
-        changed.push(profileId);
-      }
-      return changed;
-    },
-    isEphemeralArchived(profileId: string): boolean {
-      return roles.get(profileId)?.ephemeral?.archived === true;
-    },
-    list(): readonly RoleMetadata[] {
-      return [...roles.values()].map(clone);
-    },
-    filePath(): string {
-      return ':memory:';
-    }
-  };
 }
 
 function slugifyRoleId(raw: string): string {
@@ -855,15 +734,19 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
     const preferredModel =
       explicitPreferredModel ??
       (Object.hasOwn(rawBody, 'model')
-        ? (normalizedModel?.modelId ?? cfg?.model?.modelId)
+        ? normalizedModel === null
+          ? undefined
+          : (normalizedModel?.modelId ?? cfg?.model?.modelId)
         : (cfg?.model?.modelId ?? existing?.preferredModel));
     const preferredProviderId =
       explicitPreferredModel !== undefined
         ? undefined
         : Object.hasOwn(rawBody, 'model')
-          ? normalizedModel !== null && normalizedModel !== undefined
-            ? normalizedModel.providerId
-            : cfg?.model?.providerId
+          ? normalizedModel === null
+            ? undefined
+            : normalizedModel !== undefined
+              ? normalizedModel.providerId
+              : cfg?.model?.providerId
           : (cfg?.model?.providerId ?? existing?.preferredProviderId);
     const normalizedThinking = Object.hasOwn(rawBody, 'thinking')
       ? normalizeUiThinking(rawBody.thinking)
@@ -873,9 +756,11 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
     }
     const preferredEffort =
       Object.hasOwn(rawBody, 'thinking')
-        ? (normalizedThinking && normalizedThinking !== null && normalizedThinking.variant
+        ? normalizedThinking === null
+          ? undefined
+          : normalizedThinking && normalizedThinking.variant
             ? normalizedThinking.variant
-            : (cfg?.thinking?.variant ?? existing?.preferredEffort))
+            : (cfg?.thinking?.variant ?? existing?.preferredEffort)
         : (cfg?.thinking?.variant ?? existing?.preferredEffort);
     const profile: AgentProfile = {
       id: roleId,

@@ -3,12 +3,19 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RuntimeAuthStatus, RuntimeDescriptor, RuntimeEngine } from '@sidera/runtime';
+import { createFakeRuntime } from '@sidera/agent';
 import { createSideraServer, type SideraServerInstance } from '../src/index.js';
+import {
+  createHostRuntimeUpdater,
+  type CommandRunRequest,
+  type V2UpdaterHostPort
+} from '../src/modules/runtimes/runtime-updater.js';
 import type { SideraUsageReaderPort } from '../src/shared/usage-ports.js';
 import {
   cleanupTempDirs,
   createStubRuntimeEngine,
   makeTempDir,
+  waitForCondition,
   writeFile
 } from './test-helpers.js';
 
@@ -478,4 +485,207 @@ describe('Step 3A runtimes + Magpie analytics', () => {
     expect(fs.existsSync(cachePath)).toBe(true);
     expect(fs.statSync(cachePath).mode & 0o777).toBe(0o600);
   });
+
+  it('reads real-shape Claude JSONL cache tokens without double subtraction', async () => {
+    const dataDir = makeTempDir('sdr-step3a-claude-cache-data-');
+    const cwd = makeTempDir('sdr-step3a-claude-cache-cwd-');
+    const hostHomeDir = makeTempDir('sdr-step3a-claude-cache-home-');
+    const nowIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const logPath = path.join(
+      hostHomeDir,
+      '.claude',
+      'projects',
+      'demo',
+      'session-claude-cache.jsonl'
+    );
+    writeFile(
+      logPath,
+      `${JSON.stringify({
+        type: 'assistant',
+        sessionId: 'host-claude-cache',
+        timestamp: nowIso,
+        message: {
+          model: 'claude-sonnet-4-5',
+          usage: {
+            input_tokens: 12,
+            cache_read_input_tokens: 45000,
+            cache_creation_input_tokens: 1200,
+            output_tokens: 500
+          }
+        }
+      })}\n`
+    );
+    const server = await makeServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir
+    });
+    const res = await server.app.inject({
+      method: 'GET',
+      url: '/api/runtimes/usage?days=7&scope=local&refresh=1',
+      headers: UI
+    });
+    expect(res.statusCode).toBe(200);
+    const totals = res.json().data.totals as Record<string, any>;
+    expect(totals).toMatchObject({
+      requests: 1,
+      inputTokens: 46212,
+      cacheReadTokens: 45000,
+      cacheWriteTokens: 1200,
+      outputTokens: 500,
+      totalTokens: 46712
+    });
+    expect(totals.cacheHitRate).toBeGreaterThan(0);
+    expect(totals.cacheHitRate).toBeLessThan(1);
+  });
+
+  it('blocks non-forced runtime updates while a session is actively running', async () => {
+    const dataDir = makeTempDir('sdr-step3a-busy-data-');
+    const cwd = makeTempDir('sdr-step3a-busy-cwd-');
+    const hostHomeDir = makeTempDir('sdr-step3a-busy-home-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        {
+          matchText: 'busy hold',
+          replyText: 'busy done',
+          barrierId: 'cr02-busy-turn'
+        }
+      ]
+    });
+    const server = await makeServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: fakeRuntime,
+      hostHomeDir
+    });
+    const chat = await server.app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { runtimeId: 'claude', cwd }
+    });
+    expect(chat.statusCode).toBe(200);
+    const chatId = chat.json().chat.id as string;
+    const send = await server.app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/messages`,
+      payload: { text: 'busy hold' }
+    });
+    expect(send.statusCode).toBe(202);
+    await fakeRuntime.waitForBarrier('cr02-busy-turn', 5000);
+    const updateRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/runtimes/claude/update',
+      payload: {}
+    });
+    expect(updateRes.statusCode, updateRes.body).toBe(200);
+    const jobId = updateRes.json().data.jobId as string;
+    await waitForCondition(async () => {
+      const jobsRes = await server.app.inject({
+        method: 'GET',
+        url: '/api/runtimes/update-jobs'
+      });
+      const job = (jobsRes.json().jobs as Array<Record<string, any>>).find(
+        (entry) => entry.jobId === jobId
+      );
+      return Boolean(job && job.status !== 'queued' && job.status !== 'running');
+    }, 4000, 25);
+    const jobsRes = await server.app.inject({
+      method: 'GET',
+      url: '/api/runtimes/update-jobs'
+    });
+    const busyJob = (jobsRes.json().jobs as Array<Record<string, any>>).find(
+      (entry) => entry.jobId === jobId
+    );
+    expect(busyJob).toMatchObject({
+      status: 'failed',
+      errorCode: 'runtime_busy_active_executions'
+    });
+    fakeRuntime.releaseBarrier('cr02-busy-turn');
+    await waitForCondition(async () => {
+      const detail = await server.app.inject({ method: 'GET', url: `/api/chats/${chatId}` });
+      const body = detail.json() as Record<string, any>;
+      return body.running === false && body.state?.turnCount === 1;
+    }, 5000, 25);
+  });
+
+  it('falls back to package-manager probe and upgrade paths with AbortSignal', async () => {
+    const root = makeTempDir('sdr-step3a-npm-target-');
+    const prefix = path.join(root, 'prefix');
+    const packageDir = path.join(
+      prefix,
+      'lib',
+      'node_modules',
+      '@anthropic-ai',
+      'claude-code'
+    );
+    fs.mkdirSync(packageDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(packageDir, 'package.json'),
+      JSON.stringify({ name: '@anthropic-ai/claude-code', version: '1.0.0' }),
+      'utf8'
+    );
+    const executablePath = path.join(packageDir, 'cli.js');
+    fs.writeFileSync(executablePath, '#!/usr/bin/env node\n', 'utf8');
+    const installation = {
+      runtimeId: 'claude',
+      kind: 'claude',
+      version: '1.0.0',
+      executablePath
+    };
+    const signals: Array<AbortSignal | undefined> = [];
+    const runCalls: CommandRunRequest[] = [];
+    const host: V2UpdaterHostPort = {
+      async listInstallations() {
+        return [installation];
+      },
+      async describeInstallation() {
+        return installation;
+      },
+      async checkUpdate() {
+        return null;
+      },
+      async upgrade(_runtimeId, options) {
+        signals.push(options?.signal);
+        return { runtimeId: 'claude', kind: 'unsupported', reason: 'package_manager' };
+      },
+      async refreshProbe() {
+        // no-op
+      }
+    };
+    const updater = createHostRuntimeUpdater({
+      host,
+      fetch: (async () =>
+        new Response(JSON.stringify({ version: '2.0.0' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })) as typeof fetch,
+      runCommand: async (request) => {
+        runCalls.push(request);
+        return { exitCode: 0, signal: null, timedOut: false, stdout: 'ok', stderr: '' };
+      },
+      env: { PATH: process.env.PATH ?? '' },
+      homeDir: root
+    });
+    try {
+      const info = await updater.checkOne('claude', { refresh: true });
+      expect(info).toMatchObject({
+        runtimeId: 'claude',
+        status: 'update_available',
+        installedVersion: '1.0.0',
+        latestVersion: '2.0.0',
+        updateAvailable: true,
+        strategy: 'npm_global'
+      });
+      const result = await updater.applyUpdate('claude', { force: true });
+      expect(signals[0]).toBeInstanceOf(AbortSignal);
+      expect(runCalls.some((call) => call.args.includes('install'))).toBe(true);
+      expect(result.updated).toBe(true);
+      expect(result.outputSummary).toContain('ok');
+    } finally {
+      await updater.close();
+    }
+  });
+
 });

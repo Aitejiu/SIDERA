@@ -116,6 +116,11 @@ export interface UiRecordStore {
 
 export interface LedgerRecordProjector extends UiRecordStore {
   ensureHydrated(chatId: string): Promise<void>;
+  ingestLedgerEntry(
+    chatId: string,
+    entry: LedgerTurnCompletedEntry,
+    meta?: ChatMetadata | null
+  ): void;
 }
 
 interface ChatProjectorState {
@@ -167,6 +172,122 @@ function mapLedgerOutcome(entry: LedgerTurnCompletedEntry): {
     return { inputStatus: 'interrupted', terminalOutcome: 'interrupted' };
   }
   return { inputStatus: 'succeeded', terminalOutcome: 'succeeded' };
+}
+
+function buildProjectedTurnInput(
+  entry: LedgerTurnCompletedEntry,
+  queueOrder: number,
+  fallbackTime: string
+): UiInputRecord {
+  const inputId = entry.turnId || `turn_${entry.turnNumber}`;
+  const executionId = entry.turnId || inputId;
+  const createdAt = entry.timestamp || fallbackTime;
+  const { inputStatus } = mapLedgerOutcome(entry);
+  return {
+    inputId,
+    kind: 'message',
+    text: entry.userText,
+    queueOrder,
+    revision: 1,
+    executionId,
+    status: inputStatus,
+    ...(entry.errorMessage ? { errorMessage: entry.errorMessage } : {}),
+    createdAt,
+    updatedAt: createdAt
+  };
+}
+
+function buildProjectedTurnRecords(
+  entry: LedgerTurnCompletedEntry,
+  queueOrder: number,
+  fallbackTime: string
+): PendingProjectedRecord[] {
+  const inputId = entry.turnId || `turn_${entry.turnNumber}`;
+  const executionId = entry.turnId || inputId;
+  const createdAt = entry.timestamp || fallbackTime;
+  const { inputStatus, terminalOutcome } = mapLedgerOutcome(entry);
+  const records: PendingProjectedRecord[] = [];
+  records.push({
+    executionId,
+    kind: 'input.submitted',
+    createdAt,
+    data: { inputId, kind: 'message', text: entry.userText, queueOrder }
+  });
+  records.push({
+    executionId,
+    kind: 'input.accepted',
+    createdAt,
+    data: { inputId, executionId }
+  });
+  if (typeof entry.reasoningText === 'string' && entry.reasoningText.length > 0) {
+    records.push({
+      executionId,
+      kind: 'reasoning.delta',
+      createdAt,
+      data: { delta: entry.reasoningText }
+    });
+  }
+  for (const tool of entry.toolSummaries ?? []) {
+    const fileChanges = Array.isArray(tool.fileChanges)
+      ? tool.fileChanges.map((change) => ({ ...change }))
+      : undefined;
+    records.push({
+      executionId,
+      kind: 'tool.start',
+      createdAt,
+      data: {
+        toolCallId: tool.callId,
+        name: tool.toolName,
+        preview: tool.preview,
+        status: tool.status,
+        ...(tool.input !== undefined ? { input: tool.input } : {}),
+        ...(fileChanges ? { fileChanges } : {})
+      }
+    });
+    records.push({
+      executionId,
+      kind: 'tool.result',
+      createdAt,
+      data: {
+        toolCallId: tool.callId,
+        name: tool.toolName,
+        output: tool.preview,
+        ok: tool.status !== 'failed',
+        preview: tool.preview,
+        status: tool.status,
+        ...(tool.input !== undefined ? { input: tool.input } : {}),
+        ...(fileChanges ? { fileChanges } : {})
+      }
+    });
+  }
+  if (typeof entry.assistantText === 'string' && entry.assistantText.length > 0) {
+    records.push({
+      executionId,
+      kind: 'reply.delta',
+      createdAt,
+      data: { delta: entry.assistantText }
+    });
+  }
+  records.push({
+    executionId,
+    kind: 'input.finished',
+    createdAt,
+    data: { inputId, executionId, state: inputStatus }
+  });
+  records.push({
+    executionId,
+    kind: 'terminal',
+    createdAt,
+    data: {
+      outcome: terminalOutcome,
+      text: entry.assistantText,
+      ...(entry.errorMessage ? { errorMessage: entry.errorMessage } : {}),
+      ...(Array.isArray(entry.fileChanges) && entry.fileChanges.length > 0
+        ? { fileChanges: entry.fileChanges.map((change) => ({ ...change })) }
+        : {})
+    }
+  });
+  return records;
 }
 
 export function createLedgerRecordProjector(input: {
@@ -439,6 +560,38 @@ export function createLedgerRecordProjector(input: {
     }
   };
 
+  const pushLiveRecord = (
+    chatId: string,
+    kind: UiChatRecordKind,
+    data: Record<string, unknown>,
+    options: {
+      readonly executionId?: string;
+      readonly createdAt?: string;
+    } = {}
+  ): UiChatRecord => {
+    const state = getState(chatId);
+    const sequence = state.nextSequence++;
+    const record: UiChatRecord = {
+      sequence,
+      ...(options.executionId ? { executionId: options.executionId } : {}),
+      kind,
+      createdAt: options.createdAt ?? new Date().toISOString(),
+      data: { ...data }
+    };
+    state.records.push(record);
+    if (state.records.length > 5000) {
+      state.records.splice(0, state.records.length - 5000);
+    }
+    for (const listener of [...(listeners.get(chatId) ?? [])]) {
+      try {
+        listener({ ...record, data: { ...record.data } });
+      } catch {
+        // Subscriber failures must never affect the live overlay.
+      }
+    }
+    return { ...record, data: { ...record.data } };
+  };
+
   return {
     filePath(chatId: string): string {
       return path.join(workspace.dataDir, 'sessions', chatId, 'ledger.jsonl');
@@ -463,6 +616,35 @@ export function createLedgerRecordProjector(input: {
     },
 
     ensureHydrated,
+
+    ingestLedgerEntry(
+      chatId: string,
+      entry: LedgerTurnCompletedEntry,
+      meta?: ChatMetadata | null
+    ): void {
+      if (entry.kind !== 'turn_completed') return;
+      const state = getState(chatId);
+      const inputId = entry.turnId || `turn_${entry.turnNumber}`;
+      if (state.inputs.has(inputId)) return;
+      if (
+        state.records.some(
+          (record) =>
+            record.kind === 'input.submitted' && record.data.inputId === inputId
+        )
+      ) {
+        return;
+      }
+      const fallbackTime = meta?.createdAt ?? new Date().toISOString();
+      const queueOrder = ++state.nextOrder;
+      const projectedInput = buildProjectedTurnInput(entry, queueOrder, fallbackTime);
+      state.inputs.set(projectedInput.inputId, projectedInput);
+      for (const pending of buildProjectedTurnRecords(entry, queueOrder, fallbackTime)) {
+        pushLiveRecord(chatId, pending.kind, pending.data, {
+          ...(pending.executionId ? { executionId: pending.executionId } : {}),
+          createdAt: pending.createdAt
+        });
+      }
+    },
 
     listInputs(chatId: string, afterOrder = 0, limit = 200): readonly UiInputRecord[] {
       const state = getState(chatId);
@@ -552,27 +734,7 @@ export function createLedgerRecordProjector(input: {
     },
 
     appendRecord(chatId, kind, data, options = {}): UiChatRecord {
-      const state = getState(chatId);
-      const sequence = state.nextSequence++;
-      const record: UiChatRecord = {
-        sequence,
-        ...(options.executionId ? { executionId: options.executionId } : {}),
-        kind,
-        createdAt: options.createdAt ?? new Date().toISOString(),
-        data: { ...data }
-      };
-      state.records.push(record);
-      if (state.records.length > 5000) {
-        state.records.splice(0, state.records.length - 5000);
-      }
-      for (const listener of [...(listeners.get(chatId) ?? [])]) {
-        try {
-          listener({ ...record, data: { ...record.data } });
-        } catch {
-          // Subscriber failures must never affect the live overlay.
-        }
-      }
-      return { ...record, data: { ...record.data } };
+      return pushLiveRecord(chatId, kind, data, options);
     },
 
     subscribeRecords(chatId, listener): () => void {

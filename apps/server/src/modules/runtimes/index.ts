@@ -101,6 +101,7 @@ export interface RuntimesModuleOptions {
   readonly hostUsageScanner?: HostUsageScannerPort;
   readonly hostHomeDir?: string;
   readonly usageCacheTtlMs?: number;
+  readonly isRuntimeBusy?: (runtimeId: string) => boolean | Promise<boolean>;
   readonly uiEvents?: UiEventBus;
 }
 
@@ -1093,7 +1094,14 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
       } catch {
         // Best-effort probe refresh after upgrade.
       }
-    }
+    },
+    ...(options.isRuntimeBusy !== undefined
+      ? {
+          async isRuntimeBusy(runtimeId: string): Promise<boolean> {
+            return Boolean(await options.isRuntimeBusy?.(runtimeId));
+          }
+        }
+      : {})
   };
 
   const runtimeUpdater = createHostRuntimeUpdater({

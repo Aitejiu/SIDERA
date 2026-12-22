@@ -35,6 +35,31 @@ function setOptionalField(
   else target[key] = value;
 }
 
+type LegacyPathKind = 'missing' | 'symlink' | 'file' | 'directory' | 'other';
+
+function lstatPathKind(filePath: string): LegacyPathKind {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink()) return 'symlink';
+    if (stat.isDirectory()) return 'directory';
+    if (stat.isFile()) return 'file';
+    return 'other';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing';
+    throw err;
+  }
+}
+
+function readLegacyJsonOrNull<T>(filePath: string): T | null {
+  if (lstatPathKind(filePath) !== 'file') return null;
+  try {
+    return readJsonFile<T | null>(filePath, null);
+  } catch {
+    return null;
+  }
+}
+
 function migrateProfile(input: {
   readonly workspace: AgentWorkspace;
   readonly profileId: string;
@@ -151,7 +176,30 @@ export async function migrateLegacyL4ShadowStores(input: {
   const { workspace } = input;
   const l4Dir = path.join(dataDir, 'l4');
   const markerPath = path.join(l4Dir, LEGACY_L4_MIGRATION_MARKER);
-  if (fs.existsSync(markerPath)) return;
+
+  let l4Kind: LegacyPathKind;
+  try {
+    l4Kind = lstatPathKind(l4Dir);
+  } catch {
+    return;
+  }
+  if (l4Kind === 'symlink') return;
+  if (l4Kind === 'missing') {
+    fs.mkdirSync(l4Dir, { recursive: true, mode: 0o700 });
+  } else if (l4Kind !== 'directory') {
+    return;
+  }
+
+  const markerKind = lstatPathKind(markerPath);
+  if (markerKind === 'symlink') {
+    try {
+      fs.unlinkSync(markerPath);
+    } catch {
+      return;
+    }
+  } else if (markerKind !== 'missing') {
+    return;
+  }
 
   const roleTagsPath = path.join(l4Dir, 'role-tags.json');
   const runtimeConfigsPath = path.join(l4Dir, 'runtime-configs.json');
@@ -167,20 +215,28 @@ export async function migrateLegacyL4ShadowStores(input: {
     chats: 0,
     removedFiles: 0
   };
-  const hadLegacyArtifacts =
-    fs.existsSync(roleTagsPath) ||
-    fs.existsSync(runtimeConfigsPath) ||
-    fs.existsSync(resourceMetaPath) ||
-    fs.existsSync(chatIndexPath) ||
-    fs.existsSync(chatRecordsDir);
+  const legacyKinds: Array<readonly [string, LegacyPathKind]> = [
+    [roleTagsPath, lstatPathKind(roleTagsPath)],
+    [runtimeConfigsPath, lstatPathKind(runtimeConfigsPath)],
+    [resourceMetaPath, lstatPathKind(resourceMetaPath)],
+    [chatIndexPath, lstatPathKind(chatIndexPath)],
+    [chatRecordsDir, lstatPathKind(chatRecordsDir)]
+  ];
+  for (const [legacyPath, kind] of legacyKinds) {
+    if (kind !== 'symlink') continue;
+    try {
+      fs.unlinkSync(legacyPath);
+      counts.removedFiles += 1;
+    } catch {
+      // Symlink cleanup is best effort; never follow it.
+    }
+  }
 
-  const roleTags = readJsonFile<{ readonly roles?: Record<string, unknown> } | null>(
-    roleTagsPath,
-    null
+  const roleTags = readLegacyJsonOrNull<{ readonly roles?: Record<string, unknown> }>(
+    roleTagsPath
   );
-  const runtimeConfigsFile = readJsonFile<{ readonly configs?: unknown[] } | null>(
-    runtimeConfigsPath,
-    null
+  const runtimeConfigsFile = readLegacyJsonOrNull<{ readonly configs?: unknown[] }>(
+    runtimeConfigsPath
   );
   const configById = new Map<string, RuntimeConfig>();
   if (Array.isArray(runtimeConfigsFile?.configs)) {
@@ -234,10 +290,9 @@ export async function migrateLegacyL4ShadowStores(input: {
     counts.runtimeConfigs += 1;
   }
 
-  const resourceMeta = readJsonFile<{ readonly resources?: Record<string, unknown> } | null>(
-    resourceMetaPath,
-    null
-  );
+  const resourceMeta = readLegacyJsonOrNull<{
+    readonly resources?: Record<string, unknown>;
+  }>(resourceMetaPath);
   if (resourceMeta?.resources && typeof resourceMeta.resources === 'object') {
     for (const [resourceId, rawMeta] of Object.entries(resourceMeta.resources)) {
       const meta = asObject(rawMeta);
@@ -283,9 +338,8 @@ export async function migrateLegacyL4ShadowStores(input: {
     }
   }
 
-  const chatIndex = readJsonFile<{ readonly chats?: Record<string, unknown> } | null>(
-    chatIndexPath,
-    null
+  const chatIndex = readLegacyJsonOrNull<{ readonly chats?: Record<string, unknown> }>(
+    chatIndexPath
   );
   if (chatIndex?.chats && typeof chatIndex.chats === 'object') {
     for (const [sessionId, rawChat] of Object.entries(chatIndex.chats)) {
@@ -316,6 +370,7 @@ export async function migrateLegacyL4ShadowStores(input: {
           ...(state.metadata ?? {}),
           ...extension
         },
+        revision: Math.max(state.revision ?? 1, normalized.revision),
         updatedAt: normalized.updatedAt || state.updatedAt
       };
       await workspace.sessionStore.saveSessionState(sessionId, nextState);
@@ -324,16 +379,22 @@ export async function migrateLegacyL4ShadowStores(input: {
   }
 
   for (const legacyPath of [roleTagsPath, runtimeConfigsPath, resourceMetaPath, chatIndexPath]) {
-    if (!fs.existsSync(legacyPath)) continue;
-    fs.rmSync(legacyPath, { force: true });
-    counts.removedFiles += 1;
+    const kind = lstatPathKind(legacyPath);
+    if (kind === 'missing') continue;
+    if (kind === 'symlink' || kind === 'file') {
+      fs.rmSync(legacyPath, { force: true });
+      counts.removedFiles += 1;
+    }
   }
-  if (fs.existsSync(chatRecordsDir)) {
+  const chatRecordsKind = lstatPathKind(chatRecordsDir);
+  if (chatRecordsKind === 'symlink' || chatRecordsKind === 'file') {
+    fs.rmSync(chatRecordsDir, { force: true });
+    counts.removedFiles += 1;
+  } else if (chatRecordsKind === 'directory') {
     fs.rmSync(chatRecordsDir, { recursive: true, force: true });
     counts.removedFiles += 1;
   }
 
-  if (!hadLegacyArtifacts) return;
   writeJsonAtomic0600(markerPath, {
     version: 1,
     migratedAt: new Date().toISOString(),

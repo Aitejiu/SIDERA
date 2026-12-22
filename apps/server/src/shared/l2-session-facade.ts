@@ -17,6 +17,28 @@ export interface L2SessionFacade extends ChatMetadataStore {
   flush(): Promise<void>;
 }
 
+function deepEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left !== typeof right || left === null || right === null) return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
+      return false;
+    }
+    return left.every((value, index) => deepEqual(value, right[index]));
+  }
+  if (typeof left === 'object' && typeof right === 'object') {
+    const leftRecord = left as Record<string, unknown>;
+    const rightRecord = right as Record<string, unknown>;
+    const leftKeys = Object.keys(leftRecord).filter((key) => leftRecord[key] !== undefined);
+    const rightKeys = Object.keys(rightRecord).filter((key) => rightRecord[key] !== undefined);
+    if (leftKeys.length !== rightKeys.length) return false;
+    return leftKeys.every(
+      (key) => Object.hasOwn(rightRecord, key) && deepEqual(leftRecord[key], rightRecord[key])
+    );
+  }
+  return false;
+}
+
 function normalizeRuntimeSwitchNotice(raw: unknown): RuntimeSwitchNotice | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
@@ -220,7 +242,10 @@ export function chatMetadataFromSessionState(state: SessionState): ChatMetadata 
     archived: state.archived === true,
     pinnedAt: state.pinnedAt ?? null,
     pinned: Boolean(state.pinnedAt),
-    permissionMode: state.permissionMode ?? null,
+    permissionMode:
+      state.permissionMode ??
+      (metadata.permissionMode as ChatPermissionMode | null | undefined) ??
+      null,
     queuePaused: state.queuePaused === true,
     revision: state.revision ?? 1,
     createdAt: state.createdAt,
@@ -246,6 +271,7 @@ export function sessionExtensionMetadataFromChatMetadata(
     isWorktree: metadata.isWorktree,
     roleKind: metadata.roleKind,
     baseProfileId: metadata.baseProfileId,
+    permissionMode: metadata.permissionMode,
     autonomyMode: metadata.autonomyMode,
     lastReadAt: metadata.lastReadAt,
     unreadCompletedAt: metadata.unreadCompletedAt,
@@ -269,6 +295,7 @@ export async function createL2SessionFacade(
   const cache = new Map<string, ChatMetadata>();
   const persistChains = new Map<string, Promise<void>>();
   const dirty = new Set<string>();
+  const mutationSeq = new Map<string, number>();
 
   const states = await workspace.sessionStore.listSessions();
   for (const state of states) {
@@ -277,43 +304,141 @@ export async function createL2SessionFacade(
     }
   }
 
+  const bumpCachedRevision = (
+    sessionId: string,
+    revision: number,
+    updatedAt?: string
+  ): void => {
+    const current = cache.get(sessionId);
+    if (!current || typeof revision !== 'number') return;
+    const nextRevision = Math.max(current.revision, revision);
+    const nextUpdatedAt =
+      typeof updatedAt === 'string' ? updatedAt : current.updatedAt;
+    if (nextRevision === current.revision && nextUpdatedAt === current.updatedAt) return;
+    cache.set(sessionId, {
+      ...current,
+      revision: nextRevision,
+      updatedAt: nextUpdatedAt
+    });
+  };
+
+  const syncFromSessionState = (state: {
+    readonly sessionId: string;
+    readonly revision?: number;
+    readonly updatedAt?: string;
+  }): ChatMetadata | null => {
+    const current = cache.get(state.sessionId);
+    if (!current) return null;
+    if (typeof state.revision !== 'number') return current;
+    const nextRevision = Math.max(current.revision, state.revision);
+    const alignUpdatedAt =
+      !dirty.has(state.sessionId) && typeof state.updatedAt === 'string';
+    const nextUpdatedAt = alignUpdatedAt ? state.updatedAt! : current.updatedAt;
+    if (nextRevision === current.revision && nextUpdatedAt === current.updatedAt) {
+      return current;
+    }
+    const next: ChatMetadata = {
+      ...current,
+      revision: nextRevision,
+      updatedAt: nextUpdatedAt
+    };
+    cache.set(state.sessionId, next);
+    return next;
+  };
+
+  const metadataNeedsPersist = (
+    state: SessionState,
+    metadata: ChatMetadata
+  ): boolean => {
+    if ((state.title ?? '') !== metadata.title) return true;
+    if ((state.archived === true) !== metadata.archived) return true;
+    if ((state.pinnedAt ?? null) !== metadata.pinnedAt) return true;
+    if ((state.queuePaused === true) !== metadata.queuePaused) return true;
+    const extension = sessionExtensionMetadataFromChatMetadata(metadata);
+    const stateMetadata = state.metadata ?? {};
+    return !Object.entries(extension).every(([key, value]) =>
+      deepEqual(stateMetadata[key], value)
+    );
+  };
+
   const persistNow = async (sessionId: string): Promise<boolean> => {
-    const snapshot = cache.get(sessionId);
-    if (!snapshot) return false;
+    let current = cache.get(sessionId);
+    if (!current) return false;
     const state = await workspace.sessionStore.loadSessionState(sessionId);
     if (!state) return false;
+    current = cache.get(sessionId);
+    if (!current) return false;
     const session = await workspace.openSession({ sessionId });
-    await session.updateMetadata(
+    current = cache.get(sessionId);
+    if (!current) return false;
+    const extension = sessionExtensionMetadataFromChatMetadata(current);
+    if (!metadataNeedsPersist(session.state, current)) {
+      let stateRevision = session.state.revision ?? 1;
+      let attempts = 0;
+      while (stateRevision < current.revision && attempts < 4) {
+        const changedState = await session.updateMetadata(
+          {
+            title: current.title,
+            archived: current.archived,
+            pinnedAt: current.pinnedAt,
+            metadata: extension
+          },
+          { mergeMetadata: true }
+        );
+        if (!cache.has(sessionId)) return false;
+        const changedRevision =
+          typeof changedState.revision === 'number' ? changedState.revision : stateRevision + 1;
+        stateRevision = changedRevision;
+        bumpCachedRevision(sessionId, changedRevision, changedState.updatedAt);
+        attempts += 1;
+      }
+      bumpCachedRevision(sessionId, stateRevision);
+      return true;
+    }
+    let updatedState = await session.updateMetadata(
       {
-        title: snapshot.title,
-        archived: snapshot.archived,
-        pinnedAt: snapshot.pinnedAt,
-        metadata: sessionExtensionMetadataFromChatMetadata(snapshot)
+        title: current.title,
+        archived: current.archived,
+        pinnedAt: current.pinnedAt,
+        metadata: extension
       },
       { mergeMetadata: true }
     );
-    if ((session.state.queuePaused === true) !== snapshot.queuePaused) {
-      await session.setQueuePaused(snapshot.queuePaused);
+    if (!cache.has(sessionId)) return false;
+    const updatedRevision =
+      typeof updatedState.revision === 'number' ? updatedState.revision : current.revision + 1;
+    bumpCachedRevision(sessionId, updatedRevision, updatedState.updatedAt);
+    const latest = cache.get(sessionId);
+    if (!latest) return false;
+    if ((session.state.queuePaused === true) !== latest.queuePaused) {
+      updatedState = await session.setQueuePaused(latest.queuePaused);
+      if (!cache.has(sessionId)) return false;
+      const pausedRevision =
+        typeof updatedState.revision === 'number' ? updatedState.revision : latest.revision + 1;
+      bumpCachedRevision(sessionId, pausedRevision, updatedState.updatedAt);
     }
     return true;
   };
 
   const schedulePersist = (sessionId: string): void => {
     dirty.add(sessionId);
+    mutationSeq.set(sessionId, (mutationSeq.get(sessionId) ?? 0) + 1);
     const previous = persistChains.get(sessionId) ?? Promise.resolve();
     const run = async (): Promise<void> => {
-      const snapshot = cache.get(sessionId);
-      if (!snapshot) {
+      if (!cache.has(sessionId)) {
         dirty.delete(sessionId);
         return;
       }
+      const seqBefore = mutationSeq.get(sessionId) ?? 0;
       try {
-        const persisted = await persistNow(sessionId);
-        if (persisted && cache.get(sessionId) === snapshot) {
+        await persistNow(sessionId);
+        if (!cache.has(sessionId) || (mutationSeq.get(sessionId) ?? 0) === seqBefore) {
           dirty.delete(sessionId);
         }
       } catch {
-        dirty.delete(sessionId);
+        if (!cache.has(sessionId)) {
+          dirty.delete(sessionId);
+        }
       }
     };
     const next = previous.then(run, run);
@@ -396,6 +521,7 @@ export async function createL2SessionFacade(
       if (!cache.has(sessionId)) return false;
       cache.delete(sessionId);
       dirty.delete(sessionId);
+      mutationSeq.delete(sessionId);
       return true;
     },
 
@@ -442,29 +568,18 @@ export async function createL2SessionFacade(
       return path.join(workspace.dataDir, 'sessions');
     },
 
+    syncFromSessionState,
+
     async flush(): Promise<void> {
-      for (let guard = 0; guard < 1000; guard += 1) {
+      for (let round = 0; round < 2; round += 1) {
+        for (const sessionId of [...dirty]) {
+          if (!persistChains.has(sessionId)) schedulePersist(sessionId);
+        }
         const pendingChains = [...persistChains.values()];
-        if (pendingChains.length > 0) {
-          await Promise.all(pendingChains.map((chain) => chain.catch(() => undefined)));
-          continue;
-        }
+        if (pendingChains.length === 0) break;
+        await Promise.all(pendingChains.map((chain) => chain.catch(() => undefined)));
+        await Promise.resolve();
         if (dirty.size === 0) break;
-        const sessionId = dirty.values().next().value as string | undefined;
-        if (!sessionId) break;
-        const snapshot = cache.get(sessionId);
-        if (!snapshot) {
-          dirty.delete(sessionId);
-          continue;
-        }
-        try {
-          const persisted = await persistNow(sessionId);
-          if (!persisted || cache.get(sessionId) === snapshot) {
-            dirty.delete(sessionId);
-          }
-        } catch {
-          dirty.delete(sessionId);
-        }
       }
     }
   };

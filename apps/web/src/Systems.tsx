@@ -86,6 +86,7 @@ export function Runtime() {
   })()
   const panoIssueCount=federated&&activePanoMachine?Math.max(Number(activePanoMachine.runtimesSummary?.issueCount??0),Number(activePanoMachine.counts?.runtimeIssueCount??0)):0
   const offlineSnapshot=Boolean(federation?.isOfflineSnapshot)
+  const effectiveIssueCount=Math.max(rawIssues.length,panoIssueCount)
   const openDiagnostics=(runtimeId:string)=>{
    T(3)
    if(cur?.runtimeId!==runtimeId){
@@ -99,7 +100,7 @@ export function Runtime() {
    await federation?.reloadPanorama?.()
    notice('已重新检测运行时')
   })
-  const issuesNode=<RuntimeIssues issues={rawIssues} summaryCount={panoIssueCount} offline={offlineSnapshot} onDiagnose={openDiagnostics} onRecheck={recheck}/>
+  const issuesNode=<RuntimeIssues issues={rawIssues} summaryCount={panoIssueCount} offline={offlineSnapshot} activeRuntimeId={cur?cur.runtimeId:null} activeTab={cur?tab:-1} onDiagnose={openDiagnostics} onRecheck={recheck}/>
   return <><Shelf title="运行时" action={<><Icon i={RefreshCw} label="同步本机运行时" doIt={sync}/><Icon i={Plus} label="登记运行时" doIt={register}/></>}>
   {federated?<SystemsMachineList section="runtimes"/>:<>
   <div className="line shelfItem runtimeAll"><button className="grow" aria-pressed={!cur} onClick={()=>go('runtimes')}><ChartNoAxesCombined/><b>全部运行时汇总</b></button></div>
@@ -126,7 +127,7 @@ export function Runtime() {
       <h1>{activeMachineInfo.fullLabel}</h1>
       <span className={`fedBadge ${activePanoMachine?.online?'ok':'warn'}`}>{machineReachabilityLabel(activePanoMachine)}</span>
      </div>
-     <small>{activePanoMachine?`${rt.length} 个运行时安装 · ${updates.count?updates.count+' 项可更新':'已同步此机器运行时'}`:'此机器尚未返回运行时数据'}</small>
+     <small>{activePanoMachine?`${rt.length} 个运行时安装 · ${updates.count?updates.count+' 项可更新':'已同步此机器运行时'}${effectiveIssueCount>0?` · 异常 ${effectiveIssueCount}`:''}`:'此机器尚未返回运行时数据'}</small>
     </div>
     <div className="line runtimeActions">{updates.button}{updates.batch}</div>
    </header>
@@ -147,6 +148,7 @@ export function Runtime() {
   </>:<><header className="runtimeTitle line wrap"><h1 className="grow">全部运行时汇总</h1>
    <div className="line runtimeActions">{updates.button}{updates.batch}</div>
   </header>
+  {!cur&&!federated&&effectiveIssueCount>0&&<div className="runtimeIssuesMeta line wrap"><small>运行时异常 {effectiveIssueCount}</small></div>}
   {issuesNode}
   {updates.failed&&<p role="alert">版本检查失败，请重新检查更新</p>}
   {updates.errors.batch&&<p role="alert">{updates.errors.batch}</p>}
@@ -188,19 +190,22 @@ export function Runtime() {
    <small>{m.efforts?.join(' / ')}</small><Icon i={Plus} label={'使用 '+m.modelId+' 新建智能体'} doIt={()=>pop(<Editor preset={{runtimeId:id,model:{providerId:m.providerId,modelId:m.modelId}}}/>)}/></div>)}</>}
   {tab === 3 && <><div className="line">{cur.executablePath}<Clip text={cur.executablePath} /></div>{Object.entries<any>(cur.capabilities).map(([k, v]) => <div className="line row wrap" key={k}><b className="grow">{{version:'版本',metadata:'元信息',session:'会话',move:'会话迁移',execution:'执行',approvals:'审批',resources:'资源',permissionModes:'权限模式',manualCompaction:'手动压缩',interactiveTerminal:'交互终端'}[k]||k}</b><small>{v.reasonCode}</small><span className={v.status === 'supported' ? 'plus' : ''}>{v.status==='supported'?'支持':v.status==='unsupported'?'不支持':v.status}</span></div>)}</>}</>}</main></>;
 }
-function RuntimeIssues({issues,summaryCount,offline,onDiagnose,onRecheck}:any){
+function RuntimeIssues({issues,summaryCount,offline,activeRuntimeId,activeTab,onDiagnose,onRecheck}:any){
  const list:any[]=Array.isArray(issues)?issues:[]
  const summary=Number(summaryCount)||0
  if(!list.length&&summary<=0)return null
  return <section className="runtimeIssues" aria-label="运行时异常">
   {!!list.length&&<div className="runtimeIssuesList">
    {summary>list.length&&<div className="runtimeIssuesMeta line wrap"><small>机器摘要异常 {summary} · 当前可确认 {list.length}</small></div>}
-   {list.map((issue:any)=><div className="runtimeIssueRow" key={issue.runtimeId}>
-    <span className="runtimeIssueDot" aria-hidden="true"/>
-    <b className="runtimeIssueBrand cut" title={issue.name}>{issue.name}</b>
-    <span className="runtimeIssueReason">{issue.reason}</span>
-    <button type="button" onClick={()=>onDiagnose(issue.runtimeId)}>查看诊断</button>
-   </div>)}
+   {list.map((issue:any)=>{
+    const isCurrentDiag=activeRuntimeId===issue.runtimeId&&activeTab===3
+    return <div className="runtimeIssueRow" key={issue.runtimeId}>
+     <span className="runtimeIssueDot" aria-hidden="true"/>
+     <b className="runtimeIssueBrand cut" title={issue.name}>{issue.name}</b>
+     <span className="runtimeIssueReason">{issue.reason}</span>
+     {isCurrentDiag?<small className="runtimeIssueCurrent">当前诊断页</small>:<button type="button" onClick={()=>onDiagnose(issue.runtimeId)}>查看诊断</button>}
+    </div>
+   })}
   </div>}
   {!list.length&&summary>0&&<div className="runtimeIssuesList">
    <div className="runtimeIssuesEmpty line wrap">

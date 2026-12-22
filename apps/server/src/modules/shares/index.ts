@@ -568,6 +568,7 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
         deliveryRecord,
         deliveryMode === 'send_now'
       );
+      await options.chatMetadataStore.flush?.();
       options.chatPort.publishEvent(targetChatId!, {
         kind: 'chat_updated',
         sessionId: targetChatId,

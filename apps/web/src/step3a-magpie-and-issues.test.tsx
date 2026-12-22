@@ -356,4 +356,109 @@ describe('Step 3A Magpie interactive usage chart', () => {
     await settle();
     expect(calls.some((path) => path.includes('runtimes/sync'))).toBe(true);
   });
+
+  it('keeps first and last mobile axis labels on a 390px seven-day chart through pin and reset', async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', {
+      value: 390,
+      writable: true,
+      configurable: true
+    });
+    try {
+      mockFetch(makeUsage());
+      renderNode(
+        <ctx.Provider value={appBase}>
+          <UsageTrend kind="all" />
+        </ctx.Provider>
+      );
+      await waitFor(() => container.querySelectorAll('.usageGraph .dayBar').length === 7);
+      const labels = () =>
+        [...container.querySelectorAll('.usageGraph .axisLabel')].map((el) => el.textContent);
+      expect(labels()).toEqual(['12/16', '12/18', '12/20', '12/22']);
+      const xLegend = [...container.querySelectorAll<HTMLButtonElement>('.modelLegend button')].find(
+        (button) => button.textContent?.includes('X')
+      )!;
+      expect(xLegend).toBeTruthy();
+      fireEvent.click(xLegend);
+      expect(labels()).toEqual(['12/16', '12/18', '12/20', '12/22']);
+      const reset = container.querySelector<HTMLButtonElement>('.trendReset')!;
+      expect(reset).toBeTruthy();
+      fireEvent.click(reset);
+      expect(labels()).toEqual(['12/16', '12/18', '12/20', '12/22']);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        value: originalWidth,
+        writable: true,
+        configurable: true
+      });
+    }
+  });
+
+  it('shows overview issue count and hides duplicate diagnose action on the current diagnostics tab', async () => {
+    const usage = {
+      ...makeUsage(),
+      series: [],
+      byModel: [],
+      byProvider: [],
+      byRuntimeKind: [],
+      byRole: [],
+      totals: {
+        ...makeUsage().totals,
+        costUsd: 0,
+        totalTokens: 0,
+        sessions: 0,
+        requests: 0,
+        succeeded: 0
+      }
+    };
+    mockFetch(usage);
+    const go = vi.fn();
+    const rtIssue = {
+      runtimeId: 'codex',
+      kind: 'codex',
+      brand: { name: 'Codex', icons: {} },
+      version: '0.0.0',
+      executablePath: '/bin/codex',
+      installed: false,
+      healthy: false,
+      issueReason: '已登记的可执行文件路径不可用或探测失败',
+      capabilities: { permissionModes: { constraints: {} }, version: { status: 'unsupported' } }
+    };
+    renderNode(
+      <ctx.Provider value={{ ...appBase, rt: [rtIssue], go }}>
+        <Runtime key="overview" />
+      </ctx.Provider>
+    );
+    await waitFor(() => container.querySelector('.runtimeIssues') !== null);
+    expect(container.textContent).toContain('运行时异常 1');
+    const overviewSection = container.querySelector('.runtimeIssues')!;
+    const diagnose = [...overviewSection.querySelectorAll<HTMLButtonElement>('button')].find(
+      (button) => button.textContent === '查看诊断'
+    )!;
+    expect(diagnose).toBeTruthy();
+    fireEvent.click(diagnose);
+    expect(go).toHaveBeenCalledWith('runtimes/codex');
+
+    act(() => {
+      flushSync(() => root.render(null));
+    });
+    renderNode(
+      <ctx.Provider value={{ ...appBase, rt: [rtIssue], key: 'codex', seed: { runtimeTab: 3 }, go }}>
+        <Runtime key="detail" />
+      </ctx.Provider>
+    );
+    await waitFor(() => container.querySelector('.runtimeIssues') !== null);
+    const detailSection = container.querySelector('.runtimeIssues')!;
+    expect(
+      [...detailSection.querySelectorAll<HTMLButtonElement>('button')].some(
+        (button) => button.textContent === '查看诊断'
+      )
+    ).toBe(false);
+    expect(
+      [...detailSection.querySelectorAll<HTMLButtonElement>('button')].some(
+        (button) => button.textContent === '重新检测'
+      )
+    ).toBe(true);
+  });
+
 });

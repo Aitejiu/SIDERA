@@ -435,6 +435,40 @@ describe('Step 2A L4 zero shadow stores', () => {
       )
     ).toBe(true);
 
+    const archiveChat = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/archive`,
+      headers: UI,
+      payload: {}
+    });
+    expect(archiveChat.statusCode, archiveChat.body).toBe(200);
+    expect(archiveChat.json().data.archived).toBe(true);
+    const unarchiveChat = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/unarchive`,
+      headers: UI,
+      payload: {}
+    });
+    expect(unarchiveChat.statusCode, unarchiveChat.body).toBe(200);
+    expect(unarchiveChat.json().data.archived).toBe(false);
+
+    const rawBeforeRestart = await app.inject({ method: 'GET', url: `/api/chats/${chatId}` });
+    const uiBeforeRestart = await app.inject({
+      method: 'GET',
+      url: `/api/chats/${chatId}`,
+      headers: UI
+    });
+    expect(rawBeforeRestart.statusCode).toBe(200);
+    expect(uiBeforeRestart.statusCode).toBe(200);
+    const diskBeforeRestart = JSON.parse(
+      fs.readFileSync(path.join(dataDir, 'agent', 'sessions', chatId, 'state.json'), 'utf8')
+    ) as Record<string, any>;
+    expect(rawBeforeRestart.json().state.revision).toBe(diskBeforeRestart.revision);
+    expect(rawBeforeRestart.json().chatMetadata.revision).toBe(diskBeforeRestart.revision);
+    expect(uiBeforeRestart.json().data.revision).toBe(diskBeforeRestart.revision);
+    const revisionBeforeRestart = diskBeforeRestart.revision as number;
+    expect(revisionBeforeRestart).toBeGreaterThan(0);
+
     assertNoShadowStores(dataDir);
     expect(fs.existsSync(path.join(dataDir, 'agent', 'profiles.json'))).toBe(true);
     expect(fs.existsSync(path.join(dataDir, 'agent', 'skills-index.json'))).toBe(true);
@@ -455,6 +489,20 @@ describe('Step 2A L4 zero shadow stores', () => {
     });
     const app2 = server2.app;
     assertNoShadowStores(dataDir);
+
+    const rawAfterRestart = await app2.inject({ method: 'GET', url: `/api/chats/${chatId}` });
+    const uiAfterRestart = await app2.inject({
+      method: 'GET',
+      url: `/api/chats/${chatId}`,
+      headers: UI
+    });
+    const diskAfterRestart = JSON.parse(
+      fs.readFileSync(path.join(dataDir, 'agent', 'sessions', chatId, 'state.json'), 'utf8')
+    ) as Record<string, any>;
+    expect(diskAfterRestart.revision).toBe(revisionBeforeRestart);
+    expect(rawAfterRestart.json().state.revision).toBe(revisionBeforeRestart);
+    expect(rawAfterRestart.json().chatMetadata.revision).toBe(revisionBeforeRestart);
+    expect(uiAfterRestart.json().data.revision).toBe(revisionBeforeRestart);
 
     const rolesAfter = await app2.inject({
       method: 'GET',
@@ -598,6 +646,319 @@ describe('Step 2A L4 zero shadow stores', () => {
       )
     ).toBe(true);
     assertNoShadowStores(dataDir);
+  });
+
+  it('persists permissionMode across restart and keeps state/chatMetadata/UI revisions identical', async () => {
+    const dataDir = makeTempDir('sdr-step2a-perm-data-');
+    const cwd = makeTempDir('sdr-step2a-perm-cwd-');
+    const hostHomeDir = makeTempDir('sdr-step2a-perm-home-');
+    const server1 = await startServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: createFakeRuntime(),
+      actorHost: createFakeActorHost(),
+      hostHomeDir
+    });
+    const chatReadOnly = await server1.app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { runtimeId: 'claude', cwd, permissionMode: 'read-only' }
+    });
+    expect(chatReadOnly.statusCode, chatReadOnly.body).toBe(200);
+    const readOnlyId = chatReadOnly.json().chat.id as string;
+    const chatPlan = await server1.app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { runtimeId: 'claude', cwd, permissionMode: 'plan' }
+    });
+    expect(chatPlan.statusCode, chatPlan.body).toBe(200);
+    const planId = chatPlan.json().chat.id as string;
+
+    for (const chatId of [readOnlyId, planId]) {
+      const raw = await server1.app.inject({ method: 'GET', url: `/api/chats/${chatId}` });
+      const ui = await server1.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chatId}`,
+        headers: UI
+      });
+      const disk = JSON.parse(
+        fs.readFileSync(path.join(dataDir, 'agent', 'sessions', chatId, 'state.json'), 'utf8')
+      ) as Record<string, any>;
+      expect(raw.json().state.permissionMode).toBe('read-only');
+      expect(raw.json().chatMetadata.permissionMode).toBe('read-only');
+      expect(ui.json().data.permissionMode).toBe('read-only');
+      expect(disk.permissionMode).toBe('read-only');
+      expect(raw.json().state.revision).toBe(disk.revision);
+      expect(raw.json().chatMetadata.revision).toBe(disk.revision);
+      expect(ui.json().data.revision).toBe(disk.revision);
+    }
+    const planBefore = JSON.parse(
+      fs.readFileSync(path.join(dataDir, 'agent', 'sessions', planId, 'state.json'), 'utf8')
+    ) as Record<string, any>;
+    const planRevision = planBefore.revision as number;
+
+    await server1.close();
+    servers.splice(servers.indexOf(server1), 1);
+    const server2 = await startServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: createFakeRuntime(),
+      actorHost: createFakeActorHost(),
+      hostHomeDir
+    });
+    for (const chatId of [readOnlyId, planId]) {
+      const raw = await server2.app.inject({ method: 'GET', url: `/api/chats/${chatId}` });
+      const ui = await server2.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chatId}`,
+        headers: UI
+      });
+      expect(raw.json().state.permissionMode).toBe('read-only');
+      expect(raw.json().chatMetadata.permissionMode).toBe('read-only');
+      expect(ui.json().data.permissionMode).toBe('read-only');
+      expect(
+        server2.composition.workspace.profiles.getProfile(`__chat_perm__${chatId}`)?.permissions
+          ?.mode
+      ).toBe('read-only');
+    }
+    const planAfter = await server2.app.inject({ method: 'GET', url: `/api/chats/${planId}` });
+    expect(planAfter.json().state.revision).toBe(planRevision);
+    expect(planAfter.json().chatMetadata.revision).toBe(planRevision);
+    assertNoShadowStores(dataDir);
+  });
+
+  it('clears L2 role model and thinking preferences when PATCHed to null', async () => {
+    const dataDir = makeTempDir('sdr-step2a-role-clear-data-');
+    const cwd = makeTempDir('sdr-step2a-role-clear-cwd-');
+    const hostHomeDir = makeTempDir('sdr-step2a-role-clear-home-');
+    const server = await startServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: createFakeRuntime(),
+      actorHost: createFakeActorHost(),
+      hostHomeDir
+    });
+    const cfgRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/runtime-configs',
+      headers: UI,
+      payload: {
+        name: 'Clear Cfg',
+        runtimeId: 'claude',
+        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
+        thinking: { variant: 'high' }
+      }
+    });
+    expect(cfgRes.statusCode).toBe(200);
+    const cfg = cfgRes.json().data as Record<string, any>;
+    const roleRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/roles',
+      headers: UI,
+      payload: {
+        name: 'Clear Role',
+        description: 'Role that will be cleared',
+        runtimeConfigId: cfg.runtimeConfigId,
+        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
+        thinking: { variant: 'high' }
+      }
+    });
+    expect(roleRes.statusCode, roleRes.body).toBe(200);
+    const roleId = roleRes.json().data.roleId as string;
+    let profile = server.composition.workspace.profiles.getProfile(roleId);
+    expect(profile?.preferredModel).toBe('claude-sonnet-4-5');
+    expect(profile?.preferredProviderId).toBe('anthropic');
+    expect(profile?.preferredEffort).toBe('high');
+
+    const patch = await server.app.inject({
+      method: 'PATCH',
+      url: `/api/roles/${encodeURIComponent(roleId)}`,
+      headers: UI,
+      payload: { model: null, thinking: null }
+    });
+    expect(patch.statusCode, patch.body).toBe(200);
+    expect(patch.json().data.model).toBeNull();
+    expect(patch.json().data.thinking).toBeNull();
+    profile = server.composition.workspace.profiles.getProfile(roleId);
+    expect(profile?.preferredModel).toBeUndefined();
+    expect(profile?.preferredProviderId).toBeUndefined();
+    expect(profile?.preferredEffort).toBeUndefined();
+    const configs = await server.app.inject({
+      method: 'GET',
+      url: '/api/runtime-configs?includeArchived=true',
+      headers: UI
+    });
+    const cfgAfter = (configs.json().data as Array<Record<string, any>>).find(
+      (entry) => entry.runtimeConfigId === cfg.runtimeConfigId
+    );
+    expect(cfgAfter).toBeDefined();
+    expect(cfgAfter!.model).toBeUndefined();
+    expect(cfgAfter!.thinking).toBeUndefined();
+  });
+
+  it('hydrates a cold ledger before new live turns and preserves queued ordering', async () => {
+    const dataDir = makeTempDir('sdr-step2a-cr05-data-');
+    const cwd = makeTempDir('sdr-step2a-cr05-cwd-');
+    const hostHomeDir = makeTempDir('sdr-step2a-cr05-home-');
+    const seedRuntime = createFakeRuntime({
+      turns: [{ matchText: 'historical turn', replyText: 'historical reply' }]
+    });
+    const server1 = await startServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: seedRuntime,
+      actorHost: createFakeActorHost(),
+      hostHomeDir
+    });
+    const created = await server1.app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      headers: UI,
+      payload: { runtimeId: 'claude', cwd, roleId: 'coder' }
+    });
+    expect(created.statusCode, created.body).toBe(200);
+    const chatId = created.json().data.chatId as string;
+    const historicalSend = await server1.app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/messages`,
+      payload: { text: 'historical turn' }
+    });
+    expect(historicalSend.statusCode).toBe(202);
+    await waitForCondition(async () => {
+      const detail = await server1.app.inject({ method: 'GET', url: `/api/chats/${chatId}` });
+      const body = detail.json() as Record<string, any>;
+      return body.running === false && body.state?.turnCount === 1;
+    }, 6000, 25);
+    await server1.close();
+    servers.splice(servers.indexOf(server1), 1);
+
+    const liveRuntime = createFakeRuntime({
+      turns: [
+        { matchText: 'new after restart', replyText: 'new reply', barrierId: 'cr05-barrier' },
+        { matchText: 'queued after restart', replyText: 'queued reply' }
+      ]
+    });
+    const server2 = await startServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: liveRuntime,
+      actorHost: createFakeActorHost(),
+      hostHomeDir
+    });
+    // Cold start: do not touch /inputs or /records before sending a new message.
+    const firstNew = await server2.app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/messages`,
+      payload: { text: 'new after restart' }
+    });
+    expect(firstNew.statusCode, firstNew.body).toBe(202);
+    await liveRuntime.waitForBarrier('cr05-barrier', 5000);
+    const secondNew = await server2.app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/messages`,
+      payload: { text: 'queued after restart' }
+    });
+    expect(secondNew.statusCode, secondNew.body).toBe(202);
+    expect(secondNew.json().mode).toBe('queued');
+    liveRuntime.releaseBarrier('cr05-barrier');
+    await waitForCondition(async () => {
+      const detail = await server2.app.inject({ method: 'GET', url: `/api/chats/${chatId}` });
+      const body = detail.json() as Record<string, any>;
+      return body.running === false && body.state?.turnCount === 3;
+    }, 8000, 30);
+
+    const inputsRes = await server2.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chatId}/inputs?afterOrder=0&limit=200`,
+      headers: UI
+    });
+    expect(inputsRes.statusCode).toBe(200);
+    const inputs = inputsRes.json().data as Array<Record<string, any>>;
+    expect(inputs.map((entry) => entry.text)).toEqual([
+      'historical turn',
+      'new after restart',
+      'queued after restart'
+    ]);
+    expect(inputs.map((entry) => entry.queueOrder)).toEqual([1, 2, 3]);
+
+    const recordsRes = await server2.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chatId}/records?after=0&limit=1000`,
+      headers: UI
+    });
+    expect(recordsRes.statusCode).toBe(200);
+    const records = recordsRes.json().data.records as Array<Record<string, any>>;
+    expect(records.map((entry) => entry.sequence)).toEqual(
+      records.map((_, index) => index + 1)
+    );
+    expect(
+      records
+        .filter((entry) => entry.kind === 'input.submitted')
+        .map((entry) => String(entry.data.text))
+    ).toEqual(['historical turn', 'new after restart', 'queued after restart']);
+  });
+
+  it('writes a clean migration marker and tolerates symlinked or corrupt legacy files', async () => {
+    const cleanDataDir = makeTempDir('sdr-step2a-clean-data-');
+    const cleanServer = await startServer({
+      dataDir: cleanDataDir,
+      defaultWorkspaceCwd: makeTempDir('sdr-step2a-clean-cwd-'),
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: createFakeRuntime(),
+      actorHost: createFakeActorHost(),
+      hostHomeDir: makeTempDir('sdr-step2a-clean-home-')
+    });
+    const cleanMarker = path.join(cleanDataDir, 'l4', '.migrated-to-l2-v21');
+    expect(fs.existsSync(cleanMarker)).toBe(true);
+    expect(fs.lstatSync(cleanMarker).isFile()).toBe(true);
+    expect(fs.statSync(cleanMarker).mode & 0o777).toBe(0o600);
+    void cleanServer;
+
+    const dataDir = makeTempDir('sdr-step2a-hazard-data-');
+    const cwd = makeTempDir('sdr-step2a-hazard-cwd-');
+    const hostHomeDir = makeTempDir('sdr-step2a-hazard-home-');
+    const l4Dir = path.join(dataDir, 'l4');
+    fs.mkdirSync(l4Dir, { recursive: true });
+    const externalDir = makeTempDir('sdr-step2a-external-');
+    const externalMarker = path.join(externalDir, 'external-marker.json');
+    fs.writeFileSync(externalMarker, '{"external":"marker"}', 'utf8');
+    const externalChatRecordsSentinel = path.join(externalDir, 'sentinel.txt');
+    fs.writeFileSync(externalChatRecordsSentinel, 'keep-me', 'utf8');
+    const externalRecordsDir = path.join(externalDir, 'records');
+    fs.mkdirSync(externalRecordsDir, { recursive: true });
+    fs.writeFileSync(path.join(externalRecordsDir, 'keep.txt'), 'external-records', 'utf8');
+    fs.symlinkSync(externalMarker, path.join(l4Dir, '.migrated-to-l2-v21'));
+    fs.symlinkSync(externalMarker, path.join(l4Dir, 'chat-index.json'));
+    fs.symlinkSync(externalRecordsDir, path.join(l4Dir, 'chat-records'));
+    fs.writeFileSync(path.join(l4Dir, 'role-tags.json'), '{broken-json', 'utf8');
+
+    const server = await startServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: createFakeRuntime(),
+      actorHost: createFakeActorHost(),
+      hostHomeDir
+    });
+    const health = await server.app.inject({ method: 'GET', url: '/api/health' });
+    expect(health.statusCode).toBe(200);
+    const markerPath = path.join(l4Dir, '.migrated-to-l2-v21');
+    expect(fs.existsSync(markerPath)).toBe(true);
+    expect(fs.lstatSync(markerPath).isSymbolicLink()).toBe(false);
+    expect(fs.statSync(markerPath).mode & 0o777).toBe(0o600);
+    expect(fs.existsSync(path.join(l4Dir, 'role-tags.json'))).toBe(false);
+    expect(fs.existsSync(path.join(l4Dir, 'chat-index.json'))).toBe(false);
+    expect(fs.existsSync(path.join(l4Dir, 'chat-records'))).toBe(false);
+    expect(fs.readFileSync(externalMarker, 'utf8')).toBe('{"external":"marker"}');
+    expect(fs.readFileSync(externalChatRecordsSentinel, 'utf8')).toBe('keep-me');
+    expect(fs.readFileSync(path.join(externalRecordsDir, 'keep.txt'), 'utf8')).toBe(
+      'external-records'
+    );
   });
 
   it('losslessly migrates legacy l4 shadow files into L2 on startup and is idempotent', async () => {
@@ -890,6 +1251,7 @@ describe('Step 2A L4 zero shadow stores', () => {
       title: 'Legacy Chat Title',
       pinnedAt: '2026-12-01T00:00:00.000Z',
       archived: false,
+      revision: 3,
       metadata: {
         workspaceCwd: cwd,
         baseProfileId: 'legacy-role',

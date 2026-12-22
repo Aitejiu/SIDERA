@@ -280,9 +280,6 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
  .breakdown button.breakRow{min-height:56px}
  .breakRow span{overflow-wrap:anywhere}
 }
-@container(max-width:360px){
- .axisLabel:nth-last-of-type(even){display:none}
-}
 @media(max-width:600px){
  .dayInfo{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:min(310px,100vw - 16px);line-height:1.6}
  .dayInfo .line:first-child{flex-wrap:wrap}
@@ -304,6 +301,7 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
 .runtimeIssuesList{display:flex;flex-direction:column}
 .runtimeIssuesMeta{margin-bottom:2px}
 .runtimeIssuesMeta small{font-size:12px;color:var(--sub)}
+.runtimeIssueCurrent{grid-area:action;align-self:center;font-size:12px;color:var(--sub);white-space:nowrap}
 .runtimeIssueRow{display:grid;grid-template-columns:6px 144px minmax(0,1fr) auto;gap:10px;align-items:center;min-height:44px;border-bottom:1px solid var(--edge);padding:0;font-size:13px;text-align:left;width:100%}
 .runtimeIssueDot{width:6px;height:6px;border-radius:50%;background:var(--bad);flex:none}
 .runtimeIssueBrand{font-size:13px;font-weight:550;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

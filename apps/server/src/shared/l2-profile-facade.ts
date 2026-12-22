@@ -177,6 +177,8 @@ export function applyRoleMetadataPatchToProfile(
   if (patch.model !== undefined) {
     if (patch.model === null) {
       metadata.roleModelNull = true;
+      preferredModel = undefined;
+      preferredProviderId = undefined;
     } else {
       delete metadata.roleModelNull;
       preferredModel = patch.model.modelId;
@@ -189,6 +191,7 @@ export function applyRoleMetadataPatchToProfile(
   if (patch.thinking !== undefined) {
     if (patch.thinking === null) {
       metadata.roleThinkingNull = true;
+      preferredEffort = undefined;
     } else {
       delete metadata.roleThinkingNull;
       const variant =

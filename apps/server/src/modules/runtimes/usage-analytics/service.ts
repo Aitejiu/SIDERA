@@ -869,13 +869,7 @@ export class RuntimeUsageAnalyticsService implements RuntimeUsageAnalytics {
             roleName: null,
             sessionKey: `local\0${kind}\0${rec.sessionId}`,
             state: 'succeeded',
-            inputTokens:
-              kind === 'claude'
-                ? Math.max(
-                    0,
-                    rec.inputTokens - rec.cacheReadTokens - rec.cacheWriteTokens
-                  )
-                : nonNegativeNumber(rec.inputTokens),
+            inputTokens: nonNegativeNumber(rec.inputTokens),
             cacheReadTokens: nonNegativeNumber(rec.cacheReadTokens),
             cacheWriteTokens: nonNegativeNumber(rec.cacheWriteTokens),
             outputTokens: nonNegativeNumber(rec.outputTokens),
