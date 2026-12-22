@@ -2109,6 +2109,7 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
             onClick={() => {
               const next = pendingSwitch;
               setPendingSwitch(null);
+              app?.setFormDirty?.(false);
               doSwitch(next);
             }}
           >
@@ -2767,11 +2768,8 @@ export function SystemsMachineList({ section }: { section: 'runtimes' | 'connect
       // 再点当前已选机器行 = 归该机运行时总览
       if (nav) nav.up({ path: 'runtimes', section: 'runtimes', layer: 'overview', machineId: nextRemoteId });
       else if ((app as any)?.go) (app as any).go('runtimes');
-    } else if (section === 'runtimes' && nav) {
-      // 换机统一归目标机总览（AppShell 的 onScopeChange 也会兜底），不沿用旧 runtimeId
-      fed.selectMachine(nextRemoteId);
-      nav.replace({ path: 'runtimes', section: 'runtimes', layer: 'overview', machineId: nextRemoteId });
     } else {
+      // 换机由 selectMachine 的统一前置守卫确认；AppShell 的 onScopeChange 归目标机总览，不沿用旧 runtimeId
       fed.selectMachine(nextRemoteId);
     }
     if (isMobileViewport(app)) app?.mob?.(false);

@@ -1434,7 +1434,20 @@ export function TaskSpace({project}:{project:string}){
  }
  const openDependency=(next:any)=>{
   if(navMode&&nav&&frame){
-   if(next?.taskId&&next.taskId===frame.taskId)return
+   const nextTaskId=next?.taskId
+   if(nextTaskId){
+    let cur:any=frame
+    const seen=new Set<string>()
+    for(let guard=0;cur&&guard<24&&!seen.has(cur.entryId);guard++){
+     seen.add(cur.entryId)
+     if(cur.layer==='task'&&cur.taskId===nextTaskId){
+      if(cur.entryId===frame.entryId)return
+      nav.jump({path:cur.path,section:'chats',layer:'task',projectPath:project,demandId:cur.demandId,taskId:cur.taskId,pane:cur.pane,machineId:cur.machineId})
+      return
+     }
+     cur=cur.parentEntryId?nav.getFrame?.(cur.parentEntryId):null
+    }
+   }
    nav.enter({path:frame.path,section:'chats',layer:'task',projectPath:project,demandId:next?.demandId??frame.demandId,taskId:next?.taskId,pane:frame.pane??'demand',parent:true,mode:'push',machineId:frame.machineId})
    return
   }
@@ -1621,7 +1634,7 @@ export function TaskSpace({project}:{project:string}){
    {detail?.kind==='new'&&<Modal title="添加子任务" sub={detail.demandTitle} close={()=>setDetail(null)}>
     <TaskEditor space={data.space} demandId={detail.demandId} tasks={selectedDemandTasks} close={()=>setDetail(null)}/>
    </Modal>}
-   {detail?.kind==='task'&&<Details key={navMode?undefined:detail.task.taskId} task={detail.task} tasks={navMode?(data.tasks||[]):(detail.demand?selectedDemandTasks:(data.tasks||[]))} demand={detail.demand} pool={pool?.config} close={navMode?dismissTask:()=>setDetail(null)} onBack={navMode?upTask:undefined} frameLabel={(f:any)=>{if(f.layer==='project')return data?.space?.displayName||base(project);if(f.layer==='demand')return demandById.get(f.demandId)?.title||f.demandId||'需求';if(f.layer==='task')return (data?.tasks||[]).find((x:any)=>x.taskId===f.taskId)?.title||f.taskId||'任务';return f.path}} onSelectTask={navMode?openDependency:(next:any)=>setDetail({kind:'task',task:{...next,tab:0},demand:detail.demand})}/>}
+   {detail?.kind==='task'&&<Details key={navMode?undefined:detail.task.taskId} task={detail.task} tasks={navMode?(data.tasks||[]):(detail.demand?selectedDemandTasks:(data.tasks||[]))} editorTasks={navMode?(detail.demand?selectedDemandTasks:(data.tasks||[])):undefined} demand={detail.demand} pool={pool?.config} close={navMode?dismissTask:()=>setDetail(null)} onBack={navMode?upTask:undefined} frameLabel={(f:any)=>{if(f.layer==='project')return data?.space?.displayName||base(project);if(f.layer==='demand')return demandById.get(f.demandId)?.title||f.demandId||'需求';if(f.layer==='task')return (data?.tasks||[]).find((x:any)=>x.taskId===f.taskId)?.title||f.taskId||'任务';return f.path}} onSelectTask={navMode?openDependency:(next:any)=>setDetail({kind:'task',task:{...next,tab:0},demand:detail.demand})}/>}
    {recallTarget&&<PeerRecallModal target={recallTarget} space={data.space} close={()=>setRecallTarget(null)}/>}
   </div>}
  </main>

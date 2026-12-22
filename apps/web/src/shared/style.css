@@ -311,33 +311,33 @@ label :is(input,textarea,button) {
   display: flex;
   overflow: hidden;
 }
-nav,.side,.conversation,.drawer,.tools,.brands {
+nav.workbenchRail,.side,.conversation,.drawer,.tools,.brands {
   display: flex;
   flex-direction: column;
 }
-nav,.side {
+nav.workbenchRail,.side {
   background: var(--nav);
   border-right: 1px solid var(--edge);
   flex: none;
 }
-nav {
+nav.workbenchRail {
   width: 58px;
   align-items: center;
   padding: 11px 9px;
   gap: 8px;
   color: var(--sub);
 }
-nav button {
+nav.workbenchRail button {
   width: 38px;
   height: 38px;
   justify-content: center;
   padding: 0;
 }
-nav svg {
+nav.workbenchRail svg {
   width: 19px;
   height: 19px;
 }
-nav .logo {
+nav.workbenchRail .logo {
   margin-bottom: 8px;
   color: var(--text);
   font-size: 16px;
@@ -348,17 +348,17 @@ nav .logo {
   height: 29px;
   stroke-width: 1.65;
 }
-nav hr {
+nav.workbenchRail hr {
   border: 0;
   border-top: 1px solid var(--edge);
   width: 70%;
   margin: 4px;
 }
-.expanded nav {
+.expanded nav.workbenchRail {
   width: 148px;
   align-items: stretch;
 }
-.expanded nav button {
+.expanded nav.workbenchRail button {
   width: 100%;
   justify-content: flex-start;
   padding-left: 10px;
@@ -1107,7 +1107,7 @@ progress {
     max-width: 90vw;
     box-shadow: var(--lift);
   }
-  .expanded nav {
+  .expanded nav.workbenchRail {
     width: 120px;
   }
   .runtime {
@@ -1123,10 +1123,10 @@ progress {
     left: 6px;
     background: var(--paper);
   }
-  nav,.side,.tools,.mobile .hamb,.studio .info {
+  nav.workbenchRail,.side,.tools,.mobile .hamb,.studio .info {
     display: none;
   }
-  .mobile nav,.mobile .side {
+  .mobile nav.workbenchRail,.mobile .side {
     display: flex;
     position: fixed;
     z-index: 20;

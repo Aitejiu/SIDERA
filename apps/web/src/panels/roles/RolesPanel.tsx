@@ -10,8 +10,7 @@ import {
   Scan,
   ShieldCheck,
   SquarePen,
-  Trash2,
-  UsersRound
+  Trash2
 } from 'lucide-react';
 import {
   active,
@@ -31,7 +30,6 @@ import {
 } from '../../shared/core';
 import { contextMenu, RowMenu } from '../../shared/ContextMenu';
 import { Head, RoleSummary, Shelf } from '../../shared/studio-primitives';
-import { Assign } from '../../shared/AssignResourceModal';
 import { fetchEphemeralRoles, type EphemeralRoleRecord } from '../../shared/ephemeral-roles';
 import {
   AssetDistributionBadge,
@@ -121,8 +119,7 @@ export function RolesPanel() {
   const keyMissing = Boolean(federated && key && !by(items, pk, key));
   const item = keyMissing ? null : (by(items, pk, key) || visiblePool.find(active));
   const [tab, T] = useState(() => (typeof viewSnap.tab?.roles === 'number' ? viewSnap.tab.roles : +!!item?.archived)),
-    [q, Q] = useState(() => (typeof viewSnap.search?.roles === 'string' ? viewSnap.search.roles : '')),
-    [selected, S] = useState<any[]>([]);
+    [q, Q] = useState(() => (typeof viewSnap.search?.roles === 'string' ? viewSnap.search.roles : ''));
   const shelfRef = useRef<HTMLDivElement>(null);
   useEffect(() => { nav?.patchSnapshot?.({ search: { roles: q }, tab: { roles: tab } }); }, [q, tab]);
   useEffect(() => {
@@ -247,7 +244,7 @@ export function RolesPanel() {
             '已归档 ' + (federated ? panoArchivedTabCount : visiblePool.filter((x) => x.archived).length)
           ]}
           value={tab}
-          on={(v: number) => { T(v); S([]); }}
+          on={(v: number) => { T(v); }}
         />
         {ephemeralCount > 0 && (
           <button type="button" className="ephemeralToggleBtn" aria-pressed={effectiveShowEphemeral} onClick={toggleShowEphemeral}>
@@ -315,11 +312,6 @@ export function RolesPanel() {
             ? panoVisible.length === 0 && <Empty>暂无匹配的{title}</Empty>
             : !visible.length && <Empty>暂无匹配的{title}</Empty>}
         </div>
-        {!!selected.length && (
-          <button className="primary" onClick={() => pop(<Assign xs={selected} />)}>
-            <UsersRound />批量分配 · {selected.length}
-          </button>
-        )}
       </Shelf>
       <main className="studio scroll">
         {federated && outOfRangeAsset && (

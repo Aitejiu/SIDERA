@@ -67,6 +67,10 @@ export function App() {
     [view, setView] = saved('chatGrouping', 0),
     [sidebar, side] = saved('side', true),
     [mobile, mob] = useState(false),
+    openMobile = (next: boolean) => {
+      if (next) side(true);
+      mob(next);
+    },
     [seed, seedSet] = useState<any>({}),
     [tabs, setTabs] = saved<string[]>('tabs', []),
     [system, sys] = useState(matchMedia('(prefers-color-scheme:dark)').matches);
@@ -92,6 +96,7 @@ export function App() {
   const federationRef = useRef<any>(null);
   const restoringScopeRef = useRef(false);
   const lastApplyMetaRef = useRef<NavApplyMeta | null>(null);
+  const forceMobileOpenRef = useRef(false);
   const [nav] = useState(
     () =>
       new NavigationHistory({
@@ -127,14 +132,12 @@ export function App() {
     seedSet(snapshot.seed !== undefined ? snapshot.seed : {});
     setNavFrame(frame);
     pop(null);
-    if (
-      (meta.fromPop || meta.restored) &&
-      frame.section === 'chats' &&
-      frame.path === 'chats' &&
-      frame.layer === 'list'
-    ) {
+    const narrow = typeof window !== 'undefined' && (window.innerWidth || 0) <= 800;
+    const forceOpenMobile = forceMobileOpenRef.current;
+    forceMobileOpenRef.current = false;
+    if (narrow && (frame.layer === 'list' || forceOpenMobile)) {
       side(true);
-      mob(typeof window !== 'undefined' && (window.innerWidth || 0) <= 820);
+      mob(true);
     } else {
       mob(false);
     }
@@ -207,6 +210,7 @@ export function App() {
     });
   }
   function go(s: string, data: any = {}) {
+    if (mobile) mob(false);
     const clean = normalizeNavPath(s);
     const target: NavTarget = {
       path: clean,
@@ -337,6 +341,13 @@ export function App() {
     authenticated: remote.authenticated,
     pop,
     fallbackDb: db,
+    confirmBeforeScopeChange: () => {
+      if (restoringScopeRef.current || !dirtyRef.current) return true;
+      return confirmLeaveRef.current().then((ok) => {
+        if (ok) dirtyRef.current = false;
+        return ok;
+      });
+    },
     onNavigate: navigateScopedTarget,
     onScopeChange: (info) => {
       // 解耦范围筛选与实例作用域：切换实例归属机只失效旧数据与浮层，不独立写入导航历史。
@@ -610,7 +621,7 @@ export function App() {
       );
     }
     return (
-      <ctx.Provider value={{ federation, pop, close: () => pop(null), refresh, mob, remote: remote.status, remoteAccess: remote }}>
+      <ctx.Provider value={{ federation, pop, close: () => pop(null), refresh, mob: openMobile, remote: remote.status, remoteAccess: remote }}>
         <div className="empty recoveryScreen">
           <div className="recoveryCard">
             <Server aria-hidden="true" />
@@ -734,15 +745,31 @@ export function App() {
   };
   const resetSection = (nextSection: string) => {
     side(true);
+    const narrow = typeof window !== 'undefined' && (window.innerWidth || 0) <= 800;
+    forceMobileOpenRef.current = narrow && !dirtyRef.current;
     if (nextSection === 'chats') {
       nav.root({ path: 'chats', section: 'chats', layer: 'list' });
-      return;
+    } else {
+      nav.root({
+        path: nextSection,
+        section: nextSection,
+        layer: nextSection === 'connections' ? 'group' : nextSection === 'runtimes' ? 'overview' : 'list'
+      });
     }
-    nav.root({
-      path: nextSection,
-      section: nextSection,
-      layer: nextSection === 'connections' ? 'group' : nextSection === 'runtimes' ? 'overview' : 'list'
-    });
+    const frame = nav.currentFrame;
+    const atRoot = Boolean(
+      frame &&
+        frame.section === nextSection &&
+        (nextSection === 'connections'
+          ? frame.layer === 'group'
+          : nextSection === 'runtimes'
+            ? frame.layer === 'overview'
+            : frame.layer === 'list')
+    );
+    if (forceMobileOpenRef.current && atRoot) {
+      forceMobileOpenRef.current = false;
+      if (narrow) mob(true);
+    }
   };
   return (
     <ctx.Provider
@@ -786,7 +813,7 @@ export function App() {
         dark,
         pop,
         close,
-        mob,
+        mob: openMobile,
         mobile,
         remote: remote.status,
         remoteAccess: remote,

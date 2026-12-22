@@ -4,7 +4,7 @@ import {visibleText} from '../../shared/shareText'
 import {Share2,Copy,Mail,Square,ExternalLink,Columns3,Settings2,ArrowLeft} from 'lucide-react'
 import {TerminalProvider,TerminalTrigger,TerminalDrawer} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Pencil, ChevronDown, ChevronRight, ChevronsDownUp, ShieldCheck, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints,Server } from 'lucide-react';
+import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Pencil, ChevronDown, ChevronRight, ChevronsDownUp, ShieldCheck, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints,Server,Menu as Bars } from 'lucide-react';
 import { Directory } from './Directory';
 import { ctx,id,api,apiUrl,useGet,notice, useApp, by, base, date, run, saved, Modal, SearchBox, Icon, Pop, Menu, Avatar, matches, Field, Empty, canonWorkspacePath } from '../../shared/core';
 import { Composer } from './Composer';
@@ -779,6 +779,7 @@ function Conversation() {
     } = app;
   const k = c?.chatId,
     p = 'chats/' + k,
+    isChatDetail = Boolean(app.key) && !app.project,
     w = work[k],
     [edit,E]=useState('');
   const nav=app.nav as any;
@@ -822,6 +823,31 @@ function Conversation() {
       return;
     }
     if(currentFrame.layer==='preview'){
+      if(typeof patch.tab==='number'&&patch.file===undefined){
+        const isSubTab=patch.tab===2&&drawer?.tab===2;
+        if(!isSubTab){
+          const clean:any={tab:patch.tab,...(patch.exec!==undefined?{exec:patch.exec}:{})};
+          let listFrame:any=null;
+          let cur:any=currentFrame;
+          for(let guard=0;cur&&guard<24;guard++){
+            if(cur.layer==='workspaceList'){listFrame=cur;break}
+            cur=cur.parentEntryId?nav.getFrame?.(cur.parentEntryId):null;
+          }
+          if(listFrame){
+            nav.patchSnapshot?.({drawer:clean},listFrame.entryId);
+            setDrawerState(clean);
+            nav.jump(frameTarget(listFrame));
+          }else{
+            setDrawerState(clean);
+            nav.enter({path:currentFrame.path,section:'chats',layer:'workspaceList',projectPath:currentFrame.projectPath,pane:'workspace',parent:true,mode:'replace',machineId:currentFrame.machineId,snapshot:{drawer:clean}});
+          }
+          return;
+        }
+        const next={...(drawer??{}),tab:2,...(patch.exec!==undefined?{exec:patch.exec}:{})};
+        setDrawerState(next);
+        nav.patchSnapshot?.({drawer:next},currentFrame.entryId);
+        return;
+      }
       const next={...(drawer??{}),...patch};
       setDrawerState(next);
       nav.patchSnapshot?.({drawer:next},currentFrame.entryId);
@@ -840,7 +866,7 @@ function Conversation() {
       setDrawerState(undefined);
     }
   },[navFrame?.entryId]);
-  const openDiffFile=(file:string,source:'tree'|'git'|'chat'='tree',exec?:string)=>{
+  const openDiffFile=(file:string,source:'tree'|'git'|'chat'|'diff'='tree',exec?:string,replace=false)=>{
     if(!nav){
       open(source==='git'?{tab:2,file}:{tab:2,file});
       return;
@@ -859,8 +885,14 @@ function Conversation() {
     if(currentFrame.layer==='preview'){
       const same=drawer&&drawer.tab===2&&drawer.file===file&&drawer.exec===exec&&drawer.from===source;
       setDrawerState(next);
-      if(same)nav.patchSnapshot?.({drawer:next},currentFrame.entryId);
-      else nav.enter({path:currentFrame.path,section:'chats',layer:'preview',projectPath:currentFrame.projectPath,pane:'diff',parent:true,mode:'push',machineId:currentFrame.machineId,snapshot:{drawer:next}});
+      if(replace){
+        nav.patchSnapshot?.({drawer:next},currentFrame.entryId);
+        nav.replace({path:currentFrame.path,section:'chats',layer:'preview',projectPath:currentFrame.projectPath,pane:'diff',parent:true,machineId:currentFrame.machineId,snapshot:{drawer:next}});
+      }else if(same){
+        nav.patchSnapshot?.({drawer:next},currentFrame.entryId);
+      }else{
+        nav.enter({path:currentFrame.path,section:'chats',layer:'preview',projectPath:currentFrame.projectPath,pane:'diff',parent:true,mode:'push',machineId:currentFrame.machineId,snapshot:{drawer:next}});
+      }
       return;
     }
     setDrawerState(next);
@@ -1270,7 +1302,7 @@ function Conversation() {
   const topic=topics(app,c),summary=data.records.findLast(x=>x.data?.turnChangesSummary)?.data.turnChangesSummary
  const subtasks=data.records.filter(r=>r.executionId===last&&r.kind==='tool.start'&&/agent|task|dispatch/i.test(r.data.name)).length
   return <TerminalProvider hidden={scope!==null} reveal={()=>setScope(null)}><main className="conversation">
- <header className="crumb line"><button type="button" className="levelBack chatBack" aria-label="返回对话列表" onClick={chatBack}><ArrowLeft aria-hidden="true"/><span className="cut">返回对话列表</span></button>{!sidebar&&<Icon label="展开侧栏" i={PanelLeft} doIt={()=>side(true)}/>}
+ <header className="crumb line">{isChatDetail&&<button type="button" className="levelBack chatBack" aria-label="返回对话列表" onClick={chatBack}><ArrowLeft aria-hidden="true"/><span className="cut">返回对话列表</span></button>}{!sidebar&&<Icon label="展开侧栏" i={PanelLeft} doIt={()=>side(true)}/>}
  {c?<><button className="project" title={dir||'选择目录'} onClick={editDir}><FolderOpen/><span className="cut">{topic.main}</span></button><ChevronRight/>
  {edit?<div className="grow"><Edit value={edit} cancel={()=>E('')} save={async v=>{await rename(app,c,v);E('')}}/></div>:<button className="title grow" onClick={()=>E(c.title)} title={c.title}><b className="cut">{c.title}</b></button>}
  {topic.branch&&<button className="gitTag" title={topic.branch} onClick={()=>{setScope(null);open({tab:1})}}><GitBranch/><span className="cut">{topic.branch}</span></button>}
@@ -1279,7 +1311,8 @@ function Conversation() {
  <TerminalTrigger/>
  <button aria-label="对话轨迹" title="轨迹" className="traceToggle" aria-pressed={scope!==null} onClick={()=>setScope(scope===null?'':null)}><Activity/><span>轨迹</span></button>
  {typeof app.renderShareTrigger==='function'?app.renderShareTrigger(c):null}
- <Menu button={<button aria-label="对话菜单"><Settings2/></button>} items={actions(app,c,E,[[FolderOpen,'切换工作目录',editDir],...extras])}/></>:<b>新对话</b>}</header>
+ <Menu button={<button aria-label="对话菜单"><Settings2/></button>} items={actions(app,c,E,[[FolderOpen,'切换工作目录',editDir],...extras])}/></>:<b>新对话</b>}
+ {isChatDetail&&<button type="button" className="chatNav" aria-label="导航" title="导航" onClick={()=>{app.side?.(true);app.mob?.(true)}}><Bars aria-hidden="true"/></button>}</header>
  {scope!==null&&!app.project&&<Trace key={scope} records={data.records} initial={scope} close={()=>setScope(null)}/>}
  <div className="chatHost" hidden={scope!==null}>
  {k && <div ref={scroll} className="grow scroll" onScroll={e => {

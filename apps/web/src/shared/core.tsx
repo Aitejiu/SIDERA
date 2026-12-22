@@ -371,6 +371,10 @@ export function Modal({
   sub, commands=false, drawer = false, wide = false, headerStart = null, onEscape
 }: any) {
   const ref = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
   useLayoutEffect(() => {
     const prev = document.activeElement as HTMLElement;
     ;
@@ -381,14 +385,22 @@ export function Modal({
       preventScroll: true
     });
   }, []);
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector('.confirmLayer, .popup')) return;
+      const modals = document.querySelectorAll<HTMLElement>('.modal');
+      if (modals.length > 0 && modals[modals.length - 1] !== ref.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      (onEscapeRef.current || closeRef.current)();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   return createPortal(<div className={commands?'shade spotlight':'shade'} onMouseDown={e => {
     if (e.target === e.currentTarget) close();
   }}><div ref={ref} tabIndex={-1} role="dialog" aria-modal aria-label={title} className={'modal '+(drawer?'sheet ': '')+(wide?'wide':'')+(headerStart?' hasHeaderStart':'')} onKeyDown={e => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        e.preventDefault();
-        (onEscape || close)();
-      }
       if(e.key==='Tab'&&document.querySelector('.popup'))return
       if (e.key === 'Tab') {
         const all = [...e.currentTarget.querySelectorAll<HTMLElement>('input,button,textarea,[tabindex="0"]')].filter(n => !n.matches(':disabled') && n.offsetHeight);

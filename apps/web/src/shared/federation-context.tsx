@@ -1217,6 +1217,7 @@ export function useFederation(options: {
   readonly authenticated: boolean;
   readonly pop: (node: ReactNode) => void;
   readonly onScopeChange?: (info?: { readonly machineId: string | null; readonly preserveRoute?: boolean }) => void;
+  readonly confirmBeforeScopeChange?: () => Promise<boolean> | boolean;
   readonly onNavigate?: (nextPath: string, extra?: OpenScopedTargetExtra) => void;
   readonly renderModal?: (initialTab?: number) => ReactNode;
   readonly fallbackDb?: FallbackDbSnapshot;
@@ -1228,6 +1229,9 @@ export function useFederation(options: {
   popRef.current = pop;
   const scopeChangeRef = useRef(onScopeChange);
   scopeChangeRef.current = onScopeChange;
+  const confirmBeforeScopeChangeRef = useRef(options.confirmBeforeScopeChange);
+  confirmBeforeScopeChangeRef.current = options.confirmBeforeScopeChange;
+  const scopeGatePendingRef = useRef(false);
   const navigateRef = useRef(onNavigate);
   navigateRef.current = onNavigate;
   const renderModalRef = useRef(renderModal);
@@ -1547,12 +1551,9 @@ export function useFederation(options: {
     return items;
   }, []);
 
-  const selectMachine = useCallback(
-    (machineId: string | null, opts?: { readonly preserveRoute?: boolean }) => {
-      const selfId = statusRef.current?.self?.machineId;
-      const nextRemoteId = !machineId || machineId === selfId ? null : machineId;
-      if (nextRemoteId === activeScopeRef.current) return;
-
+  const commitMachineScope = useCallback(
+    (nextRemoteId: string | null, opts?: { readonly preserveRoute?: boolean }) => {
+      if (nextRemoteId === activeScopeRef.current) return false;
       activeScopeRef.current = nextRemoteId;
       setActiveMachineScope(nextRemoteId, handleOfflineHeader);
       setSelectedMachineId(nextRemoteId);
@@ -1570,18 +1571,66 @@ export function useFederation(options: {
       if (nextRemoteId && nextMachine && !nextMachine.online) {
         void loadOutbox(nextRemoteId).catch(() => undefined);
       }
+      return true;
     },
     [handleOfflineHeader, loadOutbox]
+  );
+
+  const runWithScopeGate = useCallback(
+    (proceed: () => void) => {
+      const gate = confirmBeforeScopeChangeRef.current;
+      if (!gate) {
+        proceed();
+        return;
+      }
+      const decision = gate();
+      if (decision === true) {
+        proceed();
+        return;
+      }
+      if (decision === false) return;
+      scopeGatePendingRef.current = true;
+      void Promise.resolve(decision)
+        .then((ok) => {
+          if (ok) proceed();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          scopeGatePendingRef.current = false;
+        });
+    },
+    []
+  );
+
+  const selectMachine = useCallback(
+    (machineId: string | null, opts?: { readonly preserveRoute?: boolean }) => {
+      if (scopeGatePendingRef.current) return;
+      const selfId = statusRef.current?.self?.machineId;
+      const nextRemoteId = !machineId || machineId === selfId ? null : machineId;
+      if (nextRemoteId === activeScopeRef.current) return;
+      runWithScopeGate(() => {
+        commitMachineScope(nextRemoteId, opts);
+      });
+    },
+    [commitMachineScope, runWithScopeGate]
   );
 
   const openScopedTarget = useCallback(
     (machineId: string | null, nextPath: string, extra?: OpenScopedTargetExtra) => {
       const selfId = statusRef.current?.self?.machineId;
       const scopeId = !machineId || machineId === selfId ? null : machineId;
-      selectMachine(machineId, { preserveRoute: true });
-      navigateRef.current?.(nextPath, { ...extra, machineId: scopeId });
+      const navigate = () => navigateRef.current?.(nextPath, { ...extra, machineId: scopeId });
+      if (scopeId === activeScopeRef.current) {
+        navigate();
+        return;
+      }
+      if (scopeGatePendingRef.current) return;
+      runWithScopeGate(() => {
+        commitMachineScope(scopeId, { preserveRoute: true });
+        navigate();
+      });
     },
-    [selectMachine]
+    [commitMachineScope, runWithScopeGate]
   );
 
   const setRangeFilter = useCallback((section: RangeFilterSection, patch: Partial<RangeFilterState>) => {

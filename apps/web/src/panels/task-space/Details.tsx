@@ -1,4 +1,4 @@
-import {useEffect,useState} from 'react'
+import {useEffect,useLayoutEffect,useState} from 'react'
 import {Activity,AlertCircle,Archive,ArrowRight,CheckCircle2,Circle,CircleDashed,Copy,GitBranch,GitCommitHorizontal,MessagesSquare,Pencil,Share2,Shield,ShieldAlert,ShieldCheck,Tag,Target,UserRound,XCircle} from 'lucide-react'
 import {askConfirm,Avatar,api,base,by,clock,date,Empty,Field,Icon,id,Modal,ModalFoot,notice,Pick,run,Tabs,useApp,useGet} from '../../shared/core'
 import {contextMenu,copyText} from '../../shared/ContextMenu'
@@ -243,9 +243,9 @@ function TaskInspect({t,tasks,space,demand,openDep}:any){
      {depIds.length>0?depIds.map(depId=>{
       const depTask=(tasks||[]).find((item:any)=>item.taskId===depId)
       const isDone=depTask?(depTask.effectiveStatus||depTask.status)==='done':false
-      return <button type="button" key={depId} className={'depPill '+(isDone?'depReady':'depBlocked')} disabled={!depTask} onClick={()=>depTask&&openDep(depTask)}>
+      return <button type="button" key={depId} title={depId} className={'depPill '+(isDone?'depReady':'depBlocked')} disabled={!depTask} onClick={()=>depTask&&openDep(depTask)}>
        {isDone?<CheckCircle2/>:<CircleDashed/>}
-       <span className="cut">{depTask?.title||depId}</span>
+       <span className="cut">{depTask?depTask.title:'前置任务不可用'}</span>
       </button>
      }):<span className="factMuted">无前置依赖</span>}
     </dd>
@@ -274,7 +274,7 @@ function TaskInspect({t,tasks,space,demand,openDep}:any){
  </div>
 }
 
-export function Details({task,tasks=[],demand,pool,close,onSelectTask,onBack,frameLabel}:any){
+export function Details({task,tasks=[],editorTasks,demand,pool,close,onSelectTask,onBack,frameLabel}:any){
  const app=useApp()
  const nav=app.nav as any
  const navFrame=app.navFrame
@@ -284,6 +284,15 @@ export function Details({task,tasks=[],demand,pool,close,onSelectTask,onBack,fra
  const [tab,T]=useState<number>(()=>typeof task.tab==='number'?task.tab:0)
  const [editing,setEditing]=useState(false)
  const [editDirty,setEditDirty]=useState(false)
+ useLayoutEffect(()=>{
+  if(!navControlled)return
+  const modal=document.querySelector<HTMLElement>('.modal.sheet[aria-label="任务详情"]')
+  if(!modal||modal.contains(document.activeElement))return
+  const target=modal.querySelector<HTMLElement>('.detailTrail .levelBack')||modal.querySelector<HTMLElement>('.detailTitle')
+  if(!target)return
+  if(target.classList.contains('detailTitle')&&!target.hasAttribute('tabindex'))target.setAttribute('tabindex','-1')
+  target.focus({preventScroll:true})
+ },[activeTask?.taskId])
  useEffect(()=>{
   if(navControlled){
    T(typeof task.tab==='number'?task.tab:0)
@@ -354,13 +363,27 @@ export function Details({task,tasks=[],demand,pool,close,onSelectTask,onBack,fra
  const trailCurrent=t?.title||activeTask?.title||'任务详情'
  const detailTrail=<LevelTrail className="detailTrail" ariaLabel="任务详情路径" back={{label:backLabel,ariaLabel:backLabel,onClick:backAction}} ancestors={navControlled?trailAncestors:undefined} current={trailCurrent} currentClassName="detailCurrent"/>
 
- const switchTab=(next:number)=>{
+ const applyTabSwitch=(next:number)=>{
   T(next)
   if(next!==0)setEditing(false)
   if(navControlled&&navFrame&&activeTask?.taskId){
    const snap=nav?.snapshot?.(navFrame.entryId)??{}
    nav?.patchSnapshot?.({taskTabs:{...(snap.taskTabs||{}),[activeTask.taskId]:next}},navFrame.entryId)
   }
+ }
+ const switchTab=async(next:number)=>{
+  if(next!==0&&editing&&editDirty){
+   const ok=await askConfirm({
+    title:'放弃未保存的修改？',
+    description:'切换标签将丢弃当前任务编辑中尚未保存的改动。',
+    tone:'danger',
+    action:'放弃修改'
+   })
+   if(!ok)return
+   setEditDirty(false)
+   setEditing(false)
+  }
+  applyTabSwitch(next)
  }
  const openDep=(dep:any)=>{
   if(onSelectTask)onSelectTask(dep)
@@ -395,7 +418,7 @@ export function Details({task,tasks=[],demand,pool,close,onSelectTask,onBack,fra
   <Tabs bar value={tab} on={switchTab} items={['概览','角色交手','交手记录','共享对话']}/>
 
   {tab===0&&(editing&&!isArchivedDemand
-   ?<TaskEditor key={t.taskId} space={data.space} t={t} tasks={tasks} close={exitEditing} onArchived={close} onDirtyChange={setEditDirty}/>
+   ?<TaskEditor key={t.taskId} space={data.space} t={t} tasks={editorTasks??tasks} close={exitEditing} onArchived={close} onDirtyChange={setEditDirty}/>
    :<>
     <TaskInspect t={t} tasks={tasks} space={data.space} demand={demand} openDep={openDep}/>
     {!isArchivedDemand&&<div className="modalFoot inspectFoot">

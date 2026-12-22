@@ -192,7 +192,6 @@ function getHarnessUnit(relFromRuntimeSrc) {
 
 const workspaces = discoverWorkspaces();
 const violations = [];
-const retiredCheckedFiles = new Set();
 let totalFilesChecked = 0;
 
 for (const ws of workspaces) {
@@ -470,9 +469,11 @@ for (const ws of workspaces) {
           );
         }
         if (isSrcFile && spec.startsWith('.')) {
-          const resolvedPath = path.resolve(path.dirname(file), spec);
+          const resolvedPath = resolveImportTarget(file, spec);
           const webSrcDir = path.join(ws.absDir, 'src');
-          const relSrcPath = toPosix(path.relative(webSrcDir, resolvedPath));
+          const relSrcPath = toPosix(
+            path.relative(webSrcDir, resolvedPath ?? path.resolve(path.dirname(file), spec))
+          );
           if (relRepo.startsWith('apps/web/src/shared/')) {
             if (relSrcPath.startsWith('shell/') || relSrcPath.startsWith('panels/')) {
               violations.push(
@@ -482,11 +483,14 @@ for (const ws of workspaces) {
           }
           const panelMatch = /^apps\/web\/src\/panels\/([^/]+)\//.exec(relRepo);
           if (panelMatch) {
-            const targetPanel = /^panels\/([^/]+)\//.exec(relSrcPath);
-            if (targetPanel && targetPanel[1] !== panelMatch[1]) {
-              violations.push(
-                `${relRepo}: panel "${panelMatch[1]}" cannot import sibling panel "${targetPanel[1]}" ("src/${relSrcPath}").`
-              );
+            const panelsDir = path.join(webSrcDir, 'panels');
+            if (resolvedPath && resolvedPath.startsWith(`${panelsDir}${path.sep}`)) {
+              const targetPanel = toPosix(path.relative(panelsDir, resolvedPath)).split('/')[0];
+              if (targetPanel && targetPanel !== panelMatch[1]) {
+                violations.push(
+                  `${relRepo}: panel "${panelMatch[1]}" cannot import sibling panel "${targetPanel}" ("src/${relSrcPath}").`
+                );
+              }
             }
             if (!/\.test\./.test(file) && relSrcPath.startsWith('shell/')) {
               violations.push(
@@ -494,23 +498,6 @@ for (const ws of workspaces) {
               );
             }
           }
-        }
-        const isTestSource = /\.test\./.test(file);
-        if (!retiredCheckedFiles.has(file)) {
-        retiredCheckedFiles.add(file);
-        for (const line of raw.split(/\r?\n/)) {
-          if (/location\.pathname\.startsWith\(\s*['"]\/runtime-configs['"]\s*\)/.test(line)) continue;
-          if (/\/api\/(?:resources|runtime-configs)/.test(line) && /\.(?:includes|startsWith)\(/.test(line)) continue;
-          if (isTestSource && /expect\(|assert|\.some\(|\.filter\(/.test(line)) continue;
-          const requests =
-            /\b(?:api|useGet|scopedApi|fetch)\s*\([^;]*['"`](?:\/api\/)?(?:resources|runtime-configs)(?:[/?'"`:]|$)/.test(line) ||
-            /['"`]\/api\/(?:resources|runtime-configs)(?:[/?#'"`]|$)/.test(line);
-          if (requests) {
-            violations.push(
-              `${relRepo}: retired /api/resources or /api/runtime-configs call detected; use /api/skills, /api/connections/mcps, or /api/roles instead.`
-            );
-          }
-        }
         }
       }
 
@@ -583,19 +570,22 @@ for (const ws of workspaces) {
         }
       }
 
-      if (ws.rank === 4 && isSrcFile && spec.startsWith('.')) {
-        const panelsDir = path.join(ws.absDir, 'src', 'panels');
-        if (file.startsWith(`${panelsDir}${path.sep}`)) {
-          const fromPanel = toPosix(path.relative(panelsDir, file)).split('/')[0];
-          const resolved = resolveImportTarget(file, spec);
-          if (resolved && resolved.startsWith(`${panelsDir}${path.sep}`)) {
-            const toPanel = toPosix(path.relative(panelsDir, resolved)).split('/')[0];
-            if (fromPanel && toPanel && fromPanel !== toPanel) {
-              violations.push(
-                `${relRepo}: UI panel "${fromPanel}" cannot import sibling UI panel "${toPanel}".`
-              );
-            }
-          }
+    }
+
+    // 8w. Retired catalog API calls are forbidden in all web source and test files (including files with zero imports)
+    if (ws.wsRel === 'apps/web') {
+      const isTestSource = /\.test\./.test(file);
+      for (const line of raw.split(/\r?\n/)) {
+        if (/location\.pathname\.startsWith\(\s*['"]\/runtime-configs['"]\s*\)/.test(line)) continue;
+        if (/\/api\/(?:resources|runtime-configs)/.test(line) && /\.(?:includes|startsWith)\(/.test(line)) continue;
+        if (isTestSource && /expect\(|assert|\.some\(|\.filter\(/.test(line)) continue;
+        const requests =
+          /\b(?:api|useGet|scopedApi|fetch)\s*\([^;]*['"`](?:\/api\/)?(?:resources|runtime-configs)(?:[/?'"`:]|$)/.test(line) ||
+          /['"`]\/api\/(?:resources|runtime-configs)(?:[/?#'"`]|$)/.test(line);
+        if (requests) {
+          violations.push(
+            `${relRepo}: retired /api/resources or /api/runtime-configs call detected; use /api/skills, /api/connections/mcps, or /api/roles instead.`
+          );
         }
       }
     }

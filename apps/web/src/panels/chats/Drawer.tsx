@@ -200,7 +200,7 @@ export function Drawer({
           S(v);
           W(v ? Math.round(innerWidth * .55) : 530);
         }} /></div>
- {missingFile ? <Empty>此变更已不存在</Empty> : choice ? <><div className="strip line"><Pick label="对比文件" value={path(choice)} on={v => openDiffFile ? openDiffFile(v, drawer.from==='git'?'git':(drawer.from==='tree'?'tree':'chat'), exec) : open({
+ {missingFile ? <Empty>此变更已不存在</Empty> : choice ? <><div className="strip line"><Pick label="对比文件" value={path(choice)} on={v => openDiffFile ? openDiffFile(v, drawer.from==='git'?'git':(drawer.from==='tree'?'tree':(drawer.from==='diff'?'diff':'chat')), exec, true) : open({
             ...drawer,
             file: v
           })} options={files.map(f => ({

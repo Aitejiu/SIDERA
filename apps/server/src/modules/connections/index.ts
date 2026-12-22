@@ -1305,7 +1305,13 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
           typeof rawBody.name === 'string' && rawBody.name.trim().length > 0
             ? rawBody.name.trim()
             : '';
-        const record = ui
+        const wrapped =
+          ui ||
+          body.package !== undefined ||
+          body.definition !== undefined ||
+          body.configuration !== undefined ||
+          (body.transport === undefined && (body.command !== undefined || body.url !== undefined));
+        const record = wrapped
           ? normalizeIncomingMcpRecord(nameRaw, body)
           : (body as unknown as McpServerRecord);
         const server = await (async (): Promise<McpServerRecord> => {
@@ -1357,7 +1363,13 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
             );
           }
         }
-        const record = ui
+        const wrapped =
+          ui ||
+          body.package !== undefined ||
+          body.definition !== undefined ||
+          body.configuration !== undefined ||
+          (body.transport === undefined && (body.command !== undefined || body.url !== undefined));
+        const record = wrapped
           ? normalizeIncomingMcpRecord(name, body, existing)
           : ({
               ...body,

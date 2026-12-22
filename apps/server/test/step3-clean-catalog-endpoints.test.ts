@@ -688,4 +688,64 @@ describe('Step 3 clean catalog endpoints', () => {
     expect(offlineMcps.statusCode).toBe(200);
     expect(offlineMcps.json().data).toEqual([]);
   });
+
+  it('accepts wrapped package/definition input on non-UI MCP POST/PUT with cwd and CAS', async () => {
+    const server = await startServer();
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/connections/mcps',
+      payload: {
+        name: 'wrapped-mcp',
+        package: {
+          transport: 'stdio',
+          command: 'node',
+          args: ['-v'],
+          cwd: '/tmp/wrapped-cwd'
+        }
+      }
+    });
+    expect(created.statusCode, created.body).toBe(200);
+    expect(created.json().server).toMatchObject({
+      name: 'wrapped-mcp',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-v'],
+      revision: 1,
+      metadata: { cwd: '/tmp/wrapped-cwd' }
+    });
+    expect(created.json().data).toBeUndefined();
+
+    const updated = await server.app.inject({
+      method: 'PUT',
+      url: '/api/connections/mcps/wrapped-mcp',
+      payload: {
+        expectedRevision: 1,
+        definition: {
+          transport: 'stdio',
+          command: 'node',
+          args: ['--version'],
+          cwd: '/tmp/wrapped-cwd-2'
+        }
+      }
+    });
+    expect(updated.statusCode, updated.body).toBe(200);
+    expect(updated.json().server).toMatchObject({
+      name: 'wrapped-mcp',
+      command: 'node',
+      args: ['--version'],
+      revision: 2,
+      metadata: { cwd: '/tmp/wrapped-cwd-2' }
+    });
+
+    const stale = await server.app.inject({
+      method: 'PUT',
+      url: '/api/connections/mcps/wrapped-mcp',
+      payload: {
+        expectedRevision: 1,
+        package: { transport: 'stdio', command: 'node', cwd: '/tmp/stale' }
+      }
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error).toBe('revision_conflict');
+  });
 });

@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parse } from 'postcss';
 import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -1058,6 +1061,71 @@ function installTaskSpaceFetch(fixture: ReturnType<typeof makeTaskSpaceFixture>)
   return calls;
 }
 
+describe('Step 3 R2 style isolation and LevelTrail layout invariants', () => {
+  it('scopes all legacy nav selectors to nav.workbenchRail and sizes LevelTrail full-width flex', () => {
+    const style = readFileSync(join(process.cwd(), 'apps/web/src/shared/style.css'), 'utf8');
+    const styleAst = parse(style);
+    styleAst.walkRules((rule) => {
+      for (const selector of rule.selectors) {
+        expect(selector, 'bare nav selector').not.toMatch(/(^|[\s,>+~])nav(?![\w.-])/);
+      }
+    });
+    expect(style).toContain('nav.workbenchRail');
+    expect(style).toContain('.mobile nav.workbenchRail');
+
+    const studio = readFileSync(join(process.cwd(), 'apps/web/src/shared/studio.css'), 'utf8');
+    const studioAst = parse(studio);
+    const declarationsOf = (selector: string) => {
+      let found: Record<string, string> | null = null;
+      studioAst.walkRules((rule) => {
+        if (rule.parent?.type !== 'root' || rule.selector.trim() !== selector) return;
+        const map: Record<string, string> = {};
+        rule.walkDecls((decl) => {
+          map[decl.prop] = decl.value.replace(/\s+/g, ' ').trim();
+        });
+        found = map;
+      });
+      return found as Record<string, string> | null;
+    };
+    const trail = declarationsOf('.levelTrail');
+    expect(trail).toMatchObject({
+      display: 'flex',
+      'flex-direction': 'row',
+      width: '100%',
+      'min-width': '0',
+      'max-width': '100%',
+      'box-sizing': 'border-box'
+    });
+    const ol = declarationsOf('.levelTrail>ol');
+    expect(ol).toMatchObject({
+      display: 'flex',
+      'flex-direction': 'row',
+      width: '100%',
+      'min-width': '0',
+      'flex-wrap': 'nowrap'
+    });
+    const more = declarationsOf('.levelTrail .levelMoreItem');
+    expect(more?.display).toBe('flex');
+    const mid = declarationsOf('.levelTrail .levelMid');
+    expect(mid?.display).toBe('none');
+    const button = declarationsOf('.levelTrail button');
+    expect(button).toMatchObject({ width: 'auto', height: 'auto', 'min-width': '34px' });
+
+    // 800px shell breakpoint unifies detail return anchors and removes legacy 820px gaps there.
+    expect(studio).not.toMatch(/@media\s*\(max-width:\s*820px\)/);
+    expect(studio).toMatch(/@media\s*\(max-width:\s*800px\)\{[\s\S]*\.levelTrail \.fedMobileBackBtn\{[^}]*display:inline-flex/);
+    expect(studio).toMatch(/@media\s*\(max-width:\s*800px\)\{[\s\S]*\.connTrail\{[^}]*display:flex/);
+    expect(studio).toMatch(/@media\s*\(max-width:\s*800px\)\{[\s\S]*\.crumb button\.chatBack\{[^}]*width:44px/);
+    expect(studio).toMatch(/\.crumb button\.chatNav\{[^}]*width:44px/);
+    expect(studio).toMatch(
+      /\.app\.workspace:not\(\.management\)\.frame-object:not\(:has\(\.space\)\) > \.hamb\{display:none\}/
+    );
+    expect(studio).toMatch(
+      /\.app\.workspace:not\(\.management\)\.frame-object:not\(:has\(\.space\)\) \.crumb\{[^}]*padding-inline:12px/
+    );
+  });
+});
+
 describe('Step 3 hierarchical navigation integration', () => {
   it('drives C -> P -> D -> A -> B on the same URL, restores tabs, and dismisses once', async () => {
     const fixture = makeTaskSpaceFixture();
@@ -1187,6 +1255,144 @@ describe('Step 3 hierarchical navigation integration', () => {
     click(document.body.querySelector('button[aria-label="关闭弹窗"]'));
     await waitFor(() => history.state?.sideraNav?.layer === 'project');
     expect(history.state.sideraNav.entryId === pEntry || history.state.sideraNav.layer === 'project').toBe(true);
+  });
+});
+
+describe('Step 3 R2 task detail focus, cycle jump, missing dependency and dirty tab guard', () => {
+  it('restores modal focus across A<->B, handles Escape from body, jumps cycles, labels missing deps and confirms tab switch', async () => {
+    const fixture = makeTaskSpaceFixture();
+    const taskB: any = fixture.tasks.find((t) => t.taskId === 'tsk_b')!;
+    taskB.dependsOnTaskIds = ['tsk_a'];
+    const lost = taskFixture({
+      taskId: 'tsk_lost',
+      title: '失联前置任务',
+      dependsOnTaskIds: ['tsk_gone'],
+      sortOrder: 700
+    });
+    fixture.tasks.push(lost);
+    fixture.board.tasks.push(lost);
+    fixture.board.demands[0].taskIds.push('tsk_lost');
+    installTaskSpaceFetch(fixture);
+    history.replaceState(null, '', '/chats');
+    act(() => {
+      flushSync(() => root.render(<App />));
+    });
+    await waitFor(() => Boolean(container.querySelector('.projectNav')));
+    click(container.querySelector('.projectNav'));
+    await waitFor(() => Boolean(container.querySelector('.demandRow')));
+    const demandRow = [...container.querySelectorAll<HTMLElement>('.demandRow')].find((row) =>
+      row.textContent?.includes('需求 D')
+    )!;
+    click(demandRow.querySelector('.demandOpenBtn'));
+    await waitFor(() => Boolean(container.querySelector('.taskRow')));
+    const openTask = (title: string) => {
+      const row = [...container.querySelectorAll<HTMLElement>('.taskRow')].find((r) =>
+        r.textContent?.includes(title)
+      )!;
+      click(row.querySelector('.taskBody'));
+    };
+    openTask('任务 A');
+    await waitFor(() => history.state?.sideraNav?.taskId === 'tsk_a');
+    await waitFor(() => Boolean(document.body.querySelector('.detailTitle')?.textContent === '任务 A'));
+    const aIndex = history.state.sideraNav.index;
+    await waitFor(() => Boolean(document.body.querySelector('.depPill')));
+
+    // A -> B keeps one drawer and moves focus inside it after the dep trigger unmounts (focus falls to body).
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    click(document.body.querySelector('.depPill'));
+    await waitFor(() => history.state?.sideraNav?.taskId === 'tsk_b');
+    await waitFor(() => Boolean(document.body.querySelector('.detailTitle')?.textContent === '任务 B'));
+    expect(history.state.sideraNav.index).toBe(aIndex + 1);
+    expect(document.body.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+    const modal = document.body.querySelector<HTMLElement>('.modal.sheet[aria-label="任务详情"]')!;
+    await waitFor(() => Boolean(document.activeElement && modal.contains(document.activeElement)));
+    expect(document.activeElement?.classList.contains('levelBack')).toBe(true);
+
+    // B's dependency A is already an ancestor: jump back instead of pushing a duplicate frame.
+    click(document.body.querySelector('.depPill'));
+    await waitFor(() => history.state?.sideraNav?.taskId === 'tsk_a');
+    await waitFor(() => Boolean(document.body.querySelector('.detailTitle')?.textContent === '任务 A'));
+    expect(history.state.sideraNav.index).toBe(aIndex);
+    expect(document.body.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+
+    // Re-open B, drop focus to body, and Escape must still step B -> A through the modal shell.
+    await waitFor(() => Boolean(document.body.querySelector('.depPill')));
+    (document.activeElement as HTMLElement | null)?.blur();
+    click(document.body.querySelector('.depPill'));
+    await waitFor(() => history.state?.sideraNav?.taskId === 'tsk_b');
+    await waitFor(() => Boolean(document.body.querySelector('.detailTitle')?.textContent === '任务 B'));
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    act(() => {
+      flushSync(() => {
+        document.body.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+        );
+      });
+    });
+    await waitFor(() => history.state?.sideraNav?.taskId === 'tsk_a');
+    await waitFor(() => Boolean(document.body.querySelector('.detailTitle')?.textContent === '任务 A'));
+    const modalAfterEsc = document.body.querySelector<HTMLElement>('.modal.sheet[aria-label="任务详情"]')!;
+    await waitFor(() => Boolean(document.activeElement && modalAfterEsc.contains(document.activeElement)));
+
+    // Close back to D and inspect a task whose dependency is absent from the board index.
+    click(document.body.querySelector('button[aria-label="关闭弹窗"]'));
+    await waitFor(() => history.state?.sideraNav?.layer === 'demand');
+    await waitFor(() => Boolean(container.querySelector('.taskRow')));
+    openTask('失联前置任务');
+    await waitFor(() => history.state?.sideraNav?.taskId === 'tsk_lost');
+    await waitFor(() => Boolean(document.body.querySelector('.depPill')));
+    const missingPill = document.body.querySelector<HTMLButtonElement>('.depPill')!;
+    expect(missingPill.disabled).toBe(true);
+    expect(missingPill.textContent).toContain('前置任务不可用');
+    expect(missingPill.textContent).not.toContain('tsk_gone');
+    expect(missingPill.getAttribute('title')).toBe('tsk_gone');
+    click(document.body.querySelector('button[aria-label="关闭弹窗"]'));
+    await waitFor(() => history.state?.sideraNav?.layer === 'demand');
+    await waitFor(() => Boolean(container.querySelector('.taskRow')));
+
+    // Editing a task and switching tabs asks once; cancel keeps the editor, confirm switches cleanly.
+    openTask('任务 A');
+    await waitFor(() => history.state?.sideraNav?.taskId === 'tsk_a');
+    await waitFor(() => Boolean(document.body.querySelector('.editToggleBtn')));
+    click(document.body.querySelector('.editToggleBtn'));
+    await waitFor(() => Boolean(document.body.querySelector('input[placeholder="要达成什么目标？"]')));
+    setInputValue(
+      document.body.querySelector<HTMLInputElement>('input[placeholder="要达成什么目标？"]')!,
+      '未保存的任务目标改动'
+    );
+    await settle(2);
+    const tabButton = (label: string) =>
+      [...document.body.querySelectorAll<HTMLButtonElement>('.modal .tabs button')].find(
+        (b) => b.textContent?.trim() === label
+      )!;
+    click(tabButton('角色交手'));
+    await waitFor(() => Boolean(document.body.querySelector('.confirmLayer')));
+    expect(document.body.querySelector('.confirmLayer')?.textContent).toContain('放弃未保存的修改？');
+    expect(document.body.querySelector('.confirmLayer')?.textContent).toContain(
+      '切换标签将丢弃当前任务编辑中尚未保存的改动。'
+    );
+    click(
+      [...document.body.querySelectorAll<HTMLButtonElement>('.confirmLayer button')].find(
+        (b) => b.textContent?.trim() === '取消'
+      )!
+    );
+    await settle(2);
+    expect(document.body.querySelector<HTMLInputElement>('input[placeholder="要达成什么目标？"]')?.value).toBe(
+      '未保存的任务目标改动'
+    );
+    expect(tabButton('概览').getAttribute('aria-pressed')).toBe('true');
+    click(tabButton('角色交手'));
+    await waitFor(() => Boolean(document.body.querySelector('.confirmLayer')));
+    click(
+      [...document.body.querySelectorAll<HTMLButtonElement>('.confirmLayer button')].find(
+        (b) => b.textContent?.trim() === '放弃修改'
+      )!
+    );
+    await waitFor(() => !document.body.querySelector('input[placeholder="要达成什么目标？"]'));
+    await waitFor(() => tabButton('角色交手').getAttribute('aria-pressed') === 'true');
+    expect(document.body.querySelector('.modal.sheet[aria-label="任务详情"]')).toBeTruthy();
   });
 });
 
@@ -1725,6 +1931,344 @@ describe('Step 3 workspace drawer hierarchical navigation', () => {
     expect(location.pathname).toBe('/chats/chat-c1');
     expect(document.querySelector('.drawer')).toBeNull();
   });
+
+  it('atomically returns to clean list frames on top tabs and replaces diff file selection without pushing history', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const path = url.split('?')[0] ?? url;
+        if (path === '/api/remote/status') {
+          return jsonResponse({
+            ok: true,
+            data: { authenticated: true, authMode: 'local_loopback', remoteEnabled: false, machineId: 'mch_self', machineLabel: '本机' }
+          });
+        }
+        if (path === '/api/federation/status' || path === '/api/federation/panorama') {
+          return jsonResponse({ error: 'not_found', message: 'none' }, 404);
+        }
+        if (path === '/api/chats' && (init?.method ?? 'GET') === 'GET') {
+          return jsonResponse({
+            ok: true,
+            data: [
+              {
+                chatId: 'chat-c1',
+                title: '入口对话',
+                status: 'active',
+                roleId: 'role-mgr',
+                directory: '/repo/proj',
+                revision: 1,
+                createdAt: '2026-12-20T09:00:00.000Z',
+                updatedAt: '2026-12-20T10:00:00.000Z',
+                topic: null,
+                subtopic: null,
+                pinnedAt: null,
+                unbound: false,
+                settings: {}
+              }
+            ]
+          });
+        }
+        if (path === '/api/roles') {
+          return jsonResponse({
+            ok: true,
+            data: [
+              {
+                roleId: 'role-mgr',
+                name: '项目总管',
+                avatar: 'pixel:manager',
+                archived: false,
+                permissionMode: 'full-access',
+                studioAuthority: true,
+                runtimeId: 'rt-codex',
+                resources: [],
+                runnable: true
+              }
+            ]
+          });
+        }
+        if (path === '/api/runtimes') return jsonResponse({ ok: true, data: [], preferences: {} });
+        if (path === '/api/task-space/summaries') return jsonResponse({ ok: true, data: [] });
+        if (path === '/api/cli/worktrees/peer-bindings') return jsonResponse({ ok: true, data: { bindings: {} } });
+        if (path === '/api/chats/chat-c1/workspace') {
+          return jsonResponse({
+            ok: true,
+            data: {
+              git: {
+                branch: 'main',
+                headShortSha: 'abc12345',
+                changedFiles: [
+                  { path: 'src/a.ts', status: 'M', additions: 1, deletions: 0, patch: '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new' },
+                  { path: 'src/b.ts', status: 'M', additions: 1, deletions: 0, patch: '--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1 +1 @@\n-old-b\n+new-b' }
+                ],
+                dirtySummary: { total: 2 },
+                statusAvailable: true
+              }
+            }
+          });
+        }
+        if (path === '/api/chats/chat-c1/workspace/tree') {
+          return jsonResponse({
+            ok: true,
+            data: { entries: [{ path: 'main.md', name: 'main.md', kind: 'file', sizeBytes: 20 }] }
+          });
+        }
+        if (path === '/api/chats/chat-c1/workspace/file-preview') {
+          return jsonResponse({ ok: true, data: { content: '# Main file' } });
+        }
+        if (path === '/api/chats/chat-c1/records') {
+          return jsonResponse({ ok: true, data: { records: [], nextSequence: 0, hasMore: false } });
+        }
+        if (path === '/api/chats/chat-c1/inputs') return jsonResponse({ ok: true, data: [] });
+        if (path.endsWith('/terminals')) return jsonResponse({ ok: true, data: { items: [] } });
+        if (path === '/api/skills' || path === '/api/connections/mcps' || path === '/api/credentials' || path === '/api/memory-connections') {
+          return jsonResponse({ ok: true, data: [] });
+        }
+        if (path === '/api/local-apps') return jsonResponse({ ok: true, data: { apps: [] } });
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    history.replaceState(null, '', '/chats/chat-c1');
+    act(() => {
+      flushSync(() => root.render(<App />));
+    });
+    await waitFor(() => Boolean(container.querySelector('button[aria-label="文件与变更"]')));
+    click(container.querySelector('button[aria-label="文件与变更"]'));
+    await waitFor(() => history.state?.sideraNav?.layer === 'workspaceList');
+    const rootState = { ...history.state.sideraNav };
+    await waitFor(() => Boolean([...document.querySelectorAll<HTMLButtonElement>('.drawer .tree button')].find((b) => b.textContent?.includes('main.md'))));
+    const openMain = () =>
+      click([...document.querySelectorAll<HTMLButtonElement>('.drawer .tree button')].find((b) => b.textContent?.includes('main.md'))!);
+    const topTab = (text: string) =>
+      click([...document.querySelectorAll<HTMLButtonElement>('.drawer header .tabs button')].find((b) => b.textContent?.includes(text))!);
+
+    // File preview -> top bar 文件树 returns atomically to the clean list frame.
+    openMain();
+    await waitFor(() => history.state?.sideraNav?.layer === 'preview');
+    await waitFor(() => Boolean(document.querySelector('.drawer .drawerTrail .levelCurrent')?.textContent === 'main.md'));
+    expect(history.state.sideraNav.index).toBe(rootState.index + 1);
+    topTab('文件树');
+    await waitFor(() => history.state?.sideraNav?.layer === 'workspaceList');
+    expect(history.state.sideraNav.entryId).toBe(rootState.entryId);
+    expect(history.state.sideraNav.index).toBe(rootState.index);
+    await waitFor(() => Boolean(document.querySelector('.drawer .tree')));
+    expect(document.querySelector('.drawer .document')).toBeNull();
+    expect(document.querySelector('.drawer .drawerTrail .levelCurrent')?.textContent).toBe('文件树');
+    expect(document.querySelector('.drawer .drawerTrail .levelBack')?.textContent).toContain('对话');
+
+    // File preview -> top bar Git 变更 also returns cleanly, without carrying file/source.
+    openMain();
+    await waitFor(() => history.state?.sideraNav?.layer === 'preview');
+    topTab('Git 变更');
+    await waitFor(() => history.state?.sideraNav?.layer === 'workspaceList');
+    expect(history.state.sideraNav.entryId).toBe(rootState.entryId);
+    expect(history.state.sideraNav.index).toBe(rootState.index);
+    await waitFor(() => Boolean(document.querySelector('.drawer .drawerTrail .levelCurrent')?.textContent === 'Git 变更'));
+    expect(document.querySelector('.drawer .drawerTrail .levelBack')?.textContent).toContain('对话');
+    expect(document.querySelector('.drawer .tabs button[aria-pressed="true"]')?.textContent).toContain('Git 变更');
+    await waitFor(() => Boolean([...document.querySelectorAll<HTMLButtonElement>('.drawer .form button')].find((b) => b.textContent?.includes('src/a.ts'))));
+
+    // Git list -> diff preview; switching the comparison file replaces in place.
+    click([...document.querySelectorAll<HTMLButtonElement>('.drawer .form button')].find((b) => b.textContent?.includes('src/a.ts'))!);
+    await waitFor(() => history.state?.sideraNav?.layer === 'preview' && history.state.sideraNav.pane === 'diff');
+    await waitFor(() => Boolean(document.querySelector('.drawer .drawerTrail .levelCurrent')?.textContent?.includes('a.ts · Diff')));
+    const diffState = { ...history.state.sideraNav };
+    expect(diffState.index).toBe(rootState.index + 1);
+    click(document.querySelector('.drawer button[aria-label="对比文件"]'));
+    await waitFor(() => Boolean([...document.querySelectorAll<HTMLButtonElement>('.popup [role="option"]')].find((b) => b.textContent?.includes('src/b.ts'))));
+    click([...document.querySelectorAll<HTMLButtonElement>('.popup [role="option"]')].find((b) => b.textContent?.includes('src/b.ts'))!);
+    await waitFor(() => Boolean(document.querySelector('.drawer .drawerTrail .levelCurrent')?.textContent?.includes('b.ts · Diff')));
+    expect(history.state.sideraNav.entryId).toBe(diffState.entryId);
+    expect(history.state.sideraNav.index).toBe(diffState.index);
+    expect(history.state.sideraNav.layer).toBe('preview');
+    expect(document.querySelector('.drawer .drawerTrail .levelBack')?.textContent).toContain('Git 变更');
+    // Back to clean Git list frame.
+    click(document.querySelector('.drawer .drawerTrail .levelBack'));
+    await waitFor(() => history.state?.sideraNav?.layer === 'workspaceList');
+    expect(history.state.sideraNav.entryId).toBe(rootState.entryId);
+    await waitFor(() => Boolean(document.querySelector('.drawer .drawerTrail .levelCurrent')?.textContent === 'Git 变更'));
+  });
+});
+
+describe('Step 3 R2 cross-machine dirty scope guard', () => {
+  it('asks once before switching machine from a dirty form; cancel keeps the draft and confirm switches without a second prompt', async () => {
+    const selfMachine: any = {
+      machineId: 'mch_self',
+      label: '主机甲',
+      hostname: 'host-a.local',
+      platform: 'darwin',
+      isSelf: true,
+      online: true,
+      hasSnapshot: false,
+      lastSeenAt: null,
+      queuedOutboxCount: 0,
+      endpoints: []
+    };
+    const remoteMachine: any = {
+      machineId: 'mch_remote',
+      label: '远端乙',
+      hostname: 'host-b.local',
+      platform: 'darwin',
+      isSelf: false,
+      online: true,
+      hasSnapshot: false,
+      lastSeenAt: '2026-12-22T00:00:00.000Z',
+      queuedOutboxCount: 0,
+      endpoints: [{ kind: 'overlay_ip', address: '100.64.0.2', url: 'http://100.64.0.2:4519' }]
+    };
+    const fedStatus = {
+      self: selfMachine,
+      uplink: {
+        configured: false,
+        enabled: false,
+        connected: false,
+        hubUrl: null,
+        hubMachineId: null,
+        hubMachineLabel: null,
+        lastConnectedAt: null,
+        lastError: null
+      },
+      machines: [selfMachine, remoteMachine],
+      traffic: {
+        monthKey: '2026-12',
+        relayApiBytes: 0,
+        relayTransferBytes: 0,
+        relayTotalBytes: 0,
+        p2pTransferBytes: 0,
+        softSingleLimitBytes: 0,
+        hardMonthlyLimitBytes: 0
+      }
+    };
+    const panoMachine = (m: any) => ({
+      ...m,
+      alias: null,
+      reachability: m.isSelf ? 'local' : 'online',
+      snapshotUpdatedAt: null,
+      counts: {
+        needsMeCount: 0,
+        runningChatCount: 0,
+        projectCount: 0,
+        chatCount: 0,
+        runtimeUpdateCount: null,
+        runtimeIssueCount: 0,
+        connectionIssueCount: null
+      },
+      projects: [],
+      chats: [],
+      runtimesSummary: { totalCount: 0, availableCount: 0, issueCount: 0, updatableCount: null },
+      connectionsSummary: { mcpCount: 0, mcpIssueCount: 0, credentialCount: null, memoryCount: null, hasFullVisibility: true }
+    });
+    const panorama = {
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      selfMachineId: 'mch_self',
+      isFederated: true,
+      machines: [panoMachine(selfMachine), panoMachine(remoteMachine)],
+      roleAssets: [],
+      skillAssets: []
+    };
+    const role = {
+      roleId: 'role-mgr',
+      name: '项目总管',
+      description: '统筹',
+      instructions: '',
+      avatar: 'pixel:manager',
+      revision: 1,
+      archived: false,
+      runtimeId: 'rt-codex',
+      authSource: 'native_current',
+      credentialIds: [],
+      model: { providerId: 'openai', modelId: 'gpt-6' },
+      thinking: null,
+      resources: [],
+      permissionModes: [],
+      permissionMode: 'full-access',
+      studioAuthority: true,
+      runnable: true
+    };
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const raw = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push(`${method} ${raw}`);
+        const parsed = new URL(raw, 'http://localhost');
+        const scoped = /^\/api\/m\/([^/]+)(\/.*)?$/.exec(parsed.pathname);
+        const path = scoped ? scoped[2] || '/' : parsed.pathname.replace(/^\/api/, '') || '/';
+        if (path === '/remote/status') {
+          return jsonResponse({
+            ok: true,
+            data: { authenticated: true, authMode: 'local_loopback', remoteEnabled: false, machineId: 'mch_self', machineLabel: '主机甲' }
+          });
+        }
+        if (path === '/federation/status') return jsonResponse({ ok: true, data: fedStatus });
+        if (path === '/federation/panorama') return jsonResponse({ ok: true, data: panorama });
+        if (path === '/roles' && method === 'GET') return jsonResponse({ ok: true, data: [role] });
+        if (path === '/chats' && method === 'GET') return jsonResponse({ ok: true, data: [] });
+        if (path === '/runtimes') return jsonResponse({ ok: true, data: [], preferences: {} });
+        if (path === '/task-space/summaries') return jsonResponse({ ok: true, data: [] });
+        if (path === '/cli/worktrees/peer-bindings') return jsonResponse({ ok: true, data: { bindings: {} } });
+        if (path === '/local-apps') return jsonResponse({ ok: true, data: { apps: [] } });
+        if (path.includes('auth-status')) return jsonResponse({ ok: true, data: { models: [] } });
+        if (path.endsWith('/terminals')) return jsonResponse({ ok: true, data: { items: [] } });
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    history.replaceState(null, '', '/roles/role-mgr');
+    act(() => {
+      flushSync(() => root.render(<App />));
+    });
+    await waitFor(() => Boolean(container.querySelector('input[placeholder="智能体名称"]')));
+    await waitFor(() => Boolean(container.querySelector('.fedRailBtn')));
+    const input = container.querySelector<HTMLInputElement>('input[placeholder="智能体名称"]')!;
+    setInputValue(input, '未保存的改名草稿');
+    await settle(3);
+
+    const openRemoteSwitch = async () => {
+      if (document.body.querySelector('.popup')) {
+        act(() => {
+          flushSync(() => {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          });
+        });
+        await settle(2);
+      }
+      click(container.querySelector('.fedRailBtn'));
+      await waitFor(() => Boolean(document.body.querySelector('.peerMachineCard[data-machine-id="mch_remote"] .peerScopeSwitchBtn')));
+      click(document.body.querySelector('.peerMachineCard[data-machine-id="mch_remote"] .peerScopeSwitchBtn'));
+    };
+
+    // Cancel keeps the scope, db, and draft intact with exactly one confirmation.
+    await openRemoteSwitch();
+    await waitFor(() => Boolean(document.body.querySelector('.confirmLayer')));
+    expect(document.body.querySelectorAll('.confirmLayer')).toHaveLength(1);
+    expect(document.body.querySelector('.confirmLayer')?.textContent).toContain('放弃未保存的修改？');
+    expect(container.querySelector<HTMLInputElement>('input[placeholder="智能体名称"]')?.value).toBe('未保存的改名草稿');
+    expect(calls.some((c) => c.includes('/api/m/mch_remote/'))).toBe(false);
+    click(
+      [...document.body.querySelectorAll<HTMLButtonElement>('.confirmLayer button')].find(
+        (b) => b.textContent?.trim() === '取消'
+      )!
+    );
+    await waitFor(() => !document.body.querySelector('.confirmLayer'));
+    await settle(3);
+    expect(container.querySelector<HTMLInputElement>('input[placeholder="智能体名称"]')?.value).toBe('未保存的改名草稿');
+    expect(calls.some((c) => c.includes('/api/m/mch_remote/'))).toBe(false);
+
+    // Confirm switches once and never raises a second confirmation.
+    await openRemoteSwitch();
+    await waitFor(() => Boolean(document.body.querySelector('.confirmLayer')));
+    expect(document.body.querySelectorAll('.confirmLayer')).toHaveLength(1);
+    click(
+      [...document.body.querySelectorAll<HTMLButtonElement>('.confirmLayer button')].find(
+        (b) => b.textContent?.trim() === '放弃修改'
+      )!
+    );
+    await waitFor(() => calls.some((c) => c.includes('/api/m/mch_remote/roles')));
+    await settle(8);
+    expect(document.body.querySelector('.confirmLayer')).toBeNull();
+    expect(calls.some((c) => c.includes('/api/m/mch_remote/roles'))).toBe(true);
+  });
 });
 
 describe('Step 3 switcher root, detail back, dirty guard and mobile anchors', () => {
@@ -1943,10 +2487,20 @@ describe('Step 3 switcher root, detail back, dirty guard and mobile anchors', ()
     });
     await waitFor(() => Boolean(container.querySelector('button[aria-label="返回对话列表"]')));
     const backBtn = container.querySelector<HTMLButtonElement>('button[aria-label="返回对话列表"]')!;
+    const navBtn = container.querySelector<HTMLButtonElement>('button[aria-label="导航"]')!;
+    expect(navBtn).toBeTruthy();
+    // Right-side navigation button opens the overlay on mobile detail (replacing the hidden hamb).
+    click(navBtn);
+    await waitFor(() => Boolean(container.querySelector('.app.workspace.mobile')));
+    expect(container.querySelector('.side')).toBeTruthy();
+    click(container.querySelector('.scrim'));
+    await waitFor(() => !container.querySelector('.app.workspace.mobile'));
     click(backBtn);
     await waitFor(() => location.pathname === '/chats');
     await waitFor(() => Boolean(container.querySelector('.app.workspace.mobile')));
     expect(history.state.sideraNav).toMatchObject({ path: 'chats', layer: 'list' });
+    // Root list has the floating hamb, not the detail-only chatBack button.
+    expect(container.querySelector('.chatBack')).toBeNull();
     // Clicking the currently previewed chat still enters detail instead of merely closing the overlay.
     await waitFor(() => Boolean(container.querySelector('.thread button')));
     const thread = container.querySelector<HTMLButtonElement>('.thread button')!;
@@ -1954,5 +2508,32 @@ describe('Step 3 switcher root, detail back, dirty guard and mobile anchors', ()
     await waitFor(() => location.pathname === '/chats/chat-c1');
     expect(history.state.sideraNav).toMatchObject({ path: 'chats/chat-c1', layer: 'object' });
     expect(container.querySelector('.app.workspace.mobile')).toBeNull();
+    expect(container.querySelector('.chatBack')).toBeTruthy();
+  });
+
+  it('restores mobile Shelf and sidebar when returning to a narrow module list and closes the drawer on re-entry', async () => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 390 });
+    installRolesFetch();
+    localStorage.setItem('astra:side', 'false');
+    history.replaceState(null, '', '/roles/role-mgr');
+    act(() => {
+      flushSync(() => root.render(<App />));
+    });
+    await waitFor(() => Boolean(container.querySelector('.assetTrail')));
+    expect(container.querySelector('.app.workspace.mobile')).toBeNull();
+    expect(localStorage.getItem('astra:side')).toBe('false');
+    click(container.querySelector('.assetTrail .levelBack'));
+    await waitFor(() => location.pathname === '/roles');
+    await waitFor(() => Boolean(container.querySelector('.app.workspace.mobile')));
+    await waitFor(() => localStorage.getItem('astra:side') === 'true');
+    expect(history.state.sideraNav).toMatchObject({ path: 'roles', layer: 'list' });
+    await waitFor(() => Boolean(container.querySelector('.shelfItem button')));
+    const roleRow = [...container.querySelectorAll<HTMLButtonElement>('.shelfItem button')].find((b) =>
+      b.textContent?.includes('项目总管')
+    )!;
+    click(roleRow);
+    await waitFor(() => location.pathname === '/roles/role-mgr');
+    await waitFor(() => !container.querySelector('.app.workspace.mobile'));
+    expect(container.querySelector('.assetTrail')).toBeTruthy();
   });
 });

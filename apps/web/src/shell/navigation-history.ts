@@ -179,7 +179,6 @@ export class NavigationHistory {
   private busy = false;
   private attached = false;
   private attachedListener: ((event: PopStateEvent) => void) | null = null;
-  private fallbackNotice: string | null = null;
 
   constructor(options: NavigationHistoryOptions) {
     this.history = options.history ?? window.history;
@@ -368,14 +367,13 @@ export class NavigationHistory {
         this.current = frame;
         this.record(frame);
         this.writeState('replace', frame, '/chats');
-        this.fallbackNotice = '任务空间已不可用，已返回对话';
+        const notice = '任务空间已不可用，已返回对话';
         this.apply(frame, {
           restored: false,
           fromPop: false,
-          notice: this.fallbackNotice,
+          notice,
           snapshot: this.snapshotOf(frame.entryId)
         });
-        this.fallbackNotice = null;
         return frame;
       }
     }
@@ -453,12 +451,13 @@ export class NavigationHistory {
           { ...(target.snapshot ?? {}), ...(target.seed !== undefined ? { seed: target.seed } : {}) },
           this.current.entryId
         );
-        this.apply(this.current, {
-          restored: false,
-          fromPop: false,
-          snapshot: this.snapshotOf(this.current.entryId)
-        });
       }
+      // Re-selecting the same row must still let the shell close a mobile overlay.
+      this.apply(this.current, {
+        restored: false,
+        fromPop: false,
+        snapshot: this.snapshotOf(this.current.entryId)
+      });
       return;
     }
     this.guard(() => this.applyEnter(target, candidate));
@@ -639,11 +638,10 @@ export class NavigationHistory {
   private onPopState(event: PopStateEvent): void {
     const raw = readNavState(event.state ?? this.history.state);
     if (this.compensation) {
+      const replayDelta = this.compensation.replayDelta;
       this.compensation = null;
       // Compensated back to the old entry: ask before replaying the original delta.
       this.busy = true;
-      const replayDelta = this.compensationReplayDelta;
-      this.compensationReplayDelta = 0;
       void this.confirmLeave().then((ok) => {
         this.busy = false;
         if (!ok) return;
@@ -674,7 +672,6 @@ export class NavigationHistory {
           : NaN;
       if (Number.isFinite(delta) && delta !== 0) {
         this.compensation = { replayDelta: delta };
-        this.compensationReplayDelta = delta;
         this.history.go(-delta);
         return;
       }
@@ -711,7 +708,6 @@ export class NavigationHistory {
     });
   }
 
-  private compensationReplayDelta = 0;
 
   private makeFrameForLocation(path: string): NavFrame {
     const fallbackIndex = this.current?.index ?? 0;

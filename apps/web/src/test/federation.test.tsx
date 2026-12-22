@@ -3004,12 +3004,6 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
           return jsonResponse({ ok: true, data: { records: [], inputs: [], hasMore: false } });
         }
         if (path.startsWith('/roles')) return jsonResponse({ ok: true, data: roles });
-        if (path.startsWith('/runtime-configs')) {
-          return jsonResponse({
-            ok: true,
-            data: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }]
-          });
-        }
         if (path === '/runtimes') return jsonResponse({ ok: true, data: [], preferences: {} });
         if (path === '/local-apps') return jsonResponse({ ok: true, data: { apps: [] } });
         if (path === '/task-space/summaries') {
@@ -5748,12 +5742,6 @@ describe('H2 R2 REGRESSION — real <App /> TargetMachinePicker remount end-to-e
       if (url === '/api/federation/status') return jsonResponse({ ok: true, data: fedStatus });
       if (url === '/api/federation/panorama') return jsonResponse({ ok: true, data: panorama });
       if (path.startsWith('/roles')) return jsonResponse({ ok: true, data: rolesByMachine[scope] ?? [] });
-      if (path.startsWith('/runtime-configs')) {
-        return jsonResponse({
-          ok: true,
-          data: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }]
-        });
-      }
       if (path === '/runtimes') {
         return jsonResponse({
           ok: true,
@@ -6616,12 +6604,6 @@ describe('J1 R2 REGRESSION — quick filter semantics, live active pins, zero-ch
           data: opts.roles ?? [
             { roleId: 'role_dev', name: '全栈开发', archived: false, permissionMode: 'full-access', resources: [] }
           ]
-        });
-      }
-      if (path.startsWith('/runtime-configs')) {
-        return jsonResponse({
-          ok: true,
-          data: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }]
         });
       }
       if (path === '/runtimes') return jsonResponse({ ok: true, data: [], preferences: {} });
