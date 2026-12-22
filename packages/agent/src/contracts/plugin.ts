@@ -51,6 +51,7 @@ export interface BeforeMountPluginContext {
   waitForUserQuestion?(input: {
     readonly requestId: string;
     readonly questions: readonly AgentUserQuestionItem[];
+    readonly signal?: AbortSignal;
   }): Promise<UserQuestionAnswers>;
 }
 

@@ -670,8 +670,7 @@ export function createMcpRegistry(dataDir: string): McpRegistry {
       assertServerName(server.name);
       const data = load();
       const existing = data.servers[server.name] ?? null;
-      const existingRevision = existing ? existing.revision ?? 1 : undefined;
-      const currentRevision = existingRevision ?? 1;
+      const currentRevision = existing ? existing.revision ?? 1 : 0;
       if (
         options?.expectedRevision !== undefined &&
         options.expectedRevision !== currentRevision

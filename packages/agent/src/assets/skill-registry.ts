@@ -304,7 +304,7 @@ function checkRevision(
   existingRevision: number | undefined,
   options?: AssetMutationOptions
 ): number {
-  const currentRevision = existingRevision ?? 1;
+  const currentRevision = existingRevision === undefined ? 0 : existingRevision;
   if (options?.expectedRevision !== undefined && options.expectedRevision !== currentRevision) {
     throw new AgentRevisionConflictError(entity, id, options.expectedRevision, currentRevision);
   }
@@ -478,7 +478,7 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
         }
         fs.renameSync(tempDir, targetDir);
         const nextMeta: SkillMetaEntry = {
-          revision: existing ? currentRevision + 1 : next.revision,
+          revision: existing ? currentRevision + 1 : 1,
           registeredAt: next.registeredAt,
           updatedAt: next.updatedAt,
           archived,
@@ -711,6 +711,19 @@ export function createSkillRegistry(dataDir: string): SkillRegistry {
       const normalized = normalizeSkillSlug(slug);
       const record = registry.getSkill(normalized);
       if (!record) throw new AgentNotFoundError('skill', normalized);
+      let rootStat: fs.Stats;
+      try {
+        rootStat = fs.lstatSync(record.sourceDir);
+      } catch (err) {
+        throw new AgentValidationError(`Skill directory cannot be inspected: ${record.sourceDir}`, {
+          cause: err
+        });
+      }
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        throw new AgentValidationError(
+          `Skill directory must be a real non-symlink directory: ${record.sourceDir}`
+        );
+      }
       const files = new Map<string, Buffer>();
       collectDirectoryFiles(record.sourceDir, record.sourceDir, files);
       const out: Record<string, Uint8Array> = {};

@@ -235,6 +235,36 @@ describe('L2 asset archives, optimistic locking, skill package reads, and profil
     expect(index.meta?.['demo']).toBeUndefined();
     expect(() => reloaded.readSkillFiles('demo')).toThrow(AgentNotFoundError);
     expect(() => reloaded.computePackageHash('demo')).toThrow(AgentNotFoundError);
+
+    // Absent records use expectedRevision 0 as the baseline.
+    expect(() =>
+      reloaded.upsertSkill(
+        { slug: 'fresh-skill', files: { 'SKILL.md': SKILL_MD } },
+        { expectedRevision: 1 }
+      )
+    ).toThrow(AgentRevisionConflictError);
+    const freshSkill = reloaded.upsertSkill(
+      { slug: 'fresh-skill', files: { 'SKILL.md': SKILL_MD } },
+      { expectedRevision: 0 }
+    );
+    expect(freshSkill.revision).toBe(1);
+  });
+
+  it('rejects symlinked external skill roots in readSkillFiles and computePackageHash', () => {
+    const dataDir = makeTempDir('sdr-l2-cr04-skills-');
+    const skills = createSkillRegistry(dataDir);
+    const externalDir = makeTempDir('sdr-l2-cr04-ext-');
+    writeFile(path.join(externalDir, 'SKILL.md'), SKILL_MD);
+    const external = skills.registerSkillDirectory(externalDir, 'sym-skill');
+    expect(external.slug).toBe('sym-skill');
+
+    const replacementDir = makeTempDir('sdr-l2-cr04-replacement-');
+    writeFile(path.join(replacementDir, 'SKILL.md'), SKILL_MD);
+    fs.rmSync(externalDir, { recursive: true, force: true });
+    fs.symlinkSync(replacementDir, externalDir, 'dir');
+
+    expect(() => skills.readSkillFiles('sym-skill')).toThrow(AgentValidationError);
+    expect(() => skills.computePackageHash('sym-skill')).toThrow(AgentValidationError);
   });
 
   it('supports MCP server archives, revision CAS, filtered listing, and metadata persistence', () => {
@@ -298,6 +328,18 @@ describe('L2 asset archives, optimistic locking, skill package reads, and profil
       revision: 3,
       metadata: { team: 'core' }
     });
+
+    expect(() =>
+      reloaded.upsertServer(
+        { name: 'fresh-mcp', transport: 'stdio', command: 'echo' },
+        { expectedRevision: 1 }
+      )
+    ).toThrow(AgentRevisionConflictError);
+    const freshMcp = reloaded.upsertServer(
+      { name: 'fresh-mcp', transport: 'stdio', command: 'echo' },
+      { expectedRevision: 0 }
+    );
+    expect(freshMcp.revision).toBe(1);
   });
 
   it('supports profile archives, revision CAS, preset archiving, and applies preferred provider/effort/metadata to new sessions', async () => {
@@ -354,6 +396,40 @@ describe('L2 asset archives, optimistic locking, skill package reads, and profil
     );
     expect(profiles.getProfile('reviewer')).toMatchObject({ archived: true, revision: 2 });
     expect(() => profiles.setArchived('does-not-exist', true)).toThrow(AgentNotFoundError);
+
+    expect(() =>
+      profiles.upsertProfile(
+        {
+          id: 'fresh-profile',
+          name: 'Fresh',
+          description: 'Missing target profile',
+          skillSlugs: [],
+          mcpServerNames: []
+        },
+        { expectedRevision: 1 }
+      )
+    ).toThrow(AgentRevisionConflictError);
+    const freshProfile = profiles.upsertProfile(
+      {
+        id: 'fresh-profile',
+        name: 'Fresh',
+        description: 'Missing target profile',
+        skillSlugs: [],
+        mcpServerNames: []
+      },
+      { expectedRevision: 0 }
+    );
+    expect(freshProfile.revision).toBe(1);
+
+    // First custom upsert of a built-in preset baselines existing preset revision 1 -> 2.
+    const presetUpsert = profiles.upsertProfile({
+      id: 'architect',
+      name: 'Architect Override',
+      description: 'Override builtin preset',
+      skillSlugs: [],
+      mcpServerNames: []
+    });
+    expect(presetUpsert.revision).toBe(2);
 
     // Active profile (non-archived) feeds new session defaults.
     profiles.upsertProfile({
@@ -430,6 +506,7 @@ describe('L2 session metadata/settings/cwd/queue controls, rich ledger, and host
     expect(fake.getOpenedSessions()).toHaveLength(1);
     const firstOpen = fake.getLastOpenedSession('claude')!;
     expect(firstOpen.options.userQuestions).toBe('host');
+    expect(firstOpen.options.providerId).toBe('anthropic');
 
     const renamed = await session.updateMetadata({
       title: 'renamed title',
@@ -449,6 +526,9 @@ describe('L2 session metadata/settings/cwd/queue controls, rich ledger, and host
           event.kind === 'session_updated' && event.state.title === 'renamed title'
       )
     ).toBe(true);
+    const snapshot = session.state;
+    (snapshot.metadata as Record<string, unknown>).injected = true;
+    expect(session.state.metadata).toEqual({ seed: 1, extra: 2 });
 
     const replacedMeta = await session.updateMetadata(
       { metadata: { only: true } },
@@ -870,7 +950,10 @@ describe('L2 session metadata/settings/cwd/queue controls, rich ledger, and host
     const dataDir = makeTempDir('sdr-l2-seam-uq-fallback-');
     const cwd = makeTempDir('sdr-l2-seam-uq-fallback-cwd-');
     const base = createFakeRuntime({
-      turns: [{ matchText: 'hello', replyText: 'hi' }]
+      turns: [
+        { matchText: 'hello', replyText: 'hi' },
+        { matchText: 'hello', replyText: 'hi again' }
+      ]
     });
     let openAttempts = 0;
     const runtime: RuntimePort = {
@@ -895,6 +978,114 @@ describe('L2 session metadata/settings/cwd/queue controls, rich ledger, and host
     expect(openAttempts).toBe(2);
     const opened = base.getLastOpenedSession('claude')!;
     expect(opened.options.userQuestions).toBeUndefined();
+
+    // Once learned unsupported for this runtime, rebind skips userQuestions without another failed attempt.
+    await session.updateSettings({ model: 'm2' });
+    const secondResult = await session.send('hello');
+    expect(secondResult.assistantText).toBe('hi again');
+    expect(openAttempts).toBe(3);
+    expect(base.getLastOpenedSession('claude')!.options.userQuestions).toBeUndefined();
+    await session.dispose();
+    await workspace.dispose();
+  });
+
+  it('preserves concurrent updateMetadata writes made while turn finalization emits ledger events', async () => {
+    const dataDir = makeTempDir('sdr-l2-cr03-');
+    const cwd = makeTempDir('sdr-l2-cr03-cwd-');
+    const fake = createFakeRuntime({
+      turns: [{ matchText: 'hello', replyText: 'hi' }]
+    });
+    const workspace = createAgentWorkspace({ dataDir, runtime: fake, handoff: false });
+    const session = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    let updatePromise: Promise<unknown> | null = null;
+    session.events((event) => {
+      if (event.kind === 'ledger_appended' && updatePromise === null) {
+        updatePromise = session.updateMetadata({ title: 'Auto Title' });
+      }
+    });
+    const result = await session.send('hello');
+    expect(result.assistantText).toBe('hi');
+    expect(updatePromise).not.toBeNull();
+    await updatePromise;
+    expect(session.state.title).toBe('Auto Title');
+    expect(session.state.turnCount).toBe(1);
+
+    await session.dispose();
+    await workspace.dispose();
+  });
+
+  it('forwards providerId on mount and rebinds when only providerId changes, stripping the old provider prefix', async () => {
+    const dataDir = makeTempDir('sdr-l2-a07-');
+    const cwd = makeTempDir('sdr-l2-a07-cwd-');
+    const fake = createFakeRuntime({
+      turns: [
+        { matchText: 'hello', replyText: 'one' },
+        { matchText: 'hello', replyText: 'two' }
+      ]
+    });
+    const workspace = createAgentWorkspace({ dataDir, runtime: fake, handoff: false });
+    const session = await workspace.openSession({
+      cwd,
+      runtimeId: 'claude',
+      providerId: 'provider-old',
+      model: 'provider-old/m1'
+    });
+    await session.send('hello');
+    expect(fake.getLastOpenedSession('claude')!.options).toMatchObject({
+      providerId: 'provider-old',
+      model: 'provider-old/m1'
+    });
+
+    const updatedSettings = await session.updateSettings({ providerId: 'provider-new' });
+    expect(updatedSettings.providerId).toBe('provider-new');
+    expect(updatedSettings.model).toBe('provider-new/m1');
+    expect(updatedSettings.model).not.toContain('provider-old/');
+    expect(fake.getActiveSessionCount()).toBe(0);
+
+    await session.send('hello');
+    const opened = fake.getOpenedSessions();
+    expect(opened).toHaveLength(2);
+    expect(opened[1]!.options).toMatchObject({
+      providerId: 'provider-new',
+      model: 'provider-new/m1'
+    });
+
+    const clearedProvider = await session.updateSettings({ providerId: null });
+    expect(clearedProvider.providerId).toBeNull();
+    expect(clearedProvider.model).toBe('m1');
+
+    await session.dispose();
+    await workspace.dispose();
+  });
+
+  it('clears pending MCP questions when ask-user times out', async () => {
+    const dataDir = makeTempDir('sdr-l2-cr02-');
+    const cwd = makeTempDir('sdr-l2-cr02-cwd-');
+    const fake = createFakeRuntime({
+      turns: [{ matchText: 'mount', replyText: 'mounted' }]
+    });
+    const workspace = createAgentWorkspace({
+      dataDir,
+      runtime: fake,
+      handoff: false,
+      plugins: [createAskUserPlugin({ timeoutMs: 40 })]
+    });
+    const session = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    await session.send('mount');
+    const claudeOpen = fake.getLastOpenedSession('claude')!;
+    const askConfig = claudeOpen.options.mcp?.servers.find(
+      (server) => server.name === 'sidera_ask_user'
+    );
+    const server = parseHttpServerConfig(askConfig!);
+
+    const callPromise = mcpCall(server.url, server.token, 'ask_user', {
+      questions: [{ id: 'q1', question: 'Will time out?', options: ['A', 'B'] }]
+    }).catch(() => null);
+    await waitFor(() => session.listPendingQuestions().length === 1);
+    await waitFor(() => session.listPendingQuestions().length === 0, 2000);
+    await callPromise;
+    expect(session.listPendingQuestions()).toEqual([]);
+
     await session.dispose();
     await workspace.dispose();
   });

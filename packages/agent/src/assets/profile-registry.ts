@@ -231,9 +231,11 @@ export function createProfileRegistry(dataDir: string): AgentProfileRegistry {
     upsertProfile(profile: AgentProfile, options?: AssetMutationOptions): AgentProfile {
       const normalized = normalizeProfile(profile);
       const custom = loadCustom();
-      const existing = Object.hasOwn(custom, normalized.id) ? custom[normalized.id]! : null;
-      const existingRevision = existing ? existing.revision ?? 1 : undefined;
-      const currentRevision = existingRevision ?? 1;
+      const existing =
+        (Object.hasOwn(custom, normalized.id) ? custom[normalized.id]! : null) ??
+        PRESET_MAP.get(normalized.id) ??
+        null;
+      const currentRevision = existing ? existing.revision ?? 1 : 0;
       if (
         options?.expectedRevision !== undefined &&
         options.expectedRevision !== currentRevision

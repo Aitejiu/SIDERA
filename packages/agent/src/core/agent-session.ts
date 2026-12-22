@@ -199,8 +199,10 @@ class AgentSessionImpl implements AgentSession {
       readonly snapshot: PendingUserQuestion;
       readonly resolveMcp?: (answers: UserQuestionAnswers) => void;
       readonly rejectMcp?: (err: Error) => void;
+      readonly cleanup?: () => void;
     }
   >();
+  private readonly unsupportedUserQuestionsRuntimes = new Set<string>();
 
   constructor(deps: AgentSessionDeps) {
     this.id = deps.sessionId;
@@ -239,6 +241,9 @@ class AgentSessionImpl implements AgentSession {
   private snapshotState(): SessionState {
     return {
       ...this.stateValue,
+      ...(this.stateValue.metadata !== undefined
+        ? { metadata: { ...this.stateValue.metadata } }
+        : {}),
       nativeCursors: { ...this.stateValue.nativeCursors },
       queuedInputs: [...this.stateValue.queuedInputs]
     };
@@ -299,10 +304,22 @@ class AgentSessionImpl implements AgentSession {
     this.emitAgentEvent({ kind: 'session_updated', state: this.snapshotState() });
   }
 
-  private clearNativePendingQuestions(): void {
-    for (const [requestId, entry] of [...this.pendingQuestions.entries()]) {
-      if (entry.snapshot.source === 'native') {
-        this.pendingQuestions.delete(requestId);
+  private removePendingQuestion(requestId: string) {
+    const entry = this.pendingQuestions.get(requestId);
+    if (!entry) return undefined;
+    this.pendingQuestions.delete(requestId);
+    entry.cleanup?.();
+    return entry;
+  }
+
+  private clearAllPendingQuestions(reason: string): void {
+    for (const requestId of [...this.pendingQuestions.keys()]) {
+      const entry = this.removePendingQuestion(requestId);
+      if (!entry?.rejectMcp) continue;
+      try {
+        entry.rejectMcp(new AgentError('question_cancelled', reason));
+      } catch {
+        // Preserve cleanup progress even if an MCP waiter handler throws synchronously.
       }
     }
   }
@@ -415,12 +432,19 @@ class AgentSessionImpl implements AgentSession {
       },
       waitForUserQuestion: ({
         requestId,
-        questions
+        questions,
+        signal
       }: {
         readonly requestId: string;
         readonly questions: readonly AgentUserQuestionItem[];
+        readonly signal?: AbortSignal;
       }): Promise<UserQuestionAnswers> => {
         this.assertAlive();
+        if (signal?.aborted) {
+          return Promise.reject(
+            new AgentError('question_cancelled', `User question "${requestId}" was cancelled`)
+          );
+        }
         const snapshot: PendingUserQuestion = {
           requestId,
           sessionId: this.id,
@@ -429,11 +453,28 @@ class AgentSessionImpl implements AgentSession {
           createdAt: new Date().toISOString()
         };
         return new Promise<UserQuestionAnswers>((resolve, reject) => {
-          this.pendingQuestions.set(requestId, {
+          const onAbort = (): void => {
+            const current = this.pendingQuestions.get(requestId);
+            if (!current) return;
+            this.pendingQuestions.delete(requestId);
+            current.cleanup?.();
+            current.rejectMcp?.(
+              new AgentError(
+                'question_cancelled',
+                `User question "${requestId}" was cancelled`
+              )
+            );
+          };
+          const entry = {
             snapshot,
             resolveMcp: resolve,
-            rejectMcp: reject
-          });
+            rejectMcp: reject,
+            cleanup: () => {
+              if (signal) signal.removeEventListener('abort', onAbort);
+            }
+          };
+          this.pendingQuestions.set(requestId, entry);
+          if (signal) signal.addEventListener('abort', onAbort, { once: true });
           this.emitAgentEvent({
             kind: 'user_question',
             requestId,
@@ -516,16 +557,15 @@ class AgentSessionImpl implements AgentSession {
         (path.resolve(cursor.cwd) === path.resolve(cwd) || supportsCrossCwdResume);
 
       const profileRoot = path.join(this.dataDir, 'sessions', this.id, 'runtime-profiles');
-      const refusedOptions = (
-        runtimeCapabilities as
-          | { readonly refusedSessionOptions?: Readonly<Record<string, unknown>> }
-          | undefined
-      )?.refusedSessionOptions;
-      const supportsNativeUserQuestions = refusedOptions?.userQuestions === undefined;
+      const supportsNativeUserQuestions = !this.unsupportedUserQuestionsRuntimes.has(runtimeId);
+      const providerId = this.stateValue.providerId;
       const mountOptions: RuntimeOpenSessionOptions = {
         runtimeId,
         cwd,
         profileRoot,
+        ...(typeof providerId === 'string' && providerId.trim().length > 0
+          ? { providerId }
+          : {}),
         ...(this.stateValue.model ? { model: this.stateValue.model } : {}),
         ...(this.stateValue.effort ? { effort: this.stateValue.effort } : {}),
         ...(canResume && cursor ? { resume: cursor.nativeSessionId } : {}),
@@ -539,8 +579,7 @@ class AgentSessionImpl implements AgentSession {
       const isUnsupportedUserQuestionsError = (err: unknown): boolean =>
         err instanceof Error &&
         (err.name === 'RuntimeUnsupportedOptionError' ||
-          (err as { code?: unknown }).code === 'unsupported_option') &&
-        (err as { option?: unknown }).option === 'userQuestions';
+          (err as { option?: unknown }).option === 'userQuestions');
 
       const openWithUserQuestionFallback = async (
         options: RuntimeOpenSessionOptions
@@ -548,9 +587,12 @@ class AgentSessionImpl implements AgentSession {
         try {
           return await this.runtime.openSession(options);
         } catch (err) {
-          if (isUnsupportedUserQuestionsError(err) && options.userQuestions !== undefined) {
-            const { userQuestions: _userQuestions, ...withoutUserQuestions } = options;
-            return this.runtime.openSession(withoutUserQuestions);
+          if (isUnsupportedUserQuestionsError(err)) {
+            this.unsupportedUserQuestionsRuntimes.add(options.runtimeId);
+            if (options.userQuestions !== undefined) {
+              const { userQuestions: _userQuestions, ...withoutUserQuestions } = options;
+              return this.runtime.openSession(withoutUserQuestions);
+            }
           }
           throw err;
         }
@@ -752,7 +794,7 @@ class AgentSessionImpl implements AgentSession {
       this.currentTurnActive = false;
       throw err;
     } finally {
-      this.clearNativePendingQuestions();
+      this.clearAllPendingQuestions('Turn ended while a user question was pending');
     }
 
     const capturedTurn = activeTurn;
@@ -797,24 +839,6 @@ class AgentSessionImpl implements AgentSession {
         : runtimeSession.contextUsage().value;
     const outcome = capturedTurn.outcome ?? 'completed';
     const timestamp = new Date().toISOString();
-
-    const updatedState: SessionState = {
-      ...this.stateValue,
-      turnCount: turnNumber,
-      model,
-      effort: this.stateValue.effort ?? null,
-      updatedAt: timestamp,
-      nativeCursors: {
-        ...this.stateValue.nativeCursors,
-        [runtimeId]: {
-          runtimeId,
-          nativeSessionId: runtimeSession.id,
-          cwd: this.stateValue.cwd,
-          syncedThroughTurn: turnNumber,
-          lastActiveAt: timestamp
-        }
-      }
-    };
 
     const turnSeq = await this.nextLedgerSeq();
     const ledgerEntry: LedgerTurnCompletedEntry = {
@@ -864,6 +888,23 @@ class AgentSessionImpl implements AgentSession {
       this.emitAgentEvent({ kind: 'ledger_appended', entry: checkpointEntry });
     }
 
+    const updatedState: SessionState = {
+      ...this.stateValue,
+      turnCount: turnNumber,
+      model,
+      effort: this.stateValue.effort ?? null,
+      updatedAt: timestamp,
+      nativeCursors: {
+        ...this.stateValue.nativeCursors,
+        [runtimeId]: {
+          runtimeId,
+          nativeSessionId: runtimeSession.id,
+          cwd: this.stateValue.cwd,
+          syncedThroughTurn: turnNumber,
+          lastActiveAt: timestamp
+        }
+      }
+    };
     await this.persistState(updatedState);
     this.activeTurn = null;
 
@@ -970,18 +1011,23 @@ class AgentSessionImpl implements AgentSession {
       throw new AgentError('turn_active', 'A turn is already active; use enqueue() or steer()');
     }
     const parsed = this.parseInput(input, options);
-    if (this.queuePaused) {
-      this.queuePaused = false;
-      const currentRev = this.stateValue.revision ?? 1;
-      await this.persistState({
-        ...this.stateValue,
-        queuePaused: false,
-        revision: currentRev + 1,
-        updatedAt: new Date().toISOString()
-      });
-    }
     this.busy = true;
     try {
+      if (this.queuePaused) {
+        this.queuePaused = false;
+        const currentRev = this.stateValue.revision ?? 1;
+        await this.persistState({
+          ...this.stateValue,
+          queuePaused: false,
+          revision: currentRev + 1,
+          updatedAt: new Date().toISOString()
+        });
+        this.emitAgentEvent({
+          kind: 'queue_updated',
+          queuedInputs: this.queue.list(),
+          queuePaused: false
+        });
+      }
       const result = await this.runTurnLocked(parsed.text, options, parsed.attachments);
       if (result.outcome === 'completed' && !this.queuePaused) {
         await this.drainQueueLocked();
@@ -1043,6 +1089,11 @@ class AgentSessionImpl implements AgentSession {
         revision: currentRev + 1,
         updatedAt: new Date().toISOString()
       });
+      this.emitAgentEvent({
+        kind: 'queue_updated',
+        queuedInputs: this.queue.list(),
+        queuePaused: true
+      });
     }
     return outcome;
   }
@@ -1060,6 +1111,7 @@ class AgentSessionImpl implements AgentSession {
     const fromRuntimeId = this.stateValue.runtimeId;
     const timestamp = new Date().toISOString();
     if (fromRuntimeId === newRuntimeId) {
+      this.clearAllPendingQuestions('Runtime switched while a user question was pending');
       await this.persistState({
         ...this.stateValue,
         model: options?.model ?? this.stateValue.model ?? null,
@@ -1077,6 +1129,7 @@ class AgentSessionImpl implements AgentSession {
         await oldSession.dispose();
       }
     } finally {
+      this.clearAllPendingQuestions('Runtime switched while a user question was pending');
       await this.disposeActivePlugins();
       this.activeRuntimeCapabilities = undefined;
     }
@@ -1122,6 +1175,7 @@ class AgentSessionImpl implements AgentSession {
         await oldSession.dispose();
       }
     } finally {
+      this.clearAllPendingQuestions('Profile changed while a user question was pending');
       await this.disposeActivePlugins();
       this.activeRuntimeCapabilities = undefined;
     }
@@ -1142,6 +1196,7 @@ class AgentSessionImpl implements AgentSession {
         await oldSession.dispose();
       }
     } finally {
+      this.clearAllPendingQuestions('Runtime session was reconfigured');
       await this.disposeActivePlugins();
       this.activeRuntimeCapabilities = undefined;
     }
@@ -1187,9 +1242,25 @@ class AgentSessionImpl implements AgentSession {
     }
     const currentRev = this.checkSessionRevision(options?.expectedRevision);
     const previousModel = this.stateValue.model ?? null;
-    const nextModel = patch.model !== undefined ? patch.model : previousModel;
+    let nextModel = patch.model !== undefined ? patch.model : previousModel;
     const previousProvider = this.stateValue.providerId ?? null;
     const nextProvider = patch.providerId !== undefined ? patch.providerId : previousProvider;
+    if (
+      patch.providerId !== undefined &&
+      patch.model === undefined &&
+      typeof this.stateValue.providerId === 'string' &&
+      this.stateValue.providerId.trim().length > 0 &&
+      typeof this.stateValue.model === 'string' &&
+      this.stateValue.model.startsWith(`${this.stateValue.providerId}/`)
+    ) {
+      const bareModel = this.stateValue.model.slice(`${this.stateValue.providerId}/`.length);
+      const nextProviderTrimmed =
+        typeof patch.providerId === 'string' ? patch.providerId.trim() : '';
+      nextModel =
+        nextProviderTrimmed.length > 0
+          ? `${nextProviderTrimmed}/${bareModel}`
+          : bareModel;
+    }
     const previousEffort = this.stateValue.effort ?? null;
     const nextEffort = patch.effort !== undefined ? patch.effort : previousEffort;
     const previousPermissionMode = this.stateValue.permissionMode ?? null;
@@ -1200,20 +1271,25 @@ class AgentSessionImpl implements AgentSession {
       previousProvider !== nextProvider ||
       previousEffort !== nextEffort ||
       previousPermissionMode !== nextPermissionMode;
-    if (runtimeChanged && this.runtimeSession) {
-      await this.disposeRuntimeSessionForReconfigure();
+    this.busy = true;
+    try {
+      if (runtimeChanged && this.runtimeSession) {
+        await this.disposeRuntimeSessionForReconfigure();
+      }
+      await this.persistState({
+        ...this.stateValue,
+        model: nextModel,
+        providerId: nextProvider,
+        effort: nextEffort,
+        permissionMode: nextPermissionMode,
+        revision: currentRev + 1,
+        updatedAt: new Date().toISOString()
+      });
+      this.emitSessionUpdated();
+      return this.snapshotState();
+    } finally {
+      this.busy = false;
     }
-    await this.persistState({
-      ...this.stateValue,
-      model: nextModel,
-      providerId: nextProvider,
-      effort: nextEffort,
-      permissionMode: nextPermissionMode,
-      revision: currentRev + 1,
-      updatedAt: new Date().toISOString()
-    });
-    this.emitSessionUpdated();
-    return this.snapshotState();
   }
 
   async setCwd(
@@ -1229,17 +1305,22 @@ class AgentSessionImpl implements AgentSession {
     }
     const resolvedCwd = path.resolve(newCwd);
     const currentRev = this.checkSessionRevision(options?.expectedRevision);
-    if (this.runtimeSession && path.resolve(this.stateValue.cwd) !== resolvedCwd) {
-      await this.disposeRuntimeSessionForReconfigure();
+    this.busy = true;
+    try {
+      if (this.runtimeSession && path.resolve(this.stateValue.cwd) !== resolvedCwd) {
+        await this.disposeRuntimeSessionForReconfigure();
+      }
+      await this.persistState({
+        ...this.stateValue,
+        cwd: resolvedCwd,
+        revision: currentRev + 1,
+        updatedAt: new Date().toISOString()
+      });
+      this.emitSessionUpdated();
+      return this.snapshotState();
+    } finally {
+      this.busy = false;
     }
-    await this.persistState({
-      ...this.stateValue,
-      cwd: resolvedCwd,
-      revision: currentRev + 1,
-      updatedAt: new Date().toISOString()
-    });
-    this.emitSessionUpdated();
-    return this.snapshotState();
   }
 
   async setQueuePaused(paused: boolean): Promise<SessionState> {
@@ -1305,7 +1386,7 @@ class AgentSessionImpl implements AgentSession {
     const entry = this.pendingQuestions.get(requestId);
     if (!entry) return false;
     if (entry.snapshot.source === 'mcp') {
-      this.pendingQuestions.delete(requestId);
+      this.removePendingQuestion(requestId);
       entry.resolveMcp?.({ ...answers });
       this.emitAgentEvent({ kind: 'user_question_resolved', requestId });
       return true;
@@ -1313,7 +1394,7 @@ class AgentSessionImpl implements AgentSession {
     const answerFn = this.runtimeSession?.answerQuestion;
     if (typeof answerFn !== 'function') return false;
     await answerFn.call(this.runtimeSession, requestId, answers);
-    this.pendingQuestions.delete(requestId);
+    this.removePendingQuestion(requestId);
     this.emitAgentEvent({ kind: 'user_question_resolved', requestId });
     return true;
   }
@@ -1570,18 +1651,7 @@ class AgentSessionImpl implements AgentSession {
     if (this.disposePromise !== null) return this.disposePromise;
     this.disposed = true;
     this.disposePromise = (async () => {
-      for (const [requestId, entry] of [...this.pendingQuestions.entries()]) {
-        this.pendingQuestions.delete(requestId);
-        if (entry.snapshot.source === 'mcp' && entry.rejectMcp) {
-          try {
-            entry.rejectMcp(
-              new AgentError('session_disposed', `Session "${this.id}" has been disposed`)
-            );
-          } catch {
-            // Preserve dispose progress even if an MCP waiter handler throws synchronously.
-          }
-        }
-      }
+      this.clearAllPendingQuestions(`Session "${this.id}" has been disposed`);
       if (this.queueTimer !== null) {
         clearTimeout(this.queueTimer);
         this.queueTimer = null;

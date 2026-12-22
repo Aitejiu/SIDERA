@@ -141,23 +141,33 @@ export function createAskUserPlugin(options: AskUserPluginOptions = {}): AgentPl
             sessionId,
             questions
           };
-          let responsePromise: Promise<AskUserResponse>;
           if (options.handler) {
             const handler = options.handler;
-            responsePromise = Promise.resolve().then(() => handler(request));
-          } else if (typeof ctx.waitForUserQuestion === 'function') {
-            responsePromise = ctx
-              .waitForUserQuestion({ requestId, questions })
-              .then((answers) => ({ answers }));
-          } else {
+            const response = await withTimeout(
+              Promise.resolve().then(() => handler(request)),
+              timeoutMs,
+              'ask_user handler'
+            );
+            return { text: formatAnswers(request, response) };
+          }
+          if (typeof ctx.waitForUserQuestion !== 'function') {
             return { text: 'Host does not support interactive user questions', isError: true };
           }
-          const response = await withTimeout(
-            responsePromise,
-            timeoutMs,
-            'ask_user handler'
-          );
-          return { text: formatAnswers(request, response) };
+          const controller = new AbortController();
+          try {
+            const answers = await withTimeout(
+              ctx.waitForUserQuestion({
+                requestId,
+                questions,
+                signal: controller.signal
+              }),
+              timeoutMs,
+              'ask_user handler'
+            );
+            return { text: formatAnswers(request, { answers }) };
+          } finally {
+            controller.abort();
+          }
         }
       });
       servers.set(sessionId, server);
