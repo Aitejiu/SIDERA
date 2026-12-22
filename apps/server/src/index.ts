@@ -70,6 +70,7 @@ export async function createSideraServer(
               : bindHost;
       const localUrl = `http://${localHost}:${actualPort}`;
       composition.runtimeHostEnv.SIDERA_API_URL = localUrl;
+      composition.runtimeHostEnv.SIDERA_LISTEN_HOST = bindHost;
       composition.runtimeHostEnv.SIDERA_DATA_DIR = composition.dataDir;
       writeDaemonInfo(composition.dataDir, {
         baseUrl: localUrl,

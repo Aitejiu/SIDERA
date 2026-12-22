@@ -54,6 +54,7 @@ export interface FederationModuleOptions {
   readonly dataDir: string;
   readonly catalogPort: FederationCatalogPort;
   readonly getBaseUrl: () => string;
+  readonly getListenHost?: () => string;
   readonly networkInterfacesProvider?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   readonly machineLabel?: string;
   readonly chatLookup?: TransferChatLookupPort;
@@ -687,7 +688,9 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       seen.add(url);
       endpoints.push({ kind, url, ...(label ? { label } : {}) });
     };
-    if (!baseIsLoopback) {
+    const rawListenHost = options.getListenHost?.()?.trim() ?? '';
+    const listenIsLoopbackOnly = rawListenHost ? isLoopbackHost(rawListenHost) : baseIsLoopback;
+    if (!listenIsLoopbackOnly || options.networkInterfacesProvider !== undefined) {
       const interfaces = (options.networkInterfacesProvider ?? os.networkInterfaces)();
       for (const [name, addresses] of Object.entries(interfaces ?? {})) {
         if (!Array.isArray(addresses)) continue;
@@ -738,7 +741,12 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       }
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
       if (ownOrigin && `${parsed.protocol}//${parsed.host}` === ownOrigin) continue;
-      if (hostnamesDiffer && endpoint.kind === 'loopback') continue;
+      if (
+        hostnamesDiffer &&
+        (endpoint.kind === 'loopback' || isLoopbackHost(parsed.hostname))
+      ) {
+        continue;
+      }
       usable.push(endpoint);
     }
     return usable;

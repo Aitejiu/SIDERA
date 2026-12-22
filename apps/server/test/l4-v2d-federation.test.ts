@@ -918,6 +918,7 @@ describe('L4-V2-D federation', () => {
     await serverA.composition.modules.federation.registerPeer({
       machineId: idB,
       label: '公网 VPS',
+      hostname: serverA.composition.modules.federation.getSelfIdentity().hostname,
       endpoints: [{ kind: 'public', url: urlB }],
       peerToken: token,
       initiateTunnel: true
@@ -1448,6 +1449,7 @@ describe('L4-V2-D federation', () => {
     await serverB.composition.modules.federation.registerPeer({
       machineId: idA,
       label: 'R2 A',
+      hostname: serverB.composition.modules.federation.getSelfIdentity().hostname,
       endpoints: [{ kind: 'lan', url: urlA }],
       peerToken: tunnelToken,
       initiateTunnel: true

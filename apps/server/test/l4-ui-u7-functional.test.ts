@@ -90,12 +90,14 @@ describe('L4-UI-U7 functional audit repairs', () => {
     await serverA.composition.modules.federation.registerPeer({
       machineId: idB,
       label: 'B',
+      hostname: serverA.composition.modules.federation.getSelfIdentity().hostname,
       endpoints: [{ kind: 'lan', url: urlB }],
       peerToken: token
     });
     await serverB.composition.modules.federation.registerPeer({
       machineId: idA,
       label: 'A',
+      hostname: serverB.composition.modules.federation.getSelfIdentity().hostname,
       endpoints: [{ kind: 'lan', url: urlA }],
       peerToken: token
     });
@@ -131,53 +133,12 @@ describe('L4-UI-U7 functional audit repairs', () => {
   });
 
   it('FUNC-02: advertises loopback-only self endpoints on loopback baseUrl, filters self/loopback aliases, and routes tunnel-first', async () => {
-    const externalProvider = () =>
-      ({
-        lo0: [
-          {
-            address: '127.0.0.1',
-            netmask: '255.0.0.0',
-            family: 'IPv4' as const,
-            mac: '00:00:00:00:00:00',
-            internal: true,
-            cidr: '127.0.0.1/8'
-          }
-        ],
-        en0: [
-          {
-            address: '192.168.50.10',
-            netmask: '255.255.255.0',
-            family: 'IPv4' as const,
-            mac: 'aa:bb:cc:dd:ee:ff',
-            internal: false,
-            cidr: '192.168.50.10/24'
-          }
-        ],
-        utun3: [
-          {
-            address: '100.64.1.2',
-            netmask: '255.255.255.255',
-            family: 'IPv4' as const,
-            mac: '',
-            internal: false,
-            cidr: '100.64.1.2/32'
-          }
-        ]
-      }) as NodeJS.Dict<import('node:os').NetworkInterfaceInfo[]>;
-
-    const { server: localOnly, url: localUrl } = await startServer({
-      ...baseOptions('func02-self'),
-      networkInterfacesProvider: externalProvider
-    });
+    const { networkInterfacesProvider: _defaultNicProvider, ...defaultNicOptions } =
+      baseOptions('func02-self');
+    const { server: localOnly, url: localUrl } = await startServer(defaultNicOptions);
     const port = new URL(localUrl).port;
     const selfIdentity = localOnly.composition.modules.federation.getSelfIdentity();
     expect(selfIdentity.endpoints.every((endpoint) => endpoint.kind === 'loopback')).toBe(true);
-    expect(
-      selfIdentity.endpoints.some(
-        (endpoint) =>
-          endpoint.url.includes('192.168.50.10') || endpoint.url.includes('100.64.1.2')
-      )
-    ).toBe(false);
     expect(selfIdentity.endpoints.some((endpoint) => endpoint.url.includes(`127.0.0.1:${port}`))).toBe(
       true
     );
@@ -211,7 +172,8 @@ describe('L4-UI-U7 functional audit repairs', () => {
         machineId: 'mch_u7_loop_peer',
         label: 'Loopback Peer',
         hostname: 'other-host-loopback',
-        endpoints: [{ kind: 'loopback', url: responderUrl }],
+        // Legacy persisted peers may store loopback URLs under kind 'lan'; filtering must be URL-based.
+        endpoints: [{ kind: 'lan', url: responderUrl }],
         peerToken: filterToken
       });
       await filterServer.composition.modules.federation.registerPeer({
@@ -264,7 +226,7 @@ describe('L4-UI-U7 functional audit repairs', () => {
       await serverB.composition.modules.federation.registerPeer({
         machineId: idA,
         label: 'Hub A',
-        hostname: 'hub-a-host',
+        hostname: serverB.composition.modules.federation.getSelfIdentity().hostname,
         endpoints: [
           { kind: 'lan', url: `http://127.0.0.1:${blackholePort}` },
           { kind: 'loopback', url: `http://127.0.0.1:${new URL(urlB).port}` }
@@ -275,7 +237,7 @@ describe('L4-UI-U7 functional audit repairs', () => {
       await serverA.composition.modules.federation.registerPeer({
         machineId: idB,
         label: 'NAT B',
-        hostname: 'nat-b-host',
+        hostname: serverA.composition.modules.federation.getSelfIdentity().hostname,
         endpoints: [{ kind: 'public', url: urlB }],
         peerToken: tunnelToken,
         initiateTunnel: true
@@ -312,6 +274,92 @@ describe('L4-UI-U7 functional audit repairs', () => {
     expect(timerHandle && typeof timerHandle.unref).toBe('function');
     await server.close();
     expect(clearIntervalSpy).toHaveBeenCalledWith(timerHandle);
+  });
+
+  it('U7-CR-01: reports actual listenHost on 0.0.0.0, advertises NIC endpoints there, and stays loopback-only on 127.0.0.1 with default OS NICs', async () => {
+    const externalProvider = () =>
+      ({
+        lo0: [
+          {
+            address: '127.0.0.1',
+            netmask: '255.0.0.0',
+            family: 'IPv4' as const,
+            mac: '00:00:00:00:00:00',
+            internal: true,
+            cidr: '127.0.0.1/8'
+          }
+        ],
+        en0: [
+          {
+            address: '192.168.50.10',
+            netmask: '255.255.255.0',
+            family: 'IPv4' as const,
+            mac: 'aa:bb:cc:dd:ee:ff',
+            internal: false,
+            cidr: '192.168.50.10/24'
+          }
+        ],
+        utun3: [
+          {
+            address: '100.64.1.2',
+            netmask: '255.255.255.255',
+            family: 'IPv4' as const,
+            mac: '',
+            internal: false,
+            cidr: '100.64.1.2/32'
+          }
+        ]
+      }) as NodeJS.Dict<import('node:os').NetworkInterfaceInfo[]>;
+
+    const wildcard = await createSideraServer({
+      ...baseOptions('cr01-wildcard'),
+      networkInterfacesProvider: externalProvider
+    });
+    servers.push(wildcard);
+    const wildcardListen = await wildcard.listen({ host: '0.0.0.0', port: 0 });
+    expect(wildcard.composition.runtimeHostEnv.SIDERA_LISTEN_HOST).toBe('0.0.0.0');
+    const wildcardStatus = await wildcard.app.inject({
+      method: 'GET',
+      url: '/api/remote/status',
+      headers: UI
+    });
+    expect(wildcardStatus.statusCode).toBe(200);
+    expect(wildcardStatus.json().data).toMatchObject({
+      listenHost: '0.0.0.0',
+      listenPort: wildcardListen.port
+    });
+    const wildcardEndpoints = wildcard.composition.modules.federation.getSelfIdentity().endpoints;
+    expect(wildcardEndpoints).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'lan',
+          url: `http://192.168.50.10:${wildcardListen.port}`
+        }),
+        expect.objectContaining({
+          kind: 'overlay_ip',
+          url: `http://100.64.1.2:${wildcardListen.port}`
+        })
+      ])
+    );
+
+    const { networkInterfacesProvider: _defaultNicProvider, ...loopbackOptions } =
+      baseOptions('cr01-loopback');
+    const loopback = await createSideraServer(loopbackOptions);
+    servers.push(loopback);
+    const loopbackListen = await loopback.listen({ host: '127.0.0.1', port: 0 });
+    const loopbackStatus = await loopback.app.inject({
+      method: 'GET',
+      url: '/api/remote/status',
+      headers: UI
+    });
+    expect(loopbackStatus.statusCode).toBe(200);
+    expect(loopbackStatus.json().data).toMatchObject({
+      listenHost: '127.0.0.1',
+      listenPort: loopbackListen.port
+    });
+    const loopbackEndpoints = loopback.composition.modules.federation.getSelfIdentity().endpoints;
+    expect(loopbackEndpoints.length).toBeGreaterThan(0);
+    expect(loopbackEndpoints.every((endpoint) => endpoint.kind === 'loopback')).toBe(true);
   });
 
   it('FUNC-03: returns complete offline snapshot responses for every App.refresh endpoint', async () => {

@@ -482,6 +482,8 @@ export async function createSideraComposition(
       }
     },
     getListenHost: () => {
+      const listenHost = runtimeHostEnv.SIDERA_LISTEN_HOST?.trim();
+      if (listenHost) return listenHost;
       try {
         return new URL(runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520').hostname;
       } catch {
@@ -861,6 +863,7 @@ export async function createSideraComposition(
     dataDir,
     catalogPort: federationCatalogPort,
     getBaseUrl: () => runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
+    getListenHost: () => runtimeHostEnv.SIDERA_LISTEN_HOST ?? '',
     ...(options.networkInterfacesProvider !== undefined
       ? { networkInterfacesProvider: options.networkInterfacesProvider }
       : {}),
