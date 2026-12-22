@@ -740,9 +740,11 @@ describe('L4-V2-A sidera CLI, authority guards, ephemeral roles, full_local_auto
       archived: false
     });
     expect(
-      JSON.parse(fs.readFileSync(path.join(dataDir, 'l4', 'role-tags.json'), 'utf8')).roles[
-        'docs-temp'
-      ].ephemeral.demandId
+      (
+        JSON.parse(fs.readFileSync(path.join(dataDir, 'agent', 'profiles.json'), 'utf8')) as {
+          profiles: Record<string, { metadata?: { ephemeral?: { demandId?: string } } }>;
+        }
+      ).profiles['docs-temp']?.metadata?.ephemeral?.demandId
     ).toBe(ephemeralDemandId);
     const snapshotWithEphemeral = await app.inject({
       method: 'GET',

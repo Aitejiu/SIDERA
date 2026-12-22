@@ -3,20 +3,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import type {
-  AgentProfile,
-  AgentProfileRegistry,
-  SkillEntryRecord,
-  SkillRegistry
+import {
+  AgentRevisionConflictError,
+  type AgentProfile,
+  type AgentProfileRegistry,
+  type SkillEntryRecord,
+  type SkillRegistry
 } from '@sidera/agent';
 import {
   asRecord,
   badRequest,
+  conflict,
   forbidden,
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
-import type { ResourceArchiveStore } from '../../shared/resource-archive-store.js';
 import { isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import {
   createSkillSourceStore,
@@ -40,7 +41,6 @@ export interface SkillsModuleOptions {
   readonly remoteSkillFetcher?: RemoteSkillFetcherPort;
   readonly sourceStore?: SkillSourceStore;
   readonly jobStore?: SkillUpdateJobStore;
-  readonly resourceMetaStore?: ResourceArchiveStore;
   readonly uiEvents?: UiEventBus;
 }
 
@@ -740,16 +740,43 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
     return { hash: hash.digest('hex'), fileCount: entries.length };
   };
 
-  const syncResourceMeta = (skill: SkillEntryRecord, sources?: readonly string[]): void => {
-    if (!options.resourceMetaStore) return;
-    const resourceId = `skill:${skill.slug}`;
-    const existing = options.resourceMetaStore.get(resourceId);
-    options.resourceMetaStore.set(resourceId, {
-      archived: existing?.archived ?? false,
-      revision: existing?.revision ?? 1,
-      description: skill.description,
-      sources: sources ?? existing?.sources ?? []
+  const syncSkillMetadata = (
+    skill: SkillEntryRecord,
+    sources?: readonly string[]
+  ): SkillEntryRecord => {
+    const existingMeta = skill.metadata ?? {};
+    const existingSources = Array.isArray(existingMeta.sources)
+      ? existingMeta.sources.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+    const nextSources = sources !== undefined ? [...sources] : existingSources;
+    const existingDescription =
+      typeof existingMeta.description === 'string' ? existingMeta.description : '';
+    const nextDescription = existingDescription || skill.description;
+    if (
+      existingMeta.description === nextDescription &&
+      existingSources.length === nextSources.length &&
+      existingSources.every((entry, index) => entry === nextSources[index])
+    ) {
+      return skill;
+    }
+    return skills.updateSkillMetadata(skill.slug, {
+      metadata: { ...existingMeta, description: nextDescription, sources: nextSources }
     });
+  };
+
+  const mapRevisionConflict = (error: unknown): never => {
+    if (error instanceof AgentRevisionConflictError) {
+      throw conflict(error.message, 'revision_conflict');
+    }
+    throw error;
+  };
+
+  const parseExpectedRevision = (value: unknown): number | undefined => {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+      throw badRequest('expectedRevision must be a positive integer');
+    }
+    return value;
   };
 
   const strategyLabelFor = (channel: SkillSourceChannel): string => {
@@ -1571,7 +1598,7 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           const sourceDir = path.resolve(rawKey.trim());
           const skill = skills.importHostSkill(sourceDir);
           recordSkillWrite(skill, { kind: 'host_import', sourceDir });
-          syncResourceMeta(skill, [skillSourceLabel(sourceDir)]);
+          syncSkillMetadata(skill, [skillSourceLabel(sourceDir)]);
           imported.push({ ...skill, resourceId: `skill:${skill.slug}` });
         }
         if (imported.length > 0) publishResources();
@@ -1624,7 +1651,7 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
         for (const sourceDir of sourceDirs) {
           const skill = skills.importHostSkill(sourceDir);
           recordSkillWrite(skill, { kind: 'host_import', sourceDir });
-          syncResourceMeta(skill, [skillSourceLabel(sourceDir)]);
+          syncSkillMetadata(skill, [skillSourceLabel(sourceDir)]);
           imported.push({ ...skill, resourceId: `skill:${skill.slug}` });
         }
         if (imported.length > 0) publishResources();
@@ -1656,14 +1683,27 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           'SKILL.md': content,
           ...(extraFiles ?? {})
         };
+        const skillSlugInput =
+          typeof body.slug === 'string' && body.slug.trim().length > 0
+            ? body.slug.trim()
+            : undefined;
+        const existingForCreate = skillSlugInput ? skills.getSkill(skillSlugInput) : null;
+        const parsedDescription =
+          extractNameDescriptionFromMarkdown(content).description ??
+          (typeof body.description === 'string' ? body.description.trim() : '');
+        const existingMeta = existingForCreate?.metadata ?? {};
         const skill = skills.upsertSkill({
-          ...(typeof body.slug === 'string' && body.slug.trim().length > 0
-            ? { slug: body.slug.trim() }
-            : {}),
-          files
+          ...(skillSlugInput ? { slug: skillSlugInput } : {}),
+          files,
+          metadata: {
+            ...existingMeta,
+            ...(parsedDescription ? { description: parsedDescription } : {}),
+            sources: Array.isArray(existingMeta.sources)
+              ? existingMeta.sources.filter((entry): entry is string => typeof entry === 'string')
+              : []
+          }
         });
         recordSkillWrite(skill, { kind: 'created' });
-        syncResourceMeta(skill);
         publishResources();
         const assignedProfiles = assignSlugsToProfiles(assignIds, [skill.slug]);
         return {
@@ -1690,9 +1730,22 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           'SKILL.md': content,
           ...(extraFiles ?? {})
         };
-        const skill = skills.upsertSkill({ slug, files });
+        const existingMeta = existing?.metadata ?? {};
+        const parsedDescription =
+          extractNameDescriptionFromMarkdown(content).description ??
+          (typeof body.description === 'string' ? body.description.trim() : '');
+        const skill = skills.upsertSkill({
+          slug,
+          files,
+          metadata: {
+            ...existingMeta,
+            ...(parsedDescription ? { description: parsedDescription } : {}),
+            sources: Array.isArray(existingMeta.sources)
+              ? existingMeta.sources.filter((entry): entry is string => typeof entry === 'string')
+              : []
+          }
+        });
         recordSkillWrite(skill, { kind: 'edited' });
-        syncResourceMeta(skill);
         publishResources();
         const assignedProfiles = assignSlugsToProfiles(assignIds, [skill.slug]);
         return {
@@ -1700,6 +1753,33 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           ...(assignIds.length > 0 ? { assignedProfileIds: assignIds, assignedProfiles } : {})
         };
       });
+
+      for (const action of ['archive', 'unarchive'] as const) {
+        app.post(`/api/skills/:slug/${action}`, async (request) => {
+          const params = (request.params ?? {}) as { slug?: string };
+          const slug = typeof params.slug === 'string' ? stripSkillResourceId(params.slug) : '';
+          if (slug.length === 0) throw badRequest('slug is required');
+          const existing = skills.getSkill(slug);
+          if (!existing) throw notFound(`Skill not found: ${slug}`, 'skill_not_found');
+          const body = optionalRecord(request.body);
+          const expectedRevision = parseExpectedRevision(body.expectedRevision);
+          const updated = (() => {
+            try {
+              return skills.setArchived(
+                slug,
+                action === 'archive',
+                expectedRevision !== undefined ? { expectedRevision } : undefined
+              );
+            } catch (error) {
+              return mapRevisionConflict(error);
+            }
+          })();
+          publishResources();
+          return isUiClientRequest(request)
+            ? wrapUiData({ ...updated, resourceId: `skill:${updated.slug}` })
+            : { ...updated, resourceId: `skill:${updated.slug}` };
+        });
+      }
 
       app.delete('/api/skills/:slug', async (request) => {
         const params = (request.params ?? {}) as { slug?: string };
@@ -1759,7 +1839,7 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           const resolvedSourceDir = path.resolve(sourceDir);
           const skill = skills.importHostSkill(resolvedSourceDir);
           recordSkillWrite(skill, { kind: 'host_import', sourceDir: resolvedSourceDir });
-          syncResourceMeta(skill, [skillSourceLabel(resolvedSourceDir)]);
+          syncSkillMetadata(skill, [skillSourceLabel(resolvedSourceDir)]);
           return skill;
         });
         if (imported.length > 0) publishResources();

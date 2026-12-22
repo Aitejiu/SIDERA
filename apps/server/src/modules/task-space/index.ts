@@ -21,12 +21,10 @@ import {
 import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
 import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
 import type { ChatCoordinationPort } from '../../shared/chat-bridge.js';
-import {
-  createChatMetadataStore,
-  type AutonomyMode as ChatAutonomyMode,
-  type ChatMetadata,
-  type ChatMetadataStore
-} from '../../shared/chat-metadata-store.js';
+import type {
+  ChatMetadata,
+  ChatMetadataStore
+} from '../../shared/session-meta-ports.js';
 import {
   createChatRuntimeStatusRegistry,
   type ChatRuntimeStatusRegistry
@@ -40,10 +38,9 @@ import {
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
-import {
-  createRoleMetadataStore,
-  type RoleMetadataStore
-} from '../../shared/role-metadata-store.js';
+import type { RoleMetadataStore } from '../../shared/profile-meta-ports.js';
+import { createInMemoryRoleMetadataStore } from '../../shared/l2-profile-facade.js';
+import { createInMemoryChatMetadataStore } from '../../shared/l2-session-facade.js';
 import type {
   DemandBriefShareAttachment,
   DemandBriefShareResult,
@@ -124,7 +121,7 @@ export interface TaskSpaceModuleOptions {
   readonly wakeupQuietWindowMs?: number;
   readonly presenceTtlMs?: number;
   readonly sharePort?: ShareCliPort;
-  readonly runtimeConfigStore?: import('../../shared/runtime-config-store.js').RuntimeConfigStore;
+  readonly runtimeConfigStore?: import('../../shared/profile-meta-ports.js').RuntimeConfigStore;
   readonly uiEvents?: import('../../shared/ui-events.js').UiEventBus;
 }
 
@@ -917,10 +914,10 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
   const chatMetadataStore =
     options.chatMetadataStore ??
     options.chatPort?.metadataStore ??
-    createChatMetadataStore(dataDir);
+    createInMemoryChatMetadataStore();
   const chatPort = options.chatPort;
   const runtimeStatus = options.runtimeStatus ?? createChatRuntimeStatusRegistry();
-  const roleMetadataStore = options.roleMetadataStore ?? createRoleMetadataStore(dataDir);
+  const roleMetadataStore = options.roleMetadataStore ?? createInMemoryRoleMetadataStore();
   const wakeupQuietWindowMs = options.wakeupQuietWindowMs ?? 2000;
   const presenceTtlMs = options.presenceTtlMs;
 

@@ -192,13 +192,18 @@ describe('L4-A chats module', () => {
       'first message please',
       'queued keep this'
     ]);
-    const chatIndexPath = path.join(
+    const sessionStatePath = path.join(
       server.composition.dataDir,
-      'l4',
-      'chat-index.json'
+      'agent',
+      'sessions',
+      sessionId,
+      'state.json'
     );
-    expect(fs.existsSync(chatIndexPath)).toBe(true);
-    expect(fs.statSync(chatIndexPath).mode & 0o777).toBe(0o600);
+    expect(fs.existsSync(sessionStatePath)).toBe(true);
+    expect(fs.statSync(sessionStatePath).mode & 0o777).toBe(0o600);
+    expect(
+      fs.existsSync(path.join(server.composition.dataDir, 'l4', 'chat-index.json'))
+    ).toBe(false);
 
     // A late SSE subscriber replays buffered session/chat events deterministically.
     const replayClient = await openSseClient(

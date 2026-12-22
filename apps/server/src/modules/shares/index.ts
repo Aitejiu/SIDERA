@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
-import type { ChatMetadataStore } from '../../shared/chat-metadata-store.js';
+import type { ChatMetadataStore } from '../../shared/session-meta-ports.js';
 import type {
   ChatCoordinationPort,
   ChatTranscriptSnapshot,

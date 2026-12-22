@@ -1,4 +1,4 @@
-import type { ChatMetadata, ChatMetadataStore } from './chat-metadata-store.js';
+import type { ChatMetadata, ChatMetadataStore } from './session-meta-ports.js';
 
 export interface ChatTranscriptTurn {
   readonly turnNumber: number;

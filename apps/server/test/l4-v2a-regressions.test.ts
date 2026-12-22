@@ -296,8 +296,9 @@ describe('L4-V2-A chats, workspace-drawer, shares upgrades', () => {
     expect(deleted.json()).toMatchObject({ deleted: true, sessionId: chatId });
     const forkAfterDelete = await app.inject({ method: 'GET', url: `/api/chats/${forkId}` });
     expect(forkAfterDelete.json().chat.parentChatId).toBeNull();
-    const metadataPath = path.join(dataDir, 'l4', 'chat-index.json');
-    expect(fs.statSync(metadataPath).mode & 0o777).toBe(0o600);
+    const forkStatePath = path.join(dataDir, 'agent', 'sessions', forkId, 'state.json');
+    expect(fs.statSync(forkStatePath).mode & 0o777).toBe(0o600);
+    expect(fs.existsSync(path.join(dataDir, 'l4', 'chat-index.json'))).toBe(false);
   });
 
   it('serves directory browsing, injected picker, local app launching, and file-index', async () => {

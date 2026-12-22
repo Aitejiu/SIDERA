@@ -1,16 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import type {
-  AgentProfile,
-  AgentProfileRegistry,
-  McpRegistry,
-  McpServerRecord,
-  SecretStorePort
+import {
+  AgentRevisionConflictError,
+  type AgentProfile,
+  type AgentProfileRegistry,
+  type McpRegistry,
+  type McpServerRecord,
+  type SecretStorePort
 } from '@sidera/agent';
 import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
 import { asRecord, badRequest, conflict, forbidden, notFound, optionalRecord } from '../../shared/http-errors.js';
-import type { ResourceArchiveStore } from '../../shared/resource-archive-store.js';
 import { wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import {
   createMemoryStore,
@@ -28,7 +28,6 @@ export interface ConnectionsModuleOptions {
   readonly dataDir?: string;
   readonly memoryStore?: MemoryStore;
   readonly hostHomeDir?: string;
-  readonly resourceMetaStore?: ResourceArchiveStore;
   readonly uiEvents?: UiEventBus;
 }
 
@@ -337,6 +336,21 @@ function parseIncludeRevokedFlag(rawQuery: unknown): boolean {
   const query = rawQuery as Record<string, unknown>;
   const value = query.includeRevoked;
   return value === true || value === 'true' || value === '1' || value === 1;
+}
+
+function parseExpectedRevision(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw badRequest('expectedRevision must be a positive integer');
+  }
+  return value;
+}
+
+function mapRevisionConflict(error: unknown): never {
+  if (error instanceof AgentRevisionConflictError) {
+    throw conflict(error.message, 'revision_conflict');
+  }
+  throw error;
 }
 
 function mcpSourceLabel(sourcePath: string): string {
@@ -652,37 +666,33 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
                   ])
                 )
               : undefined;
+          const summary =
+            item.transport === 'http'
+              ? (item.url ?? '')
+              : [item.command, ...(item.args ?? [])].filter(Boolean).join(' ');
+          const metadata = {
+            description: summary,
+            sources: [mcpSourceLabel(item.sourcePath)]
+          };
           const record: McpServerRecord =
             item.transport === 'http'
               ? {
                   name: item.name,
                   transport: 'http',
                   url: item.url ?? '',
+                  metadata,
                   ...(headers ? { headers } : {})
                 }
               : {
                   name: item.name,
                   transport: 'stdio',
                   command: item.command ?? 'npx',
+                  metadata,
                   ...(item.args ? { args: [...item.args] } : {}),
                   ...(env ? { env } : {})
                 };
           await mcps.upsertServer(record);
           created += 1;
-          if (options.resourceMetaStore) {
-            const resourceId = `mcp:${item.name}`;
-            const existing = options.resourceMetaStore.get(resourceId);
-            const summary =
-              item.transport === 'http'
-                ? (item.url ?? '')
-                : [item.command, ...(item.args ?? [])].filter(Boolean).join(' ');
-            options.resourceMetaStore.set(resourceId, {
-              archived: existing?.archived ?? false,
-              revision: existing?.revision ?? 1,
-              description: summary,
-              sources: [mcpSourceLabel(item.sourcePath)]
-            });
-          }
         }
         if (created > 0) publishCatalog('resources');
         return wrapUiData({ counts: { created } });
@@ -1160,7 +1170,17 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
         );
         validateProfileIds(assignIds);
         const body = stripAssignmentFields(rawBody);
-        const server = await mcps.upsertServer(body as unknown as McpServerRecord);
+        const expectedRevision = parseExpectedRevision(rawBody.expectedRevision);
+        const server = await (async (): Promise<McpServerRecord> => {
+          try {
+            return await mcps.upsertServer(
+              body as unknown as McpServerRecord,
+              expectedRevision !== undefined ? { expectedRevision } : undefined
+            );
+          } catch (error) {
+            return mapRevisionConflict(error);
+          }
+        })();
         const assignedProfiles = assignMcpToProfiles(assignIds, server.name);
         return {
           server,
@@ -1181,16 +1201,51 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
         );
         validateProfileIds(assignIds);
         const body = stripAssignmentFields(rawBody);
-        const server = await mcps.upsertServer({
-          ...body,
-          name
-        } as unknown as McpServerRecord);
+        const expectedRevision = parseExpectedRevision(rawBody.expectedRevision);
+        const server = await (async (): Promise<McpServerRecord> => {
+          try {
+            return await mcps.upsertServer(
+              {
+                ...body,
+                name
+              } as unknown as McpServerRecord,
+              expectedRevision !== undefined ? { expectedRevision } : undefined
+            );
+          } catch (error) {
+            return mapRevisionConflict(error);
+          }
+        })();
         const assignedProfiles = assignMcpToProfiles(assignIds, server.name);
         return {
           server,
           ...(assignIds.length > 0 ? { assignedProfileIds: assignIds, assignedProfiles } : {})
         };
       });
+
+      for (const action of ['archive', 'unarchive'] as const) {
+        app.post(`/api/connections/mcps/:name/${action}`, async (request) => {
+          const params = (request.params ?? {}) as { name?: string };
+          const name = typeof params.name === 'string' ? params.name.trim() : '';
+          if (name.length === 0) throw badRequest('name is required');
+          const existing = await mcps.getServer(name);
+          if (!existing) throw notFound(`MCP server not found: ${name}`, 'mcp_not_found');
+          const body = optionalRecord(request.body);
+          const expectedRevision = parseExpectedRevision(body.expectedRevision);
+          const server = await (async (): Promise<McpServerRecord> => {
+            try {
+              return await mcps.setArchived(
+                name,
+                action === 'archive',
+                expectedRevision !== undefined ? { expectedRevision } : undefined
+              );
+            } catch (error) {
+              return mapRevisionConflict(error);
+            }
+          })();
+          publishCatalog('resources');
+          return { server, ...server };
+        });
+      }
 
       app.delete('/api/connections/mcps/:name', async (request) => {
         const params = (request.params ?? {}) as { name?: string };

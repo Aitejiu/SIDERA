@@ -11,16 +11,16 @@ import type {
 import { ensureDir0700 } from '../../shared/atomic-json.js';
 import { asRecord, badRequest, conflict, forbidden, notFound, optionalRecord } from '../../shared/http-errors.js';
 import {
-  createRoleMetadataStore,
   type RoleMetadata,
   type RoleMetadataPatch,
-  type RoleMetadataStore
-} from '../../shared/role-metadata-store.js';
-import {
-  createRuntimeConfigStore,
+  type RoleMetadataStore,
   type RuntimeConfig,
   type RuntimeConfigStore
-} from '../../shared/runtime-config-store.js';
+} from '../../shared/profile-meta-ports.js';
+import {
+  applyRoleMetadataPatchToProfile,
+  type L2ProfileFacade
+} from '../../shared/l2-profile-facade.js';
 import { isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import type {
   RoleAiDraft,
@@ -157,6 +157,7 @@ export interface RolesModuleOptions {
     | RoleAiDraftGeneratorPort
     | ((request: RoleAiDraftRequest) => Promise<RoleAiDraft> | RoleAiDraft);
   readonly runtimeConfigStore?: RuntimeConfigStore;
+  readonly metadataFacade?: L2ProfileFacade;
   readonly uiEvents?: UiEventBus;
   readonly defaultRuntimeId?: string;
 }
@@ -689,19 +690,23 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
   const { profiles, resolveRuntimeCapabilities } = options;
   seedCleanroomProfiles(profiles);
   const metadataStore: RoleMetadataStore =
-    options.roleMetadataStore ??
-    (options.dataDir
-      ? createRoleMetadataStore(options.dataDir)
-      : createInMemoryRoleMetadataStore());
+    options.roleMetadataStore ?? createInMemoryRoleMetadataStore();
+  const metadataFacade = options.metadataFacade ?? null;
   const recentChatsPort =
     options.roleRecentChatsPort ?? options.recentChatsPort ?? options.recentChatsReader;
   const aiDraftGenerator = options.aiDraftGenerator ?? defaultAiDraftGenerator();
 
-  const runtimeConfigStore: RuntimeConfigStore | null =
-    options.runtimeConfigStore ??
-    (options.dataDir ? createRuntimeConfigStore(options.dataDir) : null);
+  const runtimeConfigStore: RuntimeConfigStore | null = options.runtimeConfigStore ?? null;
   const defaultRuntimeId = options.defaultRuntimeId ?? 'claude';
   const builderExecutions = new Map<string, AgentBuilderExecutionRecord>();
+
+  const upsertProfile = (profile: AgentProfile, patch?: RoleMetadataPatch): AgentProfile => {
+    const withPatch = patch ? applyRoleMetadataPatchToProfile(profile, patch) : profile;
+    const prepared = metadataFacade ? metadataFacade.prepareProfileUpsert(withPatch) : withPatch;
+    const saved = profiles.upsertProfile(prepared);
+    metadataFacade?.acknowledgeProfileUpsert(saved.id);
+    return saved;
+  };
 
   const ensureRuntimeConfigForProfile = (profile: AgentProfile): RuntimeConfig | null => {
     const metadata = metadataStore.get(profile.id);
@@ -715,9 +720,6 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         description: profile.description,
         runtimeId: profile.preferredRuntimeId ?? defaultRuntimeId
       });
-    }
-    if (metadata.runtimeConfigId !== wantedId) {
-      metadataStore.update(profile.id, { runtimeConfigId: wantedId });
     }
     return config;
   };
@@ -855,6 +857,26 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
       (Object.hasOwn(rawBody, 'model')
         ? (normalizedModel?.modelId ?? cfg?.model?.modelId)
         : (cfg?.model?.modelId ?? existing?.preferredModel));
+    const preferredProviderId =
+      explicitPreferredModel !== undefined
+        ? undefined
+        : Object.hasOwn(rawBody, 'model')
+          ? normalizedModel !== null && normalizedModel !== undefined
+            ? normalizedModel.providerId
+            : cfg?.model?.providerId
+          : (cfg?.model?.providerId ?? existing?.preferredProviderId);
+    const normalizedThinking = Object.hasOwn(rawBody, 'thinking')
+      ? normalizeUiThinking(rawBody.thinking)
+      : undefined;
+    if (Object.hasOwn(rawBody, 'thinking') && normalizedThinking === undefined) {
+      throw badRequest('thinking must be an object or null');
+    }
+    const preferredEffort =
+      Object.hasOwn(rawBody, 'thinking')
+        ? (normalizedThinking && normalizedThinking !== null && normalizedThinking.variant
+            ? normalizedThinking.variant
+            : (cfg?.thinking?.variant ?? existing?.preferredEffort))
+        : (cfg?.thinking?.variant ?? existing?.preferredEffort);
     const profile: AgentProfile = {
       id: roleId,
       name,
@@ -867,7 +889,9 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
       ...(preferredRuntimeId
         ? { preferredRuntimeId: preferredRuntimeId as AgentProfile['preferredRuntimeId'] }
         : {}),
+      ...(preferredProviderId ? { preferredProviderId } : {}),
       ...(preferredModel ? { preferredModel } : {}),
+      ...(preferredEffort ? { preferredEffort } : {}),
       ...(existing?.compaction ? { compaction: existing.compaction } : {}),
       ...(rawBody.nativeAutoMemory === 'inherit' || rawBody.nativeAutoMemory === 'off'
         ? { nativeAutoMemory: rawBody.nativeAutoMemory }
@@ -878,20 +902,30 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         ? { pluginIds: stringArray(rawBody.pluginIds) ?? [] }
         : existing?.pluginIds
           ? { pluginIds: [...existing.pluginIds] }
-          : {})
+          : {}),
+      ...(existing?.metadata ? { metadata: { ...existing.metadata } } : {})
     };
     let metadataPatch: RoleMetadataPatch = {
       ...(memoryConnectionIds !== undefined ? { memoryConnectionIds } : {}),
       ...(typeof rawBody.runtimeConfigId === 'string' &&
       rawBody.runtimeConfigId.trim().length > 0
         ? { runtimeConfigId: rawBody.runtimeConfigId.trim() }
+        : {}),
+      ...(cfg
+        ? {
+            authSource: cfg.authSource,
+            credentialIds: [...cfg.credentialIds],
+            runtimeConfigName: cfg.name,
+            runtimeConfigDescription: cfg.description,
+            runtimeConfigArchived: cfg.archived
+          }
         : {})
     };
     if (normalizedModel !== undefined) {
       metadataPatch = { ...metadataPatch, model: normalizedModel };
     }
     if (Object.hasOwn(rawBody, 'thinking')) {
-      const thinking = normalizeUiThinking(rawBody.thinking);
+      const thinking = normalizedThinking;
       if (thinking === undefined) {
         throw badRequest('thinking must be an object or null');
       }
@@ -1110,18 +1144,20 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         if (!updated) {
           throw notFound(`Runtime config not found: ${runtimeConfigId}`, 'runtime_config_not_found');
         }
-        for (const profile of profiles.listProfiles()) {
-          if (profile.id.startsWith(SHADOW_PROFILE_PREFIX)) continue;
-          if (metadataStore.get(profile.id).runtimeConfigId !== runtimeConfigId) continue;
-          const nextProfile = {
-            ...profile,
-            preferredRuntimeId: updated.runtimeId as AgentProfile['preferredRuntimeId'],
-            ...(updated.model?.modelId ? { preferredModel: updated.model.modelId } : {})
-          };
-          if (!updated.model?.modelId) {
-            delete (nextProfile as { preferredModel?: string }).preferredModel;
+        if (!metadataFacade) {
+          for (const profile of profiles.listProfiles()) {
+            if (profile.id.startsWith(SHADOW_PROFILE_PREFIX)) continue;
+            if (metadataStore.get(profile.id).runtimeConfigId !== runtimeConfigId) continue;
+            const nextProfile = {
+              ...profile,
+              preferredRuntimeId: updated.runtimeId as AgentProfile['preferredRuntimeId'],
+              ...(updated.model?.modelId ? { preferredModel: updated.model.modelId } : {})
+            };
+            if (!updated.model?.modelId) {
+              delete (nextProfile as { preferredModel?: string }).preferredModel;
+            }
+            profiles.upsertProfile(nextProfile);
           }
-          profiles.upsertProfile(nextProfile);
         }
         options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
         return wrapUiData(updated);
@@ -1191,7 +1227,7 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
           rawBody.model !== undefined;
         if (!looksUi) {
           const body = stripProfileMetadata(rawBody);
-          const profile = profiles.upsertProfile(body as unknown as AgentProfile);
+          const profile = upsertProfile(body as unknown as AgentProfile);
           const existingMetadata = metadataStore.get(profile.id);
           const studioAuthority =
             typeof rawBody.studioAuthority === 'boolean'
@@ -1225,20 +1261,17 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         }
         const existing = explicitId ? profiles.getProfile(roleId) : null;
         const built = buildUiProfile(rawBody, roleId, existing);
-        const profile = profiles.upsertProfile(built.profile);
         const previousMetadata = metadataStore.get(roleId);
-        const revision = existing ? (previousMetadata.revision ?? 1) + 1 : 1;
         const studioAuthority =
           typeof rawBody.studioAuthority === 'boolean'
             ? rawBody.studioAuthority
             : existing
               ? previousMetadata.studioAuthority === true
               : roleId === 'manager';
-        metadataStore.update(roleId, {
+        const profile = upsertProfile(built.profile, {
           ...built.metadataPatch,
           studioAuthority,
-          archived: false,
-          revision
+          archived: false
         });
         ensureRuntimeConfigForProfile(profile);
         options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
@@ -1278,14 +1311,12 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
           }
         }
         const built = buildUiProfile(rawBody, id, existing);
-        const profile = profiles.upsertProfile(built.profile);
-        metadataStore.update(id, {
+        const profile = upsertProfile(built.profile, {
           ...built.metadataPatch,
           studioAuthority:
             typeof rawBody.studioAuthority === 'boolean'
               ? rawBody.studioAuthority
-              : metadata.studioAuthority === true,
-          revision: currentRevision + 1
+              : metadata.studioAuthority === true
         });
         ensureRuntimeConfigForProfile(profile);
         options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
@@ -1316,7 +1347,7 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
             );
           }
         }
-        metadataStore.update(id, { archived: true, revision: currentRevision + 1 });
+        metadataStore.update(id, { archived: true });
         options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
         return wrapUiData(await uiRole(profile));
       });
@@ -1345,7 +1376,7 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
             );
           }
         }
-        metadataStore.update(id, { archived: false, revision: currentRevision + 1 });
+        metadataStore.update(id, { archived: false });
         options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
         return wrapUiData(await uiRole(profile));
       });
@@ -1461,7 +1492,7 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
           throw badRequest('studioAuthority must be a boolean');
         }
         const body = stripProfileMetadata(rawBody);
-        const profile = profiles.upsertProfile({ ...body, id } as unknown as AgentProfile);
+        const profile = upsertProfile({ ...body, id } as unknown as AgentProfile);
         if (typeof rawBody.studioAuthority === 'boolean') {
           metadataStore.setStudioAuthority(id, rawBody.studioAuthority);
         }

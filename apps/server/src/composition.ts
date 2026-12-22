@@ -7,9 +7,11 @@ import {
   createAttachmentsPlugin,
   createCompactionPlugin,
   createSideraRuntimeAdapter,
+  type AgentPlugin,
   type AgentProfile,
   type AgentWorkspace,
-  type RuntimePort
+  type RuntimePort,
+  type SkillEntryRecord
 } from '@sidera/agent';
 import {
   createL2ActorHost,
@@ -19,8 +21,10 @@ import {
 } from '@sidera/orchestration';
 import { createRuntime, type RuntimeEngine } from '@sidera/runtime';
 import { createAllowedWorkspaceRoots, type AllowedWorkspaceRootsPort } from './shared/allowed-roots.js';
-import { createAskUserBroker, type AskUserBroker } from './shared/ask-user-broker.js';
-import { createChatMetadataStore, type ChatMetadataStore } from './shared/chat-metadata-store.js';
+import type { ChatMetadataStore } from './shared/session-meta-ports.js';
+import { createL2ProfileFacade } from './shared/l2-profile-facade.js';
+import { createL2SessionFacade } from './shared/l2-session-facade.js';
+import { migrateLegacyL4ShadowStores } from './shared/legacy-l4-migrator.js';
 import {
   computeFederationAssetHash,
   type FederationCatalogAsset,
@@ -40,7 +44,7 @@ import {
 import { cliShimPath, installCliShim, writeDaemonInfo } from './shared/cli-daemon.js';
 import { HttpError } from './shared/http-errors.js';
 import { createOarVersionChecker, type OarVersionCheckerPort } from './shared/oar-version-checker.js';
-import { createRoleMetadataStore, type RoleMetadataStore } from './shared/role-metadata-store.js';
+import type { RoleMetadataStore, RuntimeConfigStore } from './shared/profile-meta-ports.js';
 import type {
   RoleAiDraft,
   RoleAiDraftGeneratorPort,
@@ -62,14 +66,6 @@ import type {
   SideraUsageRecord
 } from './shared/usage-ports.js';
 import type { ShareCliPort } from './shared/share-ports.js';
-import {
-  createResourceArchiveStore,
-  type ResourceArchiveStore
-} from './shared/resource-archive-store.js';
-import {
-  createRuntimeConfigStore,
-  type RuntimeConfigStore
-} from './shared/runtime-config-store.js';
 import { createUiEventBus, type UiEventBus } from './shared/ui-events.js';
 import type { TerminalChatLookupPort } from './shared/terminal-ports.js';
 import type {
@@ -198,12 +194,10 @@ export interface SideraComposition {
   readonly workspace: AgentWorkspace;
   readonly hub: OrchestrationHub;
   readonly allowedRoots: AllowedWorkspaceRootsPort;
-  readonly askUserBroker: AskUserBroker;
   readonly chatMetadataStore: ChatMetadataStore;
   readonly roleMetadataStore: RoleMetadataStore;
   readonly runtimeStatus: ChatRuntimeStatusRegistry;
   readonly runtimeConfigStore: RuntimeConfigStore;
-  readonly resourceMetaStore: ResourceArchiveStore;
   readonly uiEvents: UiEventBus;
   readonly cliToken: string;
   readonly modules: SideraCompositionModules;
@@ -248,8 +242,6 @@ export async function createSideraComposition(
   const dirs = ensureDataDirs(dataDir);
   const defaultWorkspaceCwd = path.resolve(options.defaultWorkspaceCwd ?? process.cwd());
   const uiEvents = createUiEventBus();
-  const resourceMetaStore = createResourceArchiveStore(dataDir);
-  const runtimeConfigStore = createRuntimeConfigStore(dataDir);
 
   const cliToken =
     typeof options.cliToken === 'string' && options.cliToken.trim().length > 0
@@ -269,16 +261,25 @@ export async function createSideraComposition(
   allowedRoots.registerRoot(defaultWorkspaceCwd);
   allowedRoots.registerRoot(dirs.worktrees);
 
-  const askUserBroker = createAskUserBroker();
+  const sideraSessionEnvPlugin: AgentPlugin = {
+    id: 'sidera-l4-session-env',
+    onBeforeMount(ctx) {
+      ctx.setEnv('SIDERA_CHAT_ID', ctx.sessionId);
+      ctx.setEnv('SIDERA_CLI', cliShimPath(dataDir));
+      ctx.setEnv('SIDERA_DATA_DIR', dataDir);
+      if (runtimeHostEnv.SIDERA_API_URL) {
+        ctx.setEnv('SIDERA_API_URL', runtimeHostEnv.SIDERA_API_URL);
+      }
+    }
+  };
   const l2ActorHost = createL2ActorHost({
     dataDir: dirs.agent,
     runtime: runtimePort,
     handoff: true,
     plugins: [
+      sideraSessionEnvPlugin,
       createCompactionPlugin(),
-      createAskUserPlugin({
-        handler: (request) => askUserBroker.waitForAnswer(request)
-      }),
+      createAskUserPlugin(),
       createAttachmentsPlugin()
     ]
   });
@@ -290,10 +291,15 @@ export async function createSideraComposition(
     actorHost
   });
 
+  await migrateLegacyL4ShadowStores({ dataDir, workspace });
+  const profileFacade = createL2ProfileFacade(workspace, { defaultRuntimeId: 'claude' });
+  const roleMetadataStore = options.roleMetadataStore ?? profileFacade.roleMetadataStore;
+  const runtimeConfigStore = profileFacade.runtimeConfigStore;
+  const sessionMetaFacade = await createL2SessionFacade(workspace);
+  const chatMetadataStore: ChatMetadataStore = sessionMetaFacade;
+
   const oarVersionChecker =
     options.oarVersionChecker ?? createOarVersionChecker({ cwd: process.cwd() });
-  const chatMetadataStore = createChatMetadataStore(dataDir);
-  const roleMetadataStore = options.roleMetadataStore ?? createRoleMetadataStore(dataDir);
   const runtimeStatus = createChatRuntimeStatusRegistry();
 
   const defaultRecentChatsPort: RoleRecentChatsPort = {
@@ -688,6 +694,7 @@ export async function createSideraComposition(
     profiles: workspace.profiles,
     resolveRuntimeCapabilities,
     roleMetadataStore,
+    metadataFacade: profileFacade,
     recentChatsPort,
     aiDraftGenerator,
     runtimeConfigStore,
@@ -706,7 +713,6 @@ export async function createSideraComposition(
       ? { sourceStore: options.skillSourceStore }
       : {}),
     ...(options.skillJobStore !== undefined ? { jobStore: options.skillJobStore } : {}),
-    resourceMetaStore,
     uiEvents
   });
   const connectionsModule = createConnectionsModule({
@@ -716,14 +722,12 @@ export async function createSideraComposition(
     dataDir,
     ...(options.memoryStore !== undefined ? { memoryStore: options.memoryStore } : {}),
     ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
-    resourceMetaStore,
     uiEvents
   });
   const resourcesModule = createResourcesModule({
     skills: workspace.skills,
     mcps: workspace.mcps,
     dataDir,
-    resourceMetaStore,
     uiEvents
   });
   const localAppsProvider = options.localAppsProvider ?? createLocalAppsProvider();
@@ -755,7 +759,6 @@ export async function createSideraComposition(
     dataDir,
     defaultWorkspaceCwd,
     allowedRoots,
-    askUserBroker,
     chatMetadataStore,
     runtimeStatus,
     roleMetadataStore,
@@ -859,26 +862,28 @@ export async function createSideraComposition(
     return { kind: 'role', id: role.id, hash, archived, role };
   };
 
-  const buildSkillCatalogAsset = (skill: {
-    readonly slug: string;
-    readonly name: string;
-    readonly description: string;
-    readonly sourceDir: string;
-  }): FederationCatalogAsset => {
+  const buildSkillCatalogAsset = (skill: SkillEntryRecord): FederationCatalogAsset => {
     let content = '';
     try {
-      content = fs.readFileSync(path.join(skill.sourceDir, 'SKILL.md'), 'utf8');
+      const files = workspace.skills.readSkillFiles(skill.slug);
+      const raw = files['SKILL.md'];
+      if (raw) content = Buffer.from(raw).toString('utf8');
     } catch {
       content = '';
     }
+    const customDescription = skill.metadata?.description;
+    const description =
+      typeof customDescription === 'string' && customDescription.length > 0
+        ? customDescription
+        : skill.description;
     const skillAsset: FederationSkillAsset = {
       slug: skill.slug,
       ...(skill.name ? { name: skill.name } : {}),
-      ...(skill.description ? { description: skill.description } : {}),
+      ...(description ? { description } : {}),
       content
     };
     const hash = computeFederationAssetHash('skill', skillAsset);
-    const archived = resourceMetaStore.get('skill:' + skill.slug)?.archived === true;
+    const archived = skill.archived === true;
     return { kind: 'skill', id: skill.slug, hash, archived, skill: skillAsset };
   };
 
@@ -1107,12 +1112,10 @@ export async function createSideraComposition(
     workspace,
     hub,
     allowedRoots,
-    askUserBroker,
     chatMetadataStore,
     roleMetadataStore,
     runtimeStatus,
     runtimeConfigStore,
-    resourceMetaStore,
     uiEvents,
     cliToken,
     modules,
@@ -1166,14 +1169,14 @@ export async function createSideraComposition(
           // Best-effort module dispose.
         }
         try {
+          await sessionMetaFacade.flush();
+        } catch {
+          // Best-effort session metadata write-through flush.
+        }
+        try {
           uiEvents.dispose();
         } catch {
           // Best-effort UI event stream cleanup.
-        }
-        try {
-          askUserBroker.dispose();
-        } catch {
-          // Best-effort broker dispose.
         }
         try {
           await hub.dispose();

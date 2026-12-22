@@ -13,7 +13,6 @@ import { createSideraServer, type SideraServerInstance } from '../src/index.js';
 import {
   createAllowedWorkspaceRoots
 } from '../src/shared/allowed-roots.js';
-import { createAskUserBroker } from '../src/shared/ask-user-broker.js';
 import { createChatsModule } from '../src/modules/chats/index.js';
 import {
   trimIncompleteUtf8Tail,
@@ -635,8 +634,7 @@ describe('L4A-CR-04 steer while idle, turn_active safety, and UTF-8 safe truncat
       workspace: fakeWorkspace,
       dataDir,
       defaultWorkspaceCwd: cwd,
-      allowedRoots: createAllowedWorkspaceRoots(),
-      askUserBroker: createAskUserBroker()
+      allowedRoots: createAllowedWorkspaceRoots()
     });
     const app = Fastify({ logger: false });
     chatModule.register(app);

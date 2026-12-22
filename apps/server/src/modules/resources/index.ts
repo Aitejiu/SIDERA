@@ -1,12 +1,11 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import type {
-  McpRegistry,
-  McpServerRecord,
-  McpValue,
-  SkillEntryRecord,
-  SkillRegistry
+import {
+  AgentRevisionConflictError,
+  type McpRegistry,
+  type McpServerRecord,
+  type McpValue,
+  type SkillEntryRecord,
+  type SkillRegistry
 } from '@sidera/agent';
 import {
   asRecord,
@@ -16,18 +15,12 @@ import {
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
-import {
-  createResourceArchiveStore,
-  type ResourceArchiveStore,
-  type ResourceMeta
-} from '../../shared/resource-archive-store.js';
 import { wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 
 export interface ResourcesModuleOptions {
   readonly skills: SkillRegistry;
   readonly mcps: McpRegistry;
   readonly dataDir: string;
-  readonly resourceMetaStore?: ResourceArchiveStore;
   readonly uiEvents?: UiEventBus;
 }
 
@@ -88,45 +81,33 @@ function parseExpectedRevision(value: unknown): number | undefined {
   return value;
 }
 
-function readSkillPackage(skill: SkillEntryRecord): SkillPackage {
+function mapRevisionConflict(error: unknown): never {
+  if (error instanceof AgentRevisionConflictError) {
+    throw conflict(error.message, 'revision_conflict');
+  }
+  throw error;
+}
+
+function readSkillPackage(skills: SkillRegistry, slug: string): SkillPackage {
+  let fileMap: Readonly<Record<string, Uint8Array>>;
+  try {
+    fileMap = skills.readSkillFiles(slug);
+  } catch {
+    fileMap = {};
+  }
   const files: PackageFile[] = [];
-  const rootDir = path.resolve(skill.sourceDir);
-  const walk = (currentDir: string): void => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(currentDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.name === '.DS_Store') continue;
-      const fullPath = path.join(currentDir, entry.name);
-      let stat: fs.Stats;
-      try {
-        stat = fs.lstatSync(fullPath);
-      } catch {
-        continue;
-      }
-      if (stat.isSymbolicLink()) continue;
-      if (stat.isDirectory()) {
-        walk(fullPath);
-        continue;
-      }
-      if (!stat.isFile()) continue;
-      const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/');
-      const buffer = fs.readFileSync(fullPath);
-      const text = buffer.toString('utf8');
-      const utf8 = !buffer.includes(0) && Buffer.from(text, 'utf8').equals(buffer);
-      files.push({
-        path: relPath,
-        encoding: utf8 ? 'utf8' : 'base64',
-        content: utf8 ? text : buffer.toString('base64'),
-        sizeBytes: buffer.length
-      });
-    }
-  };
-  walk(rootDir);
+  for (const relPath of Object.keys(fileMap).sort()) {
+    const bytes = fileMap[relPath]!;
+    const buffer = Buffer.from(bytes);
+    const text = buffer.toString('utf8');
+    const utf8 = !buffer.includes(0) && Buffer.from(text, 'utf8').equals(buffer);
+    files.push({
+      path: relPath,
+      encoding: utf8 ? 'utf8' : 'base64',
+      content: utf8 ? text : buffer.toString('base64'),
+      sizeBytes: buffer.length
+    });
+  }
   files.sort((a, b) => a.path.localeCompare(b.path));
   return {
     format: 'sidera-skill-v1',
@@ -218,58 +199,62 @@ function normalizeMcpPackage(name: string, rawPackage: unknown): McpServerRecord
   };
 }
 
-function defaultMeta(resourceId: string, description: string): ResourceMeta {
-  return {
-    resourceId,
-    archived: false,
-    revision: 1,
-    description,
-    sources: [],
-    updatedAt: new Date().toISOString()
-  };
+function skillSources(skill: SkillEntryRecord): string[] {
+  const sources = skill.metadata?.sources;
+  return Array.isArray(sources)
+    ? sources.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+}
+
+function skillDescription(skill: SkillEntryRecord): string {
+  const custom = skill.metadata?.description;
+  return typeof custom === 'string' && custom.length > 0 ? custom : skill.description;
+}
+
+function mcpDescription(server: McpServerRecord): string {
+  const custom = server.metadata?.description;
+  if (typeof custom === 'string' && custom.length > 0) return custom;
+  return (
+    server.description ||
+    (server.transport === 'http' ? server.url : server.command) ||
+    ''
+  );
 }
 
 export function createResourcesModule(options: ResourcesModuleOptions): ResourcesModule {
   const { skills, mcps } = options;
-  const store =
-    options.resourceMetaStore ?? createResourceArchiveStore(path.resolve(options.dataDir));
-
-  const metaFor = (resourceId: string, fallbackDescription: string): ResourceMeta =>
-    store.get(resourceId) ?? defaultMeta(resourceId, fallbackDescription);
 
   const skillResource = (skill: SkillEntryRecord): Record<string, unknown> => {
-    const resourceId = `skill:${skill.slug}`;
-    const meta = metaFor(resourceId, skill.description);
-    const pkg = readSkillPackage(skill);
+    let packageHash: string | undefined;
+    try {
+      packageHash = skills.computePackageHash(skill.slug);
+    } catch {
+      packageHash = undefined;
+    }
     return {
-      resourceId,
+      resourceId: `skill:${skill.slug}`,
       kind: 'skill',
       name: skill.name,
-      description: meta.description || skill.description,
-      archived: meta.archived,
-      revision: meta.revision,
+      description: skillDescription(skill),
+      archived: skill.archived === true,
+      revision: skill.revision ?? 1,
       configuration: {
         slug: skill.slug,
-        sources: [...meta.sources]
+        sources: skillSources(skill)
       },
-      package: pkg
+      ...(packageHash ? { packageHash } : {}),
+      package: readSkillPackage(skills, skill.slug)
     };
   };
 
   const mcpResource = (server: McpServerRecord): Record<string, unknown> => {
-    const resourceId = `mcp:${server.name}`;
-    const fallbackDescription =
-      server.description ||
-      (server.transport === 'http' ? server.url : server.command) ||
-      '';
-    const meta = metaFor(resourceId, fallbackDescription);
     return {
-      resourceId,
+      resourceId: `mcp:${server.name}`,
       kind: 'mcp',
       name: server.name,
-      description: meta.description || fallbackDescription,
-      archived: meta.archived,
-      revision: meta.revision,
+      description: mcpDescription(server),
+      archived: server.archived === true,
+      revision: server.revision ?? 1,
       configuration: {},
       package: server
     };
@@ -326,8 +311,8 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
           ? configuration.sources.filter((entry): entry is string => typeof entry === 'string')
           : [];
         if (kind === 'skill') {
-          const skillDescription = description || name;
-          const markdown = `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(skillDescription)}\n---\n${typeof body.content === 'string' ? `\n${body.content}` : ''}`;
+          const skillDescriptionText = description || name;
+          const markdown = `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(skillDescriptionText)}\n---\n${typeof body.content === 'string' ? `\n${body.content}` : ''}`;
           const files: Record<string, string | Uint8Array> = { 'SKILL.md': markdown };
           if (
             typeof body.package === 'object' &&
@@ -359,14 +344,11 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
             ...(typeof body.slug === 'string' && body.slug.trim().length > 0
               ? { slug: body.slug.trim() }
               : {}),
-            files
-          });
-          const resourceId = `skill:${skill.slug}`;
-          store.set(resourceId, {
-            archived: false,
-            revision: 1,
-            description: skillDescription,
-            sources
+            files,
+            metadata: {
+              description: skillDescriptionText,
+              sources
+            }
           });
           publishResources();
           return wrapUiData(skillResource(skill));
@@ -398,16 +380,17 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
                           transport: 'stdio',
                           command: 'npx'
                         } satisfies McpServerRecord);
-          const server = await mcps.upsertServer(initial);
-          const resourceId = `mcp:${server.name}`;
-          store.set(resourceId, {
-            archived: false,
-            revision: 1,
-            description:
-              description ||
-              server.description ||
-              (server.transport === 'http' ? server.url : server.command),
-            sources
+          const metaDescription =
+            description ||
+            initial.description ||
+            (initial.transport === 'http' ? initial.url : initial.command);
+          const server = await mcps.upsertServer({
+            ...initial,
+            metadata: {
+              ...(initial.metadata ?? {}),
+              description: metaDescription,
+              sources
+            }
           });
           publishResources();
           return wrapUiData(mcpResource(server));
@@ -423,7 +406,7 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
         if (parsed.kind === 'skill') {
           const skill = skills.getSkill(parsed.id);
           if (!skill) throw notFound(`Skill not found: ${parsed.id}`, 'resource_not_found');
-          return wrapUiData(readSkillPackage(skill));
+          return wrapUiData(readSkillPackage(skills, skill.slug));
         }
         const server = await mcps.getServer(parsed.id);
         if (!server) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
@@ -441,11 +424,10 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
         if (parsed.kind === 'skill') {
           const skill = skills.getSkill(parsed.id);
           if (!skill) throw notFound(`Skill not found: ${parsed.id}`, 'resource_not_found');
-          const resourceId = `skill:${skill.slug}`;
-          const current = metaFor(resourceId, skill.description);
-          if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+          const currentRevision = skill.revision ?? 1;
+          if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
             throw conflict(
-              `Resource revision conflict: expected ${expectedRevision}, current ${current.revision}`,
+              `Resource revision conflict: expected ${expectedRevision}, current ${currentRevision}`,
               'revision_conflict'
             );
           }
@@ -476,150 +458,128 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
             files[file.path.trim()] =
               encoding === 'base64' ? Buffer.from(file.content, 'base64') : file.content;
           }
-          const updated = skills.upsertSkill({ slug: skill.slug, files });
-          store.set(resourceId, {
-            archived: current.archived,
-            revision: current.revision + 1,
-            description: current.description || updated.description,
-            sources: current.sources
-          });
+          const updated = (() => {
+            try {
+              return skills.upsertSkill(
+                {
+                  slug: skill.slug,
+                  files,
+                  ...(skill.metadata !== undefined ? { metadata: { ...skill.metadata } } : {})
+                },
+                expectedRevision !== undefined ? { expectedRevision } : undefined
+              );
+            } catch (error) {
+              return mapRevisionConflict(error);
+            }
+          })();
           publishResources();
           return wrapUiData(skillResource(updated));
         }
         assertMcpHostActionAllowed(request);
         const existing = await mcps.getServer(parsed.id);
-        const resourceId = `mcp:${parsed.id}`;
-        const current = metaFor(
-          resourceId,
-          existing?.description ||
-            (existing?.transport === 'http' ? existing.url : existing?.command) ||
-            ''
-        );
-        if (!existing && !store.get(resourceId)) {
-          throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
-        }
-        if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+        if (!existing) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
+        const currentRevision = existing.revision ?? 1;
+        if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
           throw conflict(
-            `Resource revision conflict: expected ${expectedRevision}, current ${current.revision}`,
+            `Resource revision conflict: expected ${expectedRevision}, current ${currentRevision}`,
             'revision_conflict'
           );
         }
         const record = normalizeMcpPackage(parsed.id, body.package);
-        const updated = await mcps.upsertServer(record);
-        store.set(resourceId, {
-          archived: current.archived,
-          revision: current.revision + 1,
-          description:
-            current.description ||
-            updated.description ||
-            (updated.transport === 'http' ? updated.url : updated.command),
-          sources: current.sources
-        });
+        const existingMeta = existing.metadata ?? {};
+        const customDescription =
+          typeof existingMeta.description === 'string' && existingMeta.description.length > 0
+            ? existingMeta.description
+            : '';
+        const fallbackDescription =
+          existing.description ||
+          record.description ||
+          (record.transport === 'http' ? record.url : record.command);
+        const updated = await (async (): Promise<McpServerRecord> => {
+          try {
+            return await mcps.upsertServer(
+              {
+                ...record,
+                ...(record.description === undefined && existing.description !== undefined
+                  ? { description: existing.description }
+                  : {}),
+                metadata: {
+                  ...existingMeta,
+                  description: customDescription || fallbackDescription,
+                  sources: Array.isArray(existingMeta.sources)
+                    ? existingMeta.sources.filter(
+                        (entry): entry is string => typeof entry === 'string'
+                      )
+                    : []
+                }
+              },
+              expectedRevision !== undefined ? { expectedRevision } : undefined
+            );
+          } catch (error) {
+            return mapRevisionConflict(error);
+          }
+        })();
         publishResources();
         return wrapUiData(mcpResource(updated));
       });
 
-      app.post('/api/resources/:resourceId/archive', async (request) => {
-        const params = (request.params ?? {}) as { resourceId?: string };
-        const raw = typeof params.resourceId === 'string' ? params.resourceId : '';
-        if (raw.length === 0) throw badRequest('resourceId is required');
-        const parsed = parseResourceId(raw);
-        const body = optionalRecord(request.body);
-        const expectedRevision = parseExpectedRevision(body.expectedRevision);
-        if (parsed.kind === 'skill') {
-          const skill = skills.getSkill(parsed.id);
-          if (!skill) throw notFound(`Skill not found: ${parsed.id}`, 'resource_not_found');
-          const resourceId = `skill:${skill.slug}`;
-          const current = metaFor(resourceId, skill.description);
-          if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+      for (const action of ['archive', 'unarchive'] as const) {
+        app.post(`/api/resources/:resourceId/${action}`, async (request) => {
+          const params = (request.params ?? {}) as { resourceId?: string };
+          const raw = typeof params.resourceId === 'string' ? params.resourceId : '';
+          if (raw.length === 0) throw badRequest('resourceId is required');
+          const parsed = parseResourceId(raw);
+          const body = optionalRecord(request.body);
+          const expectedRevision = parseExpectedRevision(body.expectedRevision);
+          if (parsed.kind === 'skill') {
+            const skill = skills.getSkill(parsed.id);
+            if (!skill) throw notFound(`Skill not found: ${parsed.id}`, 'resource_not_found');
+            const currentRevision = skill.revision ?? 1;
+            if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
+              throw conflict(
+                `Resource revision conflict: expected ${expectedRevision}, current ${currentRevision}`,
+                'revision_conflict'
+              );
+            }
+            const updated = (() => {
+              try {
+                return skills.setArchived(
+                  skill.slug,
+                  action === 'archive',
+                  expectedRevision !== undefined ? { expectedRevision } : undefined
+                );
+              } catch (error) {
+                return mapRevisionConflict(error);
+              }
+            })();
+            publishResources();
+            return wrapUiData(skillResource(updated));
+          }
+          assertMcpHostActionAllowed(request);
+          const server = await mcps.getServer(parsed.id);
+          if (!server) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
+          const currentRevision = server.revision ?? 1;
+          if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
             throw conflict(
-              `Resource revision conflict: expected ${expectedRevision}, current ${current.revision}`,
+              `Resource revision conflict: expected ${expectedRevision}, current ${currentRevision}`,
               'revision_conflict'
             );
           }
-          store.set(resourceId, {
-            archived: true,
-            revision: current.revision + 1,
-            description: current.description || skill.description,
-            sources: current.sources
-          });
+          const updated = await (async (): Promise<McpServerRecord> => {
+            try {
+              return await mcps.setArchived(
+                server.name,
+                action === 'archive',
+                expectedRevision !== undefined ? { expectedRevision } : undefined
+              );
+            } catch (error) {
+              return mapRevisionConflict(error);
+            }
+          })();
           publishResources();
-          return wrapUiData(skillResource(skill));
-        }
-        assertMcpHostActionAllowed(request);
-        const server = await mcps.getServer(parsed.id);
-        if (!server) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
-        const resourceId = `mcp:${server.name}`;
-        const current = metaFor(
-          resourceId,
-          server.description || (server.transport === 'http' ? server.url : server.command)
-        );
-        if (expectedRevision !== undefined && expectedRevision !== current.revision) {
-          throw conflict(
-            `Resource revision conflict: expected ${expectedRevision}, current ${current.revision}`,
-            'revision_conflict'
-          );
-        }
-        store.set(resourceId, {
-          archived: true,
-          revision: current.revision + 1,
-          description: current.description,
-          sources: current.sources
+          return wrapUiData(mcpResource(updated));
         });
-        publishResources();
-        return wrapUiData(mcpResource(server));
-      });
-
-      app.post('/api/resources/:resourceId/unarchive', async (request) => {
-        const params = (request.params ?? {}) as { resourceId?: string };
-        const raw = typeof params.resourceId === 'string' ? params.resourceId : '';
-        if (raw.length === 0) throw badRequest('resourceId is required');
-        const parsed = parseResourceId(raw);
-        const body = optionalRecord(request.body);
-        const expectedRevision = parseExpectedRevision(body.expectedRevision);
-        if (parsed.kind === 'skill') {
-          const skill = skills.getSkill(parsed.id);
-          if (!skill) throw notFound(`Skill not found: ${parsed.id}`, 'resource_not_found');
-          const resourceId = `skill:${skill.slug}`;
-          const current = metaFor(resourceId, skill.description);
-          if (expectedRevision !== undefined && expectedRevision !== current.revision) {
-            throw conflict(
-              `Resource revision conflict: expected ${expectedRevision}, current ${current.revision}`,
-              'revision_conflict'
-            );
-          }
-          store.set(resourceId, {
-            archived: false,
-            revision: current.revision + 1,
-            description: current.description || skill.description,
-            sources: current.sources
-          });
-          publishResources();
-          return wrapUiData(skillResource(skill));
-        }
-        assertMcpHostActionAllowed(request);
-        const server = await mcps.getServer(parsed.id);
-        if (!server) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
-        const resourceId = `mcp:${server.name}`;
-        const current = metaFor(
-          resourceId,
-          server.description || (server.transport === 'http' ? server.url : server.command)
-        );
-        if (expectedRevision !== undefined && expectedRevision !== current.revision) {
-          throw conflict(
-            `Resource revision conflict: expected ${expectedRevision}, current ${current.revision}`,
-            'revision_conflict'
-          );
-        }
-        store.set(resourceId, {
-          archived: false,
-          revision: current.revision + 1,
-          description: current.description,
-          sources: current.sources
-        });
-        publishResources();
-        return wrapUiData(mcpResource(server));
-      });
+      }
 
       app.delete('/api/resources/:resourceId', async (request) => {
         const params = (request.params ?? {}) as { resourceId?: string };
@@ -631,7 +591,6 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
           if (!skill) throw notFound(`Skill not found: ${parsed.id}`, 'resource_not_found');
           const resourceId = `skill:${skill.slug}`;
           skills.removeSkill(skill.slug);
-          store.delete(resourceId);
           publishResources();
           return wrapUiData({ deleted: true, resourceId });
         }
@@ -640,7 +599,6 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
         if (!server) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
         const resourceId = `mcp:${server.name}`;
         await mcps.removeServer(server.name);
-        store.delete(resourceId);
         publishResources();
         return wrapUiData({ deleted: true, resourceId });
       });

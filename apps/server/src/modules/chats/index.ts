@@ -14,23 +14,24 @@ import type {
   AgentWorkspace,
   RuntimePromptImage,
   SessionState,
-  TurnExecutionResult
+  TurnExecutionResult,
+  UserQuestionAnswers
 } from '@sidera/agent';
 import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
-import type { AskUserAnswers, AskUserBroker } from '../../shared/ask-user-broker.js';
-import type { RoleMetadataStore } from '../../shared/role-metadata-store.js';
-import type { RuntimeConfigStore } from '../../shared/runtime-config-store.js';
+import type { RoleMetadataStore } from '../../shared/profile-meta-ports.js';
+import type { RuntimeConfigStore } from '../../shared/profile-meta-ports.js';
+import { createInMemoryChatMetadataStore } from '../../shared/l2-session-facade.js';
 import { createUiEventBus, isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import { createTarGzipStream } from '../../shared/tar-stream.js';
 import type { OpenLocalAppPort } from '../../shared/system-ports.js';
 import {
-  createUiRecordStore,
+  createLedgerRecordProjector,
   type UiChatRecord,
   type UiChatRecordKind,
   type UiInputKind,
   type UiInputRecord,
   type UiInputStatus
-} from './ui-record-store.js';
+} from './ledger-record-projector.js';
 import {
   captureGitBaseline,
   diffTurnChanges,
@@ -42,14 +43,13 @@ import {
   type GitWorkspaceSummary,
   type TurnChangesSummary
 } from './ui-workspace.js';
-import {
-  createChatMetadataStore,
-  type AutonomyMode,
-  type ChatMetadata,
-  type ChatMetadataStore,
-  type ChatPermissionMode,
-  type ShellRecord
-} from '../../shared/chat-metadata-store.js';
+import type {
+  AutonomyMode,
+  ChatMetadata,
+  ChatMetadataStore,
+  ChatPermissionMode,
+  ShellRecord
+} from '../../shared/session-meta-ports.js';
 import type {
   ChatCoordinationPort,
   ChatCreateBridgeInput,
@@ -78,7 +78,6 @@ export interface ChatsModuleOptions {
   readonly dataDir: string;
   readonly defaultWorkspaceCwd: string;
   readonly allowedRoots: AllowedWorkspaceRootsPort;
-  readonly askUserBroker: AskUserBroker;
   readonly chatMetadataStore?: ChatMetadataStore;
   readonly runtimeStatus?: ChatRuntimeStatusRegistry;
   readonly roleMetadataStore?: RoleMetadataStore;
@@ -489,16 +488,23 @@ function runShellCommand(
 }
 
 export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
-  const { workspace, defaultWorkspaceCwd, allowedRoots, askUserBroker } = options;
+  const { workspace, defaultWorkspaceCwd, allowedRoots } = options;
   const dataDir = path.resolve(options.dataDir);
   const metadataStore =
-    options.chatMetadataStore ?? createChatMetadataStore(dataDir);
+    options.chatMetadataStore ?? createInMemoryChatMetadataStore();
   const runtimeStatus =
     options.runtimeStatus ?? createChatRuntimeStatusRegistry();
   const roleMetadataStore = options.roleMetadataStore;
   const runtimeConfigStore = options.runtimeConfigStore;
   const uiEvents = options.uiEvents ?? createUiEventBus();
-  const recordStore = createUiRecordStore(dataDir);
+  const recordStore = createLedgerRecordProjector({ workspace, sessionMeta: metadataStore });
+  const flushSessionMeta = async (): Promise<void> => {
+    try {
+      await metadataStore.flush?.();
+    } catch {
+      // Session metadata flush is best effort; L2 remains authoritative.
+    }
+  };
   const activeExecutions = new Map<
     string,
     {
@@ -860,6 +866,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       if (!callId && !toolName) return;
       const status = typeof rawEvent.status === 'string' ? rawEvent.status : 'started';
       const input = rawEvent.input;
+      const fileChanges = Array.isArray(rawEvent.fileChanges) ? rawEvent.fileChanges : undefined;
       if (status === 'started') {
         if (callId) active.toolStarted.add(callId);
         appendUiRecord(
@@ -868,7 +875,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           {
             toolCallId: callId,
             name: toolName,
-            ...(input !== undefined ? { input } : {})
+            ...(input !== undefined ? { input } : {}),
+            ...(fileChanges ? { fileChanges } : {})
           },
           execOptions
         );
@@ -880,7 +888,12 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         appendUiRecord(
           chatId,
           'tool.start',
-          { toolCallId: callId, name: toolName, ...(input !== undefined ? { input } : {}) },
+          {
+            toolCallId: callId,
+            name: toolName,
+            ...(input !== undefined ? { input } : {}),
+            ...(fileChanges ? { fileChanges } : {})
+          },
           execOptions
         );
       }
@@ -894,7 +907,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           name: toolName,
           output,
           ok: status !== 'failed',
-          ...(exitCode !== undefined ? { exitCode } : {})
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(fileChanges ? { fileChanges } : {})
         },
         execOptions
       );
@@ -965,115 +979,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     fs.renameSync(temp, filePath);
   };
 
-  const backfillUiRecords = async (
-    chatId: string,
-    session: AgentSession,
-    metadata: ChatMetadata
-  ): Promise<void> => {
-    if (recordStore.hasPersisted(chatId)) return;
-    try {
-      const ledger = await session.readLedger();
-      const items: Array<
-        | { readonly at: string; readonly kind: 'turn'; readonly entry: Extract<typeof ledger[number], { kind: 'turn_completed' }> }
-        | { readonly at: string; readonly kind: 'shell'; readonly record: ShellRecord }
-      > = [];
-      for (const entry of ledger) {
-        if (entry.kind !== 'turn_completed') continue;
-        items.push({
-          at: entry.timestamp || metadata.createdAt,
-          kind: 'turn',
-          entry
-        });
-      }
-      for (const shell of metadata.shellRecords ?? []) {
-        items.push({
-          at: shell.completedAt || shell.startedAt || metadata.createdAt,
-          kind: 'shell',
-          record: shell
-        });
-      }
-      items.sort((left, right) => left.at.localeCompare(right.at));
-      for (const item of items) {
-        if (item.kind === 'shell') {
-          appendUiRecord(chatId, 'chat.shell_command', { ...item.record }, {
-            createdAt: item.at
-          });
-          continue;
-        }
-        const entry = item.entry;
-        const turnKey = entry.turnId || String(entry.turnNumber);
-        const inputId = `legacy_${turnKey}`;
-        const executionId = `exec_legacy_${turnKey}`;
-        const createdAt = entry.timestamp || metadata.createdAt;
-        const record = recordStore.createInput(chatId, {
-          inputId,
-          kind: 'message',
-          text: entry.userText,
-          status: 'succeeded',
-          executionId,
-          createdAt
-        });
-        appendUiRecord(
-          chatId,
-          'input.submitted',
-          {
-            inputId,
-            kind: 'message',
-            text: entry.userText,
-            queueOrder: record.queueOrder
-          },
-          { executionId, createdAt }
-        );
-        appendUiRecord(
-          chatId,
-          'input.accepted',
-          { inputId, executionId },
-          { executionId, createdAt }
-        );
-        for (const tool of entry.toolSummaries ?? []) {
-          appendUiRecord(
-            chatId,
-            'tool.start',
-            {
-              toolCallId: tool.callId,
-              name: tool.toolName,
-              input: tool.preview
-            },
-            { executionId, createdAt }
-          );
-          appendUiRecord(
-            chatId,
-            'tool.result',
-            {
-              toolCallId: tool.callId,
-              name: tool.toolName,
-              output: tool.preview,
-              ok: tool.status !== 'failed'
-            },
-            { executionId, createdAt }
-          );
-        }
-        appendUiRecord(
-          chatId,
-          'terminal',
-          { outcome: 'succeeded', text: entry.assistantText },
-          { executionId, createdAt }
-        );
-        appendUiRecord(
-          chatId,
-          'input.finished',
-          { inputId, executionId, state: 'succeeded' },
-          { executionId, createdAt }
-        );
-      }
-    } finally {
-      recordStore.markInitialized(chatId);
-    }
-  };
-
   const ensureUiRecords = async (session: AgentSession): Promise<ChatMetadata> => {
     const metadata = ensureMetadataForState(session.state);
-    await backfillUiRecords(session.id, session, metadata);
+    await recordStore.ensureHydrated(session.id);
     return metadata;
   };
 
@@ -1794,7 +1702,25 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       } catch {
         // UI record projection is best effort; hub events remain authoritative.
       }
-      hub.append({ ...(event as unknown as Record<string, unknown>), sessionId: session.id });
+      if (event.kind === 'user_question') {
+        hub.append({
+          kind: 'ask_user_requested',
+          requestId: event.requestId,
+          sessionId: session.id,
+          questions: event.questions
+        });
+        publishUi('chats.changed', { chatId: session.id });
+      } else if (event.kind === 'user_question_resolved') {
+        hub.append({
+          kind: 'ask_user_resolved',
+          requestId: event.requestId,
+          sessionId: session.id
+        });
+        publishUi('chats.changed', { chatId: session.id });
+      }
+      if (event.kind !== 'session_updated') {
+        hub.append({ ...(event as unknown as Record<string, unknown>), sessionId: session.id });
+      }
     });
     unsubscribers.set(session.id, unsubscribe);
     return session;
@@ -1807,6 +1733,23 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     if (!state) throw notFound(`Chat session not found: ${sessionId}`, 'chat_not_found');
     const session = await workspace.openSession({ sessionId });
     return attachSession(session);
+  };
+
+  const pendingQuestionsFor = (
+    session: AgentSession
+  ): Array<{
+    readonly requestId: string;
+    readonly sessionId: string;
+    readonly questions: readonly unknown[];
+    readonly createdAt: string;
+  }> => {
+    if (typeof session.listPendingQuestions !== 'function') return [];
+    return session.listPendingQuestions().map((entry) => ({
+      requestId: entry.requestId,
+      sessionId: entry.sessionId,
+      questions: entry.questions,
+      createdAt: entry.createdAt
+    }));
   };
 
   const replaceSessionWithState = async (
@@ -2019,24 +1962,6 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       maybeStartNextQueuedUiInput(session);
     })();
   };
-
-  const unsubscribeAskRequest = askUserBroker.onRequest((request) => {
-    const hub = ensureHub(request.sessionId);
-    hub.append({
-      kind: 'ask_user_requested',
-      requestId: request.requestId,
-      sessionId: request.sessionId,
-      questions: request.questions
-    });
-  });
-  const unsubscribeAskResolved = askUserBroker.onResolved((event) => {
-    const hub = ensureHub(event.sessionId);
-    hub.append({
-      kind: 'ask_user_resolved',
-      requestId: event.requestId,
-      sessionId: event.sessionId
-    });
-  });
 
   const sendMessage: ChatCoordinationPort['sendMessage'] = async (
     chatId,
@@ -2276,6 +2201,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       // Best-effort snapshot cleanup.
     }
     const clearedParentIds = metadataStore.clearParentReferences(id);
+    await flushSessionMeta();
     if (metadataSnapshot.unbound) {
       const unboundDir = path.join(dataDir, 'l4', 'unbound', id);
       try {
@@ -2609,6 +2535,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
               ? parseAutonomyMode(body.autonomyMode)
               : null
         });
+        await flushSessionMeta();
         let initialInputId: string | undefined;
         if (shouldLaunchInitial) {
           const prepared = await prepareUploadedInput({
@@ -2657,7 +2584,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           return wrapUiData(buildUiChat(session.state, metadata, isRunning(id)));
         }
         const ledger = await session.readLedger();
-        const pending = askUserBroker.getPending(id);
+        const pending = pendingQuestionsFor(session);
         return {
           chat: buildSummary(session.state, metadata, isRunning(id)),
           state: publicSessionState(session.state, metadata),
@@ -2666,6 +2593,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           latestEventSeq: ensureHub(id).nextSeq - 1,
           pendingAskUser: pending[0] ?? null,
           pendingAskUsers: pending,
+          pendingQuestions: pending,
           queuedInputs: session.state.queuedInputs,
           chatMetadata: metadata,
           forkContext: metadata.forkContext ?? null
@@ -2811,6 +2739,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           patch.unreadCompletedAt = now;
         }
         const metadata = metadataStore.upsert(id, patch);
+        await flushSessionMeta();
         const summary = buildSummary(session.state, metadata, isRunning(id));
         ensureHub(id).append({
           kind: 'chat_updated',
@@ -2979,6 +2908,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           );
         }
         const session = await ensureSession(id);
+        await ensureUiRecords(session);
         const body = optionalRecord(request.body);
         const rawCommand = body.command ?? body.cmd;
         if (typeof rawCommand !== 'string' || rawCommand.trim().length === 0) {
@@ -3038,6 +2968,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         };
         metadataStore.appendShellRecord(id, record);
         const updatedMeta = metadataStore.upsert(id, { updatedAt: completedAt });
+        await flushSessionMeta();
+        appendUiRecord(id, 'chat.shell_command', { ...record }, { createdAt: completedAt });
         ensureHub(id).append({
           kind: 'shell_command_completed',
           sessionId: id,
@@ -3107,6 +3039,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           });
         }
         metadataStore.upsert(id, { updatedAt: now });
+        await flushSessionMeta();
 
         const hub = ensureHub(id);
         if (!isRunning(id)) {
@@ -3455,6 +3388,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           throw badRequest('customPrompt must be a string');
         }
         const ui = isUiClientRequest(request);
+        if (ui) await ensureUiRecords(session);
         const inputId = randomUUID();
         const executionId = `exec_${randomUUID()}`;
         if (ui) {
@@ -3485,6 +3419,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           ...(typeof body.customPrompt === 'string' ? { customPrompt: body.customPrompt } : {})
         });
         metadataStore.upsert(id, { updatedAt: session.state.updatedAt });
+        await flushSessionMeta();
         if (ui) {
           const outcome: UiInputStatus = result.accepted ? 'succeeded' : 'failed';
           appendUiRecord(
@@ -3530,24 +3465,66 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         return { blobId, content };
       });
 
-      app.post('/api/chats/:id/ask-user/:requestId', async (request) => {
+      app.get('/api/chats/:id/questions', async (request) => {
         const id = requireParam(request.params, 'id');
-        const requestId = requireParam(request.params, 'requestId');
-        await ensureSession(id);
-        const body = asRecord(request.body);
+        const session = await ensureSession(id);
+        const pending = pendingQuestionsFor(session);
+        const payload = {
+          sessionId: id,
+          pendingQuestions: pending,
+          questions: pending,
+          pendingAskUser: pending[0] ?? null,
+          pendingAskUsers: pending
+        };
+        return isUiClientRequest(request) ? wrapUiData(payload) : payload;
+      });
+
+      const answerAskUser = async (
+        id: string,
+        requestId: string,
+        rawBody: unknown
+      ): Promise<Record<string, unknown>> => {
+        const session = await ensureSession(id);
+        const body = asRecord(rawBody);
         if (typeof body.answers !== 'object' || body.answers === null || Array.isArray(body.answers)) {
           throw badRequest('answers must be an object');
         }
-        const answers = body.answers as AskUserAnswers;
-        const resolved = askUserBroker.resolve(id, requestId, answers);
+        const answers = body.answers as UserQuestionAnswers;
+        const resolved = await session.replyUserQuestion(requestId, answers);
         if (!resolved) {
+          const pending =
+            typeof session.listPendingQuestions === 'function'
+              ? session.listPendingQuestions()
+              : [];
+          if (pending.some((entry) => entry.requestId === requestId)) {
+            throw conflict(
+              `Pending ask_user request ${requestId} for session ${id} cannot be completed`,
+              'ask_user_conflict'
+            );
+          }
           throw notFound(
             `No pending ask_user request ${requestId} for session ${id}`,
             'ask_user_not_found'
           );
         }
         return { ok: true, sessionId: id, requestId };
-      });
+      };
+
+      app.post('/api/chats/:id/ask-user/:requestId', async (request) =>
+        answerAskUser(
+          requireParam(request.params, 'id'),
+          requireParam(request.params, 'requestId'),
+          request.body
+        )
+      );
+
+      app.post('/api/chats/:id/questions/:requestId', async (request) =>
+        answerAskUser(
+          requireParam(request.params, 'id'),
+          requireParam(request.params, 'requestId'),
+          request.body
+        )
+      );
 
       app.post('/api/chats/:id/archive', async (request) => {
         const id = requireParam(request.params, 'id');
@@ -3561,6 +3538,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           revision: existing.revision + 1,
           updatedAt: now
         });
+        await flushSessionMeta();
         const summary = buildSummary(session.state, metadata, isRunning(id));
         ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
         publishUi('chats.changed', { chatId: id });
@@ -3579,6 +3557,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           revision: existing.revision + 1,
           updatedAt: now
         });
+        await flushSessionMeta();
         const summary = buildSummary(session.state, metadata, isRunning(id));
         ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
         publishUi('chats.changed', { chatId: id });
@@ -3601,6 +3580,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           revision: existing.revision + 1,
           updatedAt: now
         });
+        await flushSessionMeta();
         const summary = buildSummary(session.state, metadata, isRunning(id));
         ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
         publishUi('chat.metadata_updated', { chatId: id });
@@ -3652,6 +3632,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           publishUi('chat.metadata_updated', { chatId: id });
           publishUi('chats.changed', { chatId: id });
         }
+        if (changed) await flushSessionMeta();
         return wrapUiData({ title: finalMetadata.title, changed });
       });
 
@@ -3702,6 +3683,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           revision: existing.revision + 1,
           updatedAt: now
         });
+        await flushSessionMeta();
         const summary = buildSummary(session.state, metadata, false);
         ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
         publishUi('chats.changed', { chatId: id });
@@ -3790,6 +3772,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           revision: existing.revision + 1,
           updatedAt: now
         });
+        await flushSessionMeta();
         const summary = buildSummary(session.state, metadata, isRunning(id));
         ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
         publishUi('chat.metadata_updated', { chatId: id });
@@ -3862,6 +3845,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           revision: existing.revision + 1,
           updatedAt: now
         });
+        await flushSessionMeta();
         appendUiRecord(id, 'directory.changed', {
           fromDirectory,
           toDirectory: nextWorkspaceCwd
@@ -4024,7 +4008,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       app.patch('/api/chats/:id/inputs/:inputId', async (request) => {
         const id = requireParam(request.params, 'id');
         const inputId = requireParam(request.params, 'inputId');
-        await ensureSession(id);
+        const session = await ensureSession(id);
+        await ensureUiRecords(session);
         const body = optionalRecord(request.body);
         if (typeof body.text !== 'string' || body.text.trim().length === 0) {
           throw badRequest('text must be a non-empty string');
@@ -4046,7 +4031,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       app.post('/api/chats/:id/inputs/:inputId/withdraw', async (request) => {
         const id = requireParam(request.params, 'id');
         const inputId = requireParam(request.params, 'inputId');
-        await ensureSession(id);
+        const session = await ensureSession(id);
+        await ensureUiRecords(session);
         const existing = recordStore.getInput(id, inputId);
         if (!existing) throw notFound(`Input not found: ${inputId}`, 'input_not_found');
         if (existing.status !== 'queued') {
@@ -4061,6 +4047,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         const id = requireParam(request.params, 'id');
         const inputId = requireParam(request.params, 'inputId');
         const session = await ensureSession(id);
+        await ensureUiRecords(session);
         const existing = recordStore.getInput(id, inputId);
         if (!existing) throw notFound(`Input not found: ${inputId}`, 'input_not_found');
         if (existing.status !== 'queued') {
@@ -4079,6 +4066,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           if (latestMeta?.queuePaused) {
             metadataStore.upsert(id, { queuePaused: false });
           }
+          await flushSessionMeta();
         }
         await startUiInputRecord(session, existing);
         const latest = recordStore.getInput(id, inputId) ?? existing;
@@ -4088,6 +4076,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       app.post('/api/chats/:id/stop', async (request) => {
         const id = requireParam(request.params, 'id');
         const session = await ensureSession(id);
+        await ensureUiRecords(session);
         await session.interrupt();
         const metadata = ensureMetadataForState(session.state);
         const queued = recordStore
@@ -4100,6 +4089,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           revision: metadata.revision + 1,
           updatedAt: now
         });
+        await flushSessionMeta();
         if (queuePaused) appendUiRecord(id, 'queue.paused', { queuedCount: queued.length });
         publishUi('chats.changed', { chatId: id });
         return wrapUiData({ stopped: true, queuePaused: next.queuePaused });
@@ -4108,6 +4098,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       app.post('/api/chats/:id/resume', async (request) => {
         const id = requireParam(request.params, 'id');
         const session = await ensureSession(id);
+        await ensureUiRecords(session);
         const metadata = ensureMetadataForState(session.state);
         const now = new Date().toISOString();
         const next = metadataStore.upsert(id, {
@@ -4115,6 +4106,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           revision: metadata.revision + 1,
           updatedAt: now
         });
+        await flushSessionMeta();
         appendUiRecord(id, 'queue.resumed', {});
         publishUi('chats.changed', { chatId: id });
         if (!isRunning(id)) {
@@ -4141,6 +4133,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           );
         }
         const session = await ensureSession(id);
+        await ensureUiRecords(session);
         const body = optionalRecord(request.body);
         const rawCommand = body.command ?? body.cmd;
         if (typeof rawCommand !== 'string' || rawCommand.trim().length === 0) {
@@ -4182,6 +4175,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         };
         metadataStore.appendShellRecord(id, record);
         metadataStore.upsert(id, { updatedAt: completedAt });
+        await flushSessionMeta();
         appendUiRecord(id, 'chat.shell_command', { ...record }, { createdAt: completedAt });
         publishUi('chats.changed', { chatId: id });
         return wrapUiData(record);
@@ -4640,8 +4634,6 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      unsubscribeAskRequest();
-      unsubscribeAskResolved();
       for (const unsubscribe of unsubscribers.values()) {
         try {
           unsubscribe();

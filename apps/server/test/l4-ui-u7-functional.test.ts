@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSideraServer, type SideraServerInstance } from '../src/index.js';
 import { createSharesModule } from '../src/modules/shares/index.js';
 import type { ChatCoordinationPort } from '../src/shared/chat-bridge.js';
-import type { ChatMetadataStore } from '../src/shared/chat-metadata-store.js';
+import type { ChatMetadataStore } from '../src/shared/session-meta-ports.js';
 import type { KeepAwakeRunner } from '../src/modules/remote-access/index.js';
 import {
   cleanupTempDirs,
