@@ -40,6 +40,7 @@ export interface AssignAndWakeTaskInput {
   readonly baseDir?: string;
   readonly isolation?: 'shared' | 'worktree';
   readonly branchName?: string;
+  readonly baseBranch?: string;
   readonly parentPermissions?: PermissionPolicy;
 }
 

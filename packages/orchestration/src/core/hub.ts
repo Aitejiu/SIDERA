@@ -1482,7 +1482,8 @@ class OrchestrationRunImpl implements OrchestrationRun {
         ownerId: input.seatId,
         isolation: input.isolation,
         access,
-        ...(input.branchName !== undefined ? { branchName: input.branchName } : {})
+        ...(input.branchName !== undefined ? { branchName: input.branchName } : {}),
+        ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {})
       });
       worktreeLeaseId = lease.leaseId;
       acquiredLeaseId = lease.leaseId;

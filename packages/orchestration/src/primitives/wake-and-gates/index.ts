@@ -59,8 +59,19 @@ function requireNonEmpty(value: unknown, field: string): string {
 function cloneGate(gate: DecisionGate): DecisionGate {
   return {
     ...gate,
-    ...(gate.options ? { options: [...gate.options] } : {})
+    ...(gate.options ? { options: [...gate.options] } : {}),
+    ...(gate.metadata !== undefined ? { metadata: { ...gate.metadata } } : {})
   };
+}
+
+function validateMetadataInput(
+  metadata: unknown
+): Readonly<Record<string, unknown>> | undefined {
+  if (metadata === undefined || metadata === null) return undefined;
+  if (typeof metadata !== 'object' || Array.isArray(metadata)) {
+    throw new OrchestrationValidationError('metadata must be a plain object');
+  }
+  return { ...(metadata as Record<string, unknown>) };
 }
 
 function cloneWake(item: WakeItem): WakeItem {
@@ -168,6 +179,7 @@ export function createGateAndWakeManager(
         if (input.options !== undefined) {
           for (const option of input.options) requireNonEmpty(option, 'options[]');
         }
+        const metadata = validateMetadataInput(input.metadata);
         const snapshot = await loadSnapshot();
         const now = new Date().toISOString();
         const gate: DecisionGate = {
@@ -179,6 +191,7 @@ export function createGateAndWakeManager(
             ? { requestedBySeatId: input.requestedBySeatId }
             : {}),
           ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+          ...(metadata !== undefined ? { metadata } : {}),
           status: 'pending',
           createdAt: now
         };

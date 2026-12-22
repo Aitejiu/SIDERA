@@ -290,6 +290,32 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
         if (input.access !== 'read-only' && input.access !== 'full-access') {
           throw new OrchestrationValidationError(`Unsupported access: ${String(input.access)}`);
         }
+        let startPoint = 'HEAD';
+        if (input.baseBranch !== undefined) {
+          if (
+            typeof input.baseBranch !== 'string' ||
+            input.baseBranch.trim().length === 0 ||
+            input.baseBranch.includes('\0') ||
+            input.baseBranch.trim().startsWith('-')
+          ) {
+            throw new OrchestrationValidationError(
+              'baseBranch must be a valid non-flag Git revision'
+            );
+          }
+          startPoint = input.baseBranch.trim();
+        }
+        if (input.branchName !== undefined) {
+          if (
+            typeof input.branchName !== 'string' ||
+            input.branchName.trim().length === 0 ||
+            input.branchName.includes('\0') ||
+            input.branchName.trim().startsWith('-')
+          ) {
+            throw new OrchestrationValidationError(
+              'branchName must be a valid non-flag Git branch name'
+            );
+          }
+        }
         const resolvedBase = path.resolve(rawBaseDir);
         let lstat: fs.Stats;
         try {
@@ -360,8 +386,8 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
           fs.mkdirSync(worktreesRoot, { recursive: true, mode: 0o700 });
           worktreeDir = path.join(worktreesRoot, leaseId);
           const args = input.branchName
-            ? ['worktree', 'add', '-b', input.branchName, worktreeDir, 'HEAD']
-            : ['worktree', 'add', '--detach', worktreeDir, 'HEAD'];
+            ? ['worktree', 'add', '-b', input.branchName, worktreeDir, startPoint]
+            : ['worktree', 'add', '--detach', worktreeDir, startPoint];
           try {
             runGit(repoRoot, args);
           } catch (err) {
@@ -387,6 +413,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
           isolation: input.isolation,
           access: input.access,
           ...(input.branchName !== undefined ? { branchName: input.branchName } : {}),
+          ...(input.baseBranch !== undefined ? { baseBranch: startPoint } : {}),
           ...(worktreeDir !== undefined ? { worktreeDir } : {}),
           status: 'active',
           createdAt

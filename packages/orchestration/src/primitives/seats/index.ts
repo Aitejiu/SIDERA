@@ -111,8 +111,19 @@ function cloneSeat(seat: SeatDefinition): SeatDefinition {
           }
         }
       : {}),
-    ...(seat.authority ? { authority: { ...seat.authority } } : {})
+    ...(seat.authority ? { authority: { ...seat.authority } } : {}),
+    ...(seat.metadata !== undefined ? { metadata: { ...seat.metadata } } : {})
   };
+}
+
+function validateMetadataInput(
+  metadata: unknown
+): Readonly<Record<string, unknown>> | undefined {
+  if (metadata === undefined || metadata === null) return undefined;
+  if (typeof metadata !== 'object' || Array.isArray(metadata)) {
+    throw new OrchestrationValidationError('metadata must be a plain object');
+  }
+  return { ...(metadata as Record<string, unknown>) };
 }
 
 function validateMaxConcurrent(value: number): number {
@@ -170,6 +181,7 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
     }
     if (patch.name !== undefined) requireNonEmpty(patch.name, 'name');
     if (patch.runtimeId !== undefined) requireNonEmpty(patch.runtimeId, 'runtimeId');
+    const patchMetadata = validateMetadataInput(patch.metadata);
     const maxConcurrent =
       patch.maxConcurrent !== undefined
         ? validateMaxConcurrent(patch.maxConcurrent)
@@ -186,6 +198,7 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
       onHold: patch.onHold ?? existing.onHold,
       ...(patch.permissions !== undefined ? { permissions: patch.permissions } : {}),
       ...(patch.authority !== undefined ? { authority: patch.authority } : {}),
+      ...(patchMetadata !== undefined ? { metadata: patchMetadata } : {}),
       updatedAt: new Date().toISOString()
     };
     seats[id] = seat;
@@ -201,6 +214,7 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
       const runtimeId = requireNonEmpty(input.runtimeId, 'runtimeId');
       const maxConcurrent = validateMaxConcurrent(input.maxConcurrent ?? 1);
       const onHold = input.onHold ?? false;
+      const inputMetadata = validateMetadataInput(input.metadata);
       const seats = await loadSeats();
       const existing = seats[seatId];
       const now = new Date().toISOString();
@@ -239,6 +253,11 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
           ? { authority: input.authority }
           : existing?.authority !== undefined
             ? { authority: existing.authority }
+            : {}),
+        ...(inputMetadata !== undefined
+          ? { metadata: inputMetadata }
+          : existing?.metadata !== undefined
+            ? { metadata: { ...existing.metadata } }
             : {}),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now

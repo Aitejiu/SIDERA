@@ -32,6 +32,7 @@ export interface SeatDefinition {
   readonly onHold: boolean;
   readonly permissions?: PermissionPolicy;
   readonly authority?: AuthorityPolicy;
+  readonly metadata?: Readonly<Record<string, unknown>>;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -48,6 +49,7 @@ export interface RegisterSeatInput {
   readonly onHold?: boolean;
   readonly permissions?: PermissionPolicy;
   readonly authority?: AuthorityPolicy;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export type UpdateSeatPatch = Partial<RegisterSeatInput>;
@@ -188,6 +190,7 @@ export interface TaskRecord {
   readonly reviewSummary?: string;
   readonly completedAt?: string;
   readonly reopenedAt?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface CreateTaskInput {
@@ -197,6 +200,7 @@ export interface CreateTaskInput {
   readonly deps?: readonly string[];
   readonly assigneeSeatId?: string;
   readonly requiresReview?: boolean;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface UpdateTaskPatch {
@@ -207,6 +211,7 @@ export interface UpdateTaskPatch {
   readonly requiresReview?: boolean;
   readonly status?: TaskStatus;
   readonly blockedByGateId?: string | null;
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface UpdateTaskOptions {
@@ -288,6 +293,7 @@ export interface AcquireWorkspaceInput {
   readonly isolation: WorkspaceIsolation;
   readonly access: WorkspaceAccess;
   readonly branchName?: string;
+  readonly baseBranch?: string;
 }
 
 export interface WorkspaceLease {
@@ -298,6 +304,7 @@ export interface WorkspaceLease {
   readonly isolation: WorkspaceIsolation;
   readonly access: WorkspaceAccess;
   readonly branchName?: string;
+  readonly baseBranch?: string;
   readonly worktreeDir?: string;
   readonly status: 'active' | 'released';
   readonly worktreeFate?: 'removed' | 'kept' | 'kept_dirty';
@@ -335,6 +342,7 @@ export interface OpenGateInput {
   readonly options?: readonly string[];
   readonly requestedBySeatId?: string;
   readonly taskId?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface DecisionGate {
@@ -344,6 +352,7 @@ export interface DecisionGate {
   readonly options?: readonly string[];
   readonly requestedBySeatId?: string;
   readonly taskId?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
   readonly status: GateStatus;
   readonly resolution?: string;
   readonly chosenOption?: string;

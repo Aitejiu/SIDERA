@@ -94,8 +94,24 @@ function cloneTask(task: TaskRecord): TaskRecord {
   return {
     ...task,
     deps: [...task.deps],
-    ...(task.artifacts ? { artifacts: [...task.artifacts] } : {})
+    ...(task.artifacts ? { artifacts: [...task.artifacts] } : {}),
+    ...(task.metadata !== undefined ? { metadata: { ...task.metadata } } : {})
   };
+}
+
+function validateMetadataInput(
+  metadata: unknown
+): Readonly<Record<string, unknown>> | undefined {
+  if (metadata === undefined || metadata === null) return undefined;
+  if (typeof metadata !== 'object' || Array.isArray(metadata)) {
+    throw new OrchestrationValidationError('metadata must be a plain object');
+  }
+  return { ...(metadata as Record<string, unknown>) };
+}
+
+function omitMetadata(task: TaskRecord): TaskRecord {
+  const { metadata: _metadata, ...rest } = task;
+  return rest;
 }
 
 function cloneDispatch(dispatch: DispatchLease): DispatchLease {
@@ -311,6 +327,7 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
           throw new OrchestrationConflictError(`Task already exists: ${taskId}`);
         }
         const deps = validateDeps(taskId, input.deps ?? [], snapshot.tasks);
+        const metadata = validateMetadataInput(input.metadata);
         const now = new Date().toISOString();
         const status: TaskStatus =
           deps.every((dep) => snapshot.tasks[dep]?.status === 'completed') ? 'ready' : 'pending';
@@ -326,7 +343,8 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
           status,
           revision: 1,
           createdAt: now,
-          updatedAt: now
+          updatedAt: now,
+          ...(metadata !== undefined ? { metadata } : {})
         };
         snapshot.tasks[taskId] = task;
         await saveSnapshot(snapshot);
@@ -373,6 +391,7 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
         } else {
           nextStatus = existing.status;
         }
+        const patchMetadata = validateMetadataInput(patch.metadata);
         const now = new Date().toISOString();
         let updated: TaskRecord = {
           ...existing,
@@ -393,12 +412,14 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
               ? {}
               : { blockedByGateId: patch.blockedByGateId }
             : {}),
+          ...(patchMetadata !== undefined ? { metadata: patchMetadata } : {}),
           ...(nextStatus === 'completed' && existing.status !== 'completed'
             ? { completedAt: now }
             : {})
         };
         if (patch.assigneeSeatId === null) updated = omitAssignee(updated);
         if (patch.blockedByGateId === null) updated = omitBlockedByGate(updated);
+        if (patch.metadata === null) updated = omitMetadata(updated);
         snapshot.tasks[taskId] = updated;
         const unlocked =
           nextStatus === 'completed' && existing.status !== 'completed'
