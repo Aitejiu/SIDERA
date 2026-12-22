@@ -209,24 +209,15 @@ describe('L4-UI-U4 live Codex models, execution defaults, tracked orchestration 
     expect(firstManager.statusCode).toBe(200);
     const managerChatId = firstManager.json().chatId as string;
 
-    const configRes = await app.inject({
-      method: 'POST',
-      url: '/api/runtime-configs',
-      payload: {
-        name: 'Codex XHigh',
-        runtimeId: 'codex',
-        model: { providerId: 'openai', modelId: 'gpt-6-luna' },
-        thinking: { variant: 'xhigh' }
-      }
-    });
-    expect(configRes.statusCode).toBe(200);
-    const configId = configRes.json().data.runtimeConfigId as string;
-
     const patchManager = await app.inject({
       method: 'PATCH',
       url: '/api/roles/manager',
       headers: UI,
-      payload: { runtimeConfigId: configId }
+      payload: {
+        runtimeId: 'codex',
+        model: { providerId: 'openai', modelId: 'gpt-6-luna' },
+        thinking: { variant: 'xhigh' }
+      }
     });
     expect(patchManager.statusCode, patchManager.body).toBe(200);
 
@@ -244,7 +235,9 @@ describe('L4-UI-U4 live Codex models, execution defaults, tracked orchestration 
           id: def.id,
           name: def.name,
           description: def.name,
-          runtimeConfigId: configId,
+          runtimeId: 'codex',
+          model: { providerId: 'openai', modelId: 'gpt-6-luna' },
+          thinking: { variant: 'xhigh' },
           permissionMode: def.permissionMode
         }
       });
@@ -252,7 +245,9 @@ describe('L4-UI-U4 live Codex models, execution defaults, tracked orchestration 
       expect(roleRes.json().data).toMatchObject({
         roleId: def.id,
         name: def.name,
-        runtimeConfigId: configId
+        runtimeId: 'codex',
+        model: { providerId: 'openai', modelId: 'gpt-6-luna' },
+        thinking: { variant: 'xhigh' }
       });
     }
 

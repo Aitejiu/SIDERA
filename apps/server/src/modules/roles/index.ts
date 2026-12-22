@@ -613,8 +613,33 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
   const uiRole = async (profile: AgentProfile): Promise<Record<string, unknown>> => {
     const config = ensureRuntimeConfigForProfile(profile);
     const metadata = metadataStore.get(profile.id);
-    const runtimeConfigId =
-      metadata.runtimeConfigId ?? config?.runtimeConfigId ?? `rcfg_${profile.id}`;
+    const runtimeId = profile.preferredRuntimeId ?? config?.runtimeId ?? defaultRuntimeId;
+    const authSource =
+      (profile.metadata?.authSource === 'workbench_credential'
+        ? 'workbench_credential'
+        : config?.authSource) ?? 'native_current';
+    const credentialIds = Array.isArray(profile.metadata?.credentialIds)
+      ? (profile.metadata.credentialIds as unknown[]).filter(
+          (entry): entry is string => typeof entry === 'string'
+        )
+      : config?.credentialIds
+        ? [...config.credentialIds]
+        : [];
+    const effectiveModel =
+      metadata.model !== undefined
+        ? metadata.model
+        : (config?.model ??
+          (profile.preferredModel
+            ? {
+                ...(profile.preferredProviderId ? { providerId: profile.preferredProviderId } : {}),
+                modelId: profile.preferredModel
+              }
+            : null));
+    const effectiveThinking =
+      metadata.thinking !== undefined
+        ? metadata.thinking
+        : (config?.thinking ??
+          (profile.preferredEffort ? { variant: profile.preferredEffort } : null));
     const resources = [
       ...(profile.skillSlugs ?? []).map((slug) => ({ resourceId: `skill:${slug}`, revision: 1 })),
       ...(profile.mcpServerNames ?? []).map((name) => ({ resourceId: `mcp:${name}`, revision: 1 })),
@@ -628,15 +653,15 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
       avatar: profile.avatar ?? null,
       archived: metadata.archived === true || metadata.ephemeral?.archived === true,
       revision: metadata.revision ?? 1,
-      runtimeConfigId,
+      runtimeId,
+      authSource,
+      credentialIds,
       resources,
       permissionMode: l2PermissionToUi(profile.permissions?.mode),
       studioAuthority: metadata.studioAuthority === true,
-      model: metadata.model ?? null,
-      thinking: metadata.thinking ?? null,
-      runnable: Boolean(
-        runtimeConfigStore?.get(runtimeConfigId)?.runtimeId ?? profile.preferredRuntimeId
-      ),
+      model: effectiveModel ?? null,
+      thinking: effectiveThinking ?? null,
+      runnable: Boolean(profile.preferredRuntimeId ?? config?.runtimeId),
       ...(metadata.ephemeral ? { ephemeral: { ...metadata.ephemeral } } : {})
     };
   };
@@ -703,14 +728,34 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
           : typeof rawBody.systemPrompt === 'string'
             ? rawBody.systemPrompt
             : existing?.appendSystemPrompt;
-    const existingMetadata = metadataStore.get(roleId);
-    const requestedRuntimeConfigId =
-      typeof rawBody.runtimeConfigId === 'string' && rawBody.runtimeConfigId.trim().length > 0
-        ? rawBody.runtimeConfigId.trim()
-        : existingMetadata.runtimeConfigId;
-    const cfg = requestedRuntimeConfigId
-      ? runtimeConfigStore?.get(requestedRuntimeConfigId) ?? null
-      : null;
+    const runtimeFieldProvided = Object.hasOwn(rawBody, 'runtimeId') || Object.hasOwn(rawBody, 'preferredRuntimeId');
+    let preferredRuntimeId: string | undefined = existing?.preferredRuntimeId;
+    if (runtimeFieldProvided) {
+      const rawRuntime = Object.hasOwn(rawBody, 'runtimeId')
+        ? rawBody.runtimeId
+        : rawBody.preferredRuntimeId;
+      if (typeof rawRuntime !== 'string' || rawRuntime.trim().length === 0) {
+        throw badRequest('runtimeId must be a non-empty string');
+      }
+      preferredRuntimeId = rawRuntime.trim();
+    }
+    let authSourcePatch: 'native_current' | 'workbench_credential' | undefined;
+    if (Object.hasOwn(rawBody, 'authSource') && rawBody.authSource !== undefined) {
+      if (rawBody.authSource !== 'native_current' && rawBody.authSource !== 'workbench_credential') {
+        throw badRequest('authSource must be native_current or workbench_credential');
+      }
+      authSourcePatch = rawBody.authSource;
+    }
+    let credentialIdsPatch: string[] | undefined;
+    if (Object.hasOwn(rawBody, 'credentialIds') && rawBody.credentialIds !== undefined) {
+      if (
+        !Array.isArray(rawBody.credentialIds) ||
+        rawBody.credentialIds.some((entry) => typeof entry !== 'string')
+      ) {
+        throw badRequest('credentialIds must be an array of strings');
+      }
+      credentialIdsPatch = [...(rawBody.credentialIds as string[])];
+    }
     let normalizedModel: { readonly providerId?: string; readonly modelId: string } | null | undefined;
     if (Object.hasOwn(rawBody, 'model')) {
       normalizedModel = normalizeUiModel(rawBody.model);
@@ -718,15 +763,6 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         throw badRequest('model must be an object with modelId or null');
       }
     }
-    const explicitPreferredRuntime =
-      typeof rawBody.preferredRuntimeId === 'string' &&
-      rawBody.preferredRuntimeId.trim().length > 0
-        ? rawBody.preferredRuntimeId.trim()
-        : undefined;
-    const preferredRuntimeId =
-      explicitPreferredRuntime ??
-      cfg?.runtimeId ??
-      existing?.preferredRuntimeId;
     const explicitPreferredModel =
       typeof rawBody.preferredModel === 'string' && rawBody.preferredModel.trim().length > 0
         ? rawBody.preferredModel.trim()
@@ -736,8 +772,8 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
       (Object.hasOwn(rawBody, 'model')
         ? normalizedModel === null
           ? undefined
-          : (normalizedModel?.modelId ?? cfg?.model?.modelId)
-        : (cfg?.model?.modelId ?? existing?.preferredModel));
+          : normalizedModel?.modelId
+        : existing?.preferredModel);
     const preferredProviderId =
       explicitPreferredModel !== undefined
         ? undefined
@@ -746,22 +782,19 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
             ? undefined
             : normalizedModel !== undefined
               ? normalizedModel.providerId
-              : cfg?.model?.providerId
-          : (cfg?.model?.providerId ?? existing?.preferredProviderId);
+              : undefined
+          : existing?.preferredProviderId;
     const normalizedThinking = Object.hasOwn(rawBody, 'thinking')
       ? normalizeUiThinking(rawBody.thinking)
       : undefined;
     if (Object.hasOwn(rawBody, 'thinking') && normalizedThinking === undefined) {
       throw badRequest('thinking must be an object or null');
     }
-    const preferredEffort =
-      Object.hasOwn(rawBody, 'thinking')
-        ? normalizedThinking === null
-          ? undefined
-          : normalizedThinking && normalizedThinking.variant
-            ? normalizedThinking.variant
-            : (cfg?.thinking?.variant ?? existing?.preferredEffort)
-        : (cfg?.thinking?.variant ?? existing?.preferredEffort);
+    const preferredEffort = Object.hasOwn(rawBody, 'thinking')
+      ? normalizedThinking === null
+        ? undefined
+        : (normalizedThinking?.variant ?? existing?.preferredEffort)
+      : existing?.preferredEffort;
     const profile: AgentProfile = {
       id: roleId,
       name,
@@ -792,19 +825,8 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
     };
     let metadataPatch: RoleMetadataPatch = {
       ...(memoryConnectionIds !== undefined ? { memoryConnectionIds } : {}),
-      ...(typeof rawBody.runtimeConfigId === 'string' &&
-      rawBody.runtimeConfigId.trim().length > 0
-        ? { runtimeConfigId: rawBody.runtimeConfigId.trim() }
-        : {}),
-      ...(cfg
-        ? {
-            authSource: cfg.authSource,
-            credentialIds: [...cfg.credentialIds],
-            runtimeConfigName: cfg.name,
-            runtimeConfigDescription: cfg.description,
-            runtimeConfigArchived: cfg.archived
-          }
-        : {})
+      ...(authSourcePatch !== undefined ? { authSource: authSourcePatch } : {}),
+      ...(credentialIdsPatch !== undefined ? { credentialIds: credentialIdsPatch } : {})
     };
     if (normalizedModel !== undefined) {
       metadataPatch = { ...metadataPatch, model: normalizedModel };
@@ -903,151 +925,6 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
     name: 'roles',
 
     register(app: FastifyInstance): void {
-      app.get('/api/runtime-configs', async (request) => {
-        ensureAllRuntimeConfigs();
-        const includeArchived = parseIncludeArchived(request.query);
-        return wrapUiData(runtimeConfigStore?.list(includeArchived) ?? []);
-      });
-
-      app.post('/api/runtime-configs', async (request) => {
-        if (!runtimeConfigStore) {
-          throw badRequest('Runtime config store is unavailable', 'runtime_configs_unavailable');
-        }
-        const body = asRecord(request.body);
-        if (typeof body.runtimeId !== 'string' || body.runtimeId.trim().length === 0) {
-          throw badRequest('runtimeId must be a non-empty string');
-        }
-        if (
-          body.authSource !== undefined &&
-          body.authSource !== 'native_current' &&
-          body.authSource !== 'workbench_credential'
-        ) {
-          throw badRequest('authSource must be native_current or workbench_credential');
-        }
-        if (body.credentialIds !== undefined && !Array.isArray(body.credentialIds)) {
-          throw badRequest('credentialIds must be an array of strings');
-        }
-        const credentialIds = Array.isArray(body.credentialIds)
-          ? body.credentialIds.filter((entry): entry is string => typeof entry === 'string')
-          : [];
-        const model = Object.hasOwn(body, 'model') ? normalizeUiModel(body.model) : undefined;
-        if (Object.hasOwn(body, 'model') && model === undefined) {
-          throw badRequest('model must be an object with modelId or null');
-        }
-        const thinking = Object.hasOwn(body, 'thinking')
-          ? normalizeUiThinking(body.thinking)
-          : undefined;
-        if (Object.hasOwn(body, 'thinking') && thinking === undefined) {
-          throw badRequest('thinking must be an object or null');
-        }
-        const config = runtimeConfigStore.create({
-          runtimeId: body.runtimeId.trim(),
-          ...(typeof body.name === 'string' ? { name: body.name } : {}),
-          ...(typeof body.description === 'string' ? { description: body.description } : {}),
-          ...(body.authSource === 'native_current' || body.authSource === 'workbench_credential'
-            ? { authSource: body.authSource }
-            : {}),
-          credentialIds,
-          ...(model !== undefined ? { model } : {}),
-          ...(thinking !== undefined ? { thinking } : {})
-        });
-        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
-        return wrapUiData(config);
-      });
-
-      app.patch('/api/runtime-configs/:runtimeConfigId', async (request) => {
-        if (!runtimeConfigStore) {
-          throw badRequest('Runtime config store is unavailable', 'runtime_configs_unavailable');
-        }
-        const params = (request.params ?? {}) as { runtimeConfigId?: string };
-        const runtimeConfigId =
-          typeof params.runtimeConfigId === 'string' ? params.runtimeConfigId.trim() : '';
-        if (runtimeConfigId.length === 0) throw badRequest('runtimeConfigId is required');
-        const existing = runtimeConfigStore.get(runtimeConfigId);
-        if (!existing) {
-          throw notFound(`Runtime config not found: ${runtimeConfigId}`, 'runtime_config_not_found');
-        }
-        const body = asRecord(request.body);
-        if (body.expectedRevision !== undefined) {
-          if (
-            typeof body.expectedRevision !== 'number' ||
-            !Number.isInteger(body.expectedRevision) ||
-            body.expectedRevision < 1
-          ) {
-            throw badRequest('expectedRevision must be a positive integer');
-          }
-          if (body.expectedRevision !== existing.revision) {
-            throw conflict(
-              `Runtime config revision conflict: expected ${body.expectedRevision}, current ${existing.revision}`,
-              'revision_conflict'
-            );
-          }
-        }
-        if (
-          body.runtimeId !== undefined &&
-          (typeof body.runtimeId !== 'string' || body.runtimeId.trim().length === 0)
-        ) {
-          throw badRequest('runtimeId must be a non-empty string');
-        }
-        if (
-          body.authSource !== undefined &&
-          body.authSource !== 'native_current' &&
-          body.authSource !== 'workbench_credential'
-        ) {
-          throw badRequest('authSource must be native_current or workbench_credential');
-        }
-        if (body.credentialIds !== undefined && !Array.isArray(body.credentialIds)) {
-          throw badRequest('credentialIds must be an array of strings');
-        }
-        const model = Object.hasOwn(body, 'model') ? normalizeUiModel(body.model) : undefined;
-        if (Object.hasOwn(body, 'model') && model === undefined) {
-          throw badRequest('model must be an object with modelId or null');
-        }
-        const thinking = Object.hasOwn(body, 'thinking')
-          ? normalizeUiThinking(body.thinking)
-          : undefined;
-        if (Object.hasOwn(body, 'thinking') && thinking === undefined) {
-          throw badRequest('thinking must be an object or null');
-        }
-        const updated = runtimeConfigStore.update(runtimeConfigId, {
-          ...(typeof body.name === 'string' ? { name: body.name } : {}),
-          ...(typeof body.description === 'string' ? { description: body.description } : {}),
-          ...(typeof body.runtimeId === 'string' ? { runtimeId: body.runtimeId.trim() } : {}),
-          ...(body.authSource === 'native_current' || body.authSource === 'workbench_credential'
-            ? { authSource: body.authSource }
-            : {}),
-          ...(Array.isArray(body.credentialIds)
-            ? {
-                credentialIds: body.credentialIds.filter(
-                  (entry): entry is string => typeof entry === 'string'
-                )
-              }
-            : {}),
-          ...(Object.hasOwn(body, 'model') ? { model: model ?? null } : {}),
-          ...(Object.hasOwn(body, 'thinking') ? { thinking: thinking ?? null } : {})
-        });
-        if (!updated) {
-          throw notFound(`Runtime config not found: ${runtimeConfigId}`, 'runtime_config_not_found');
-        }
-        if (!metadataFacade) {
-          for (const profile of profiles.listProfiles()) {
-            if (profile.id.startsWith(SHADOW_PROFILE_PREFIX)) continue;
-            if (metadataStore.get(profile.id).runtimeConfigId !== runtimeConfigId) continue;
-            const nextProfile = {
-              ...profile,
-              preferredRuntimeId: updated.runtimeId as AgentProfile['preferredRuntimeId'],
-              ...(updated.model?.modelId ? { preferredModel: updated.model.modelId } : {})
-            };
-            if (!updated.model?.modelId) {
-              delete (nextProfile as { preferredModel?: string }).preferredModel;
-            }
-            profiles.upsertProfile(nextProfile);
-          }
-        }
-        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
-        return wrapUiData(updated);
-      });
-
       app.get('/api/roles', async (request) => {
         ensureAllRuntimeConfigs();
         const visibleProfiles = profiles
@@ -1106,7 +983,9 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
           rawBody.id === undefined ||
           rawBody.resources !== undefined ||
           rawBody.instructions !== undefined ||
-          rawBody.runtimeConfigId !== undefined ||
+          rawBody.runtimeId !== undefined ||
+          rawBody.authSource !== undefined ||
+          rawBody.credentialIds !== undefined ||
           rawBody.permissionMode !== undefined ||
           rawBody.thinking !== undefined ||
           rawBody.model !== undefined;

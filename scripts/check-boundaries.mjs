@@ -17,11 +17,11 @@
 //    - `src/harnesses/<hA>` never imports sibling `src/harnesses/<hB>`
 // 7. L4 Composition Root & Domain-Scoped Layer Access (`apps/server` & `apps/web`):
 //    - `apps/web/**` never imports `@sidera/runtime`, `@sidera/agent`, or `@sidera/orchestration`
-//    - `apps/web/src/panels/<panel>` sibling panels never import each other
+//    - `apps/web/src` root only keeps `main.tsx` + type shims; `shared/**` only imports shared; `panels/<panel>/**` are sibling-isolated and never import `shell/**`; retired `/api/resources` + `/api/runtime-configs` calls are forbidden
 //    - `apps/server/src/modules/<mod>` sibling modules never import each other
 //    - `@sidera/runtime` inside `apps/server/src/**` is ONLY allowed in `composition.ts` and `modules/runtimes/**`,
 //      and `modules/runtimes/**` is strictly forbidden from calling `.openSession(`
-//    - `modules/{chats,roles,skills,connections,resources}/**` only touch `@sidera/agent` (never `@sidera/runtime` or `@sidera/orchestration`)
+//    - `modules/{chats,roles,skills,connections}/**` only touch `@sidera/agent` (never `@sidera/runtime` or `@sidera/orchestration`); legacy `modules/resources` is forbidden
 //    - `modules/task-space/**` only touches `@sidera/orchestration` / `@sidera/agent` (never `@sidera/runtime`)
 //    - `modules/{remote-access,workspace-drawer,workspace-terminal,federation,peer-transfer,shares}/**` are pure L4 peripheral modules (0 `@sidera/*` lower-layer imports)
 import { execFileSync } from 'node:child_process';
@@ -192,6 +192,7 @@ function getHarnessUnit(relFromRuntimeSrc) {
 
 const workspaces = discoverWorkspaces();
 const violations = [];
+const retiredCheckedFiles = new Set();
 let totalFilesChecked = 0;
 
 for (const ws of workspaces) {
@@ -468,6 +469,49 @@ for (const ws of workspaces) {
             `${relRepo}: browser workspace "apps/web" must not import Node SDK "${spec}"; consume typed HTTP/SSE DTOs instead.`
           );
         }
+        if (isSrcFile && spec.startsWith('.')) {
+          const resolvedPath = path.resolve(path.dirname(file), spec);
+          const webSrcDir = path.join(ws.absDir, 'src');
+          const relSrcPath = toPosix(path.relative(webSrcDir, resolvedPath));
+          if (relRepo.startsWith('apps/web/src/shared/')) {
+            if (relSrcPath.startsWith('shell/') || relSrcPath.startsWith('panels/')) {
+              violations.push(
+                `${relRepo}: shared/** must stay pure and cannot import "${spec}" ("src/${relSrcPath}").`
+              );
+            }
+          }
+          const panelMatch = /^apps\/web\/src\/panels\/([^/]+)\//.exec(relRepo);
+          if (panelMatch) {
+            const targetPanel = /^panels\/([^/]+)\//.exec(relSrcPath);
+            if (targetPanel && targetPanel[1] !== panelMatch[1]) {
+              violations.push(
+                `${relRepo}: panel "${panelMatch[1]}" cannot import sibling panel "${targetPanel[1]}" ("src/${relSrcPath}").`
+              );
+            }
+            if (!/\.test\./.test(file) && relSrcPath.startsWith('shell/')) {
+              violations.push(
+                `${relRepo}: panel production code cannot import shell/** ("src/${relSrcPath}"); consume shared/* or ctx slots instead.`
+              );
+            }
+          }
+        }
+        const isTestSource = /\.test\./.test(file);
+        if (!retiredCheckedFiles.has(file)) {
+        retiredCheckedFiles.add(file);
+        for (const line of raw.split(/\r?\n/)) {
+          if (/location\.pathname\.startsWith\(\s*['"]\/runtime-configs['"]\s*\)/.test(line)) continue;
+          if (/\/api\/(?:resources|runtime-configs)/.test(line) && /\.(?:includes|startsWith)\(/.test(line)) continue;
+          if (isTestSource && /expect\(|assert|\.some\(|\.filter\(/.test(line)) continue;
+          const requests =
+            /\b(?:api|useGet|scopedApi|fetch)\s*\([^;]*['"`](?:\/api\/)?(?:resources|runtime-configs)(?:[/?'"`:]|$)/.test(line) ||
+            /['"`]\/api\/(?:resources|runtime-configs)(?:[/?#'"`]|$)/.test(line);
+          if (requests) {
+            violations.push(
+              `${relRepo}: retired /api/resources or /api/runtime-configs call detected; use /api/skills, /api/connections/mcps, or /api/roles instead.`
+            );
+          }
+        }
+        }
       }
 
       if (ws.wsRel === 'apps/server' && isSrcFile) {
@@ -498,7 +542,7 @@ for (const ws of workspaces) {
         }
 
         if (
-          /^modules\/(?:chats|roles|skills|connections|resources)\//.test(relServerSrc) &&
+          /^modules\/(?:chats|roles|skills|connections)\//.test(relServerSrc) &&
           (spec === '@sidera/orchestration' || spec.startsWith('@sidera/orchestration/'))
         ) {
           violations.push(
@@ -578,6 +622,30 @@ for (const ws of workspaces) {
       }
     }
   }
+}
+
+// 9b. L4 web root cleanliness and forbidden legacy server module
+try {
+  const serverResourcesDir = path.join(repoRoot, 'apps/server/src/modules/resources');
+  if (fs.existsSync(serverResourcesDir)) {
+    violations.push(
+      'apps/server/src/modules/resources: legacy mixed resources module must be removed; serve skills/MCP DTOs from modules/skills and modules/connections.'
+    );
+  }
+  const webSrcDir = path.join(repoRoot, 'apps/web/src');
+  if (fs.existsSync(webSrcDir)) {
+    const allowedRootFiles = new Set(['main.tsx', 'semver.d.ts', 'vite-env.d.ts']);
+    for (const entry of fs.readdirSync(webSrcDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (/\.(?:ts|tsx|css)$/.test(entry.name) && !allowedRootFiles.has(entry.name)) {
+        violations.push(
+          `apps/web/src/${entry.name}: apps/web/src root may only keep main.tsx, semver.d.ts, vite-env.d.ts; move panel files under panels/ or shared/.`
+        );
+      }
+    }
+  }
+} catch (err) {
+  violations.push(`apps/web/src: failed to verify root cleanliness (${err.message})`);
 }
 
 // 10. Locked L1 & L2 Freeze Guards (lower layers must remain 0-diff unless explicitly bumped after approved RFC)

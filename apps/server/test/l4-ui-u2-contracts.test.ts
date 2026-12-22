@@ -228,16 +228,17 @@ describe('L4-UI-U2 U1-CR regressions', () => {
 
     const skillCreate = await server.app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/skills',
       headers: { cookie, ...UI },
       remoteAddress,
-      payload: { kind: 'skill', name: 'paired-skill', description: 'Allowed' }
+      payload: { name: 'paired-skill', description: 'Allowed' }
     });
     expect(skillCreate.statusCode).toBe(200);
-    const skillId = skillCreate.json().data.resourceId as string;
+    const skillId = skillCreate.json().data.slug as string;
+    expect(skillCreate.json().data.resourceId).toBe('skill:paired-skill');
     const skillPut = await server.app.inject({
       method: 'PUT',
-      url: `/api/resources/${encodeURIComponent(skillId)}/package`,
+      url: `/api/skills/${encodeURIComponent(skillId)}/package`,
       headers: { cookie, ...UI },
       remoteAddress,
       payload: { package: { files: [{ path: 'SKILL.md', content: '---\nname: paired-skill\ndescription: ok\n---\n' }] } }
@@ -246,10 +247,13 @@ describe('L4-UI-U2 U1-CR regressions', () => {
 
     const mcpCreate = await server.app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/connections/mcps',
       headers: { cookie, ...UI },
       remoteAddress,
-      payload: { kind: 'mcp', name: 'paired-mcp' }
+      payload: {
+        name: 'paired-mcp',
+        package: { transport: 'stdio', command: 'npx' }
+      }
     });
     expect(mcpCreate.statusCode).toBe(403);
     expect(mcpCreate.json().error).toBe('local_owner_required');
@@ -265,12 +269,16 @@ describe('L4-UI-U2 U1-CR regressions', () => {
 
     const localMcp = await server.app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/connections/mcps',
       headers: UI,
-      payload: { kind: 'mcp', name: 'local-mcp' }
+      payload: {
+        name: 'local-mcp',
+        package: { transport: 'stdio', command: 'npx' }
+      }
     });
     expect(localMcp.statusCode).toBe(200);
-    const mcpId = localMcp.json().data.resourceId as string;
+    const mcpId = localMcp.json().data.name as string;
+    expect(localMcp.json().data.resourceId).toBe('mcp:local-mcp');
 
     await server.composition.modules.federation.registerPeer({
       machineId: 'mch_cr1_peer',
@@ -281,7 +289,7 @@ describe('L4-UI-U2 U1-CR regressions', () => {
     const peerHeaders = { 'x-sidera-peer-token': 'cr1-peer-token-1234567890abcdef' };
     const peerPut = await server.app.inject({
       method: 'PUT',
-      url: `/api/resources/${encodeURIComponent(mcpId)}/package`,
+      url: `/api/connections/mcps/${encodeURIComponent(mcpId)}`,
       headers: peerHeaders,
       payload: { package: { transport: 'stdio', command: 'node', args: ['-v'] } }
     });
@@ -289,7 +297,7 @@ describe('L4-UI-U2 U1-CR regressions', () => {
     expect(peerPut.json().error).toBe('federation_host_action_forbidden');
     const peerArchive = await server.app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent(mcpId)}/archive`,
+      url: `/api/connections/mcps/${encodeURIComponent(mcpId)}/archive`,
       headers: peerHeaders,
       payload: {}
     });
@@ -305,7 +313,7 @@ describe('L4-UI-U2 U1-CR regressions', () => {
     expect(peerProbe.json().error).toBe('federation_host_action_forbidden');
     const pairedArchive = await server.app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent(mcpId)}/archive`,
+      url: `/api/connections/mcps/${encodeURIComponent(mcpId)}/archive`,
       headers: { cookie, ...UI },
       remoteAddress,
       payload: {}
@@ -314,7 +322,7 @@ describe('L4-UI-U2 U1-CR regressions', () => {
     expect(pairedArchive.json().error).toBe('local_owner_required');
   });
 
-  it('syncs runtime config runtime/model into bound L2 profiles and propagates PATCH updates', async () => {
+  it('writes runtime/model preferences directly through /api/roles and clears them on null', async () => {
     const dataDir = makeTempDir('sdr-ui-u2-cr2-data-');
     const { server } = await startServer({
       dataDir,
@@ -322,17 +330,12 @@ describe('L4-UI-U2 U1-CR regressions', () => {
       runtimeEngine: createStubRuntimeEngine(),
       hostHomeDir: makeTempDir('sdr-ui-u2-cr2-home-')
     });
-    const createdConfig = await server.app.inject({
-      method: 'POST',
+    const legacyConfigs = await server.app.inject({
+      method: 'GET',
       url: '/api/runtime-configs',
-      payload: {
-        name: 'CR2 Config',
-        runtimeId: 'claude',
-        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
-        thinking: { variant: 'high' }
-      }
+      headers: UI
     });
-    const cfg = createdConfig.json().data as Record<string, any>;
+    expect(legacyConfigs.statusCode).toBe(404);
     const roleCreate = await server.app.inject({
       method: 'POST',
       url: '/api/roles',
@@ -340,44 +343,73 @@ describe('L4-UI-U2 U1-CR regressions', () => {
       payload: {
         name: 'CR2 Role',
         description: 'Bound role',
-        runtimeConfigId: cfg.runtimeConfigId
+        runtimeId: 'claude',
+        authSource: 'native_current',
+        credentialIds: [],
+        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
+        thinking: { variant: 'high' }
       }
     });
     expect(roleCreate.statusCode).toBe(200);
     const roleId = roleCreate.json().data.roleId as string;
+    expect(roleCreate.json().data).toMatchObject({
+      runtimeId: 'claude',
+      authSource: 'native_current',
+      credentialIds: [],
+      model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
+      thinking: { variant: 'high' }
+    });
     let profile = server.composition.workspace.profiles.getProfile(roleId);
     expect(profile?.preferredRuntimeId).toBe('claude');
     expect(profile?.preferredModel).toBe('claude-sonnet-4-5');
 
-    const patchConfig = await server.app.inject({
+    const rolePatch = await server.app.inject({
       method: 'PATCH',
-      url: `/api/runtime-configs/${encodeURIComponent(cfg.runtimeConfigId)}`,
+      url: `/api/roles/${encodeURIComponent(roleId)}`,
+      headers: UI,
       payload: {
         expectedRevision: 1,
         runtimeId: 'codex',
         model: { providerId: 'openai', modelId: 'gpt-6' }
       }
     });
-    expect(patchConfig.statusCode).toBe(200);
-    expect(patchConfig.json().data.revision).toBe(2);
+    expect(rolePatch.statusCode).toBe(200);
+    expect(rolePatch.json().data).toMatchObject({
+      runtimeId: 'codex',
+      model: { providerId: 'openai', modelId: 'gpt-6' },
+      revision: 2
+    });
     profile = server.composition.workspace.profiles.getProfile(roleId);
     expect(profile?.preferredRuntimeId).toBe('codex');
     expect(profile?.preferredModel).toBe('gpt-6');
-    const staleConfig = await server.app.inject({
-      method: 'PATCH',
-      url: `/api/runtime-configs/${encodeURIComponent(cfg.runtimeConfigId)}`,
-      payload: { expectedRevision: 1, name: 'Stale' }
-    });
-    expect(staleConfig.statusCode).toBe(409);
-    expect(staleConfig.json().error).toBe('revision_conflict');
-
-    // Explicit model: null clears the bound L2 profile preference and virtual config model.
-    const rolePatch = await server.app.inject({
+    const stalePatch = await server.app.inject({
       method: 'PATCH',
       url: `/api/roles/${encodeURIComponent(roleId)}`,
-      payload: { model: null, runtimeConfigId: cfg.runtimeConfigId }
+      payload: { expectedRevision: 1, name: 'Stale' }
     });
-    expect(rolePatch.statusCode).toBe(200);
+    expect(stalePatch.statusCode).toBe(409);
+    expect(stalePatch.json().error).toBe('revision_conflict');
+    const invalidRuntime = await server.app.inject({
+      method: 'PATCH',
+      url: `/api/roles/${encodeURIComponent(roleId)}`,
+      payload: { runtimeId: '' }
+    });
+    expect(invalidRuntime.statusCode).toBe(400);
+    const invalidAuthSource = await server.app.inject({
+      method: 'PATCH',
+      url: `/api/roles/${encodeURIComponent(roleId)}`,
+      payload: { authSource: 'bogus' }
+    });
+    expect(invalidAuthSource.statusCode).toBe(400);
+
+    // Explicit model: null clears the bound L2 profile preference and resolved UI model.
+    const clearPatch = await server.app.inject({
+      method: 'PATCH',
+      url: `/api/roles/${encodeURIComponent(roleId)}`,
+      payload: { model: null, thinking: null, runtimeId: 'codex', expectedRevision: 2 }
+    });
+    expect(clearPatch.statusCode).toBe(200);
+    expect(clearPatch.json().data).toMatchObject({ model: null, thinking: null });
     profile = server.composition.workspace.profiles.getProfile(roleId);
     expect(profile?.preferredModel).toBeUndefined();
     expect(profile?.preferredProviderId).toBeUndefined();
@@ -786,18 +818,16 @@ describe('L4-UI-U2 chats full UI bridge', () => {
     expect(Array.isArray(snapshot.json().data.files)).toBe(true);
 
     // Role switch cross-runtime and clearing overrides.
-    const codexConfig = await app.inject({
-      method: 'POST',
-      url: '/api/runtime-configs',
-      payload: { name: 'Codex Config', runtimeId: 'codex', model: { providerId: 'openai', modelId: 'gpt-6' } }
-    });
-    expect(codexConfig.statusCode).toBe(200);
-    const codexConfigId = codexConfig.json().data.runtimeConfigId as string;
     const roleCreate = await app.inject({
       method: 'POST',
       url: '/api/roles',
       headers: UI,
-      payload: { name: 'Codex Role', description: 'Cross runtime role', runtimeConfigId: codexConfigId }
+      payload: {
+        name: 'Codex Role',
+        description: 'Cross runtime role',
+        runtimeId: 'codex',
+        model: { providerId: 'openai', modelId: 'gpt-6' }
+      }
     });
     expect(roleCreate.statusCode, roleCreate.body).toBe(200);
     const roleId = roleCreate.json().data.roleId as string;
@@ -1638,7 +1668,7 @@ describe('L4-UI-U2 federation & peer-transfer bridge', () => {
     const proxyRuntimes = await app.inject({ method: 'GET', url: '/api/m/mch_offline/api/runtimes', headers: UI });
     expect(proxyRuntimes.statusCode).toBe(200);
     expect(proxyRuntimes.json().data[0]).toMatchObject({ runtimeId: 'claude' });
-    const proxyResources = await app.inject({ method: 'GET', url: '/api/m/mch_offline/api/resources', headers: UI });
+    const proxyResources = await app.inject({ method: 'GET', url: '/api/m/mch_offline/api/skills', headers: UI });
     expect(proxyResources.statusCode).toBe(200);
     expect(proxyResources.json().data).toEqual(
       expect.arrayContaining([
@@ -1646,10 +1676,17 @@ describe('L4-UI-U2 federation & peer-transfer bridge', () => {
           resourceId: 'skill:offline-skill',
           kind: 'skill',
           slug: 'offline-skill',
-          enabled: true
+          package: expect.objectContaining({ format: 'sidera-skill-v1' })
         })
       ])
     );
+    const proxyMcps = await app.inject({
+      method: 'GET',
+      url: '/api/m/mch_offline/api/connections/mcps',
+      headers: UI
+    });
+    expect(proxyMcps.statusCode).toBe(200);
+    expect(proxyMcps.json().data).toEqual([]);
     const proxySummaries = await app.inject({
       method: 'GET',
       url: '/api/m/mch_offline/api/task-space/summaries',
@@ -2159,7 +2196,7 @@ describe('L4-UI-U2 federation & peer-transfer bridge', () => {
     ]);
     const offlineResources = await app.inject({
       method: 'GET',
-      url: '/api/m/mch_cr_panorama/api/resources',
+      url: '/api/m/mch_cr_panorama/api/skills',
       headers: UI
     });
     expect(offlineResources.statusCode).toBe(200);
@@ -2169,7 +2206,7 @@ describe('L4-UI-U2 federation & peer-transfer bridge', () => {
           resourceId: 'skill:peer-only-skill',
           kind: 'skill',
           slug: 'peer-only-skill',
-          enabled: true
+          package: expect.objectContaining({ format: 'sidera-skill-v1' })
         })
       ])
     );
@@ -2177,11 +2214,12 @@ describe('L4-UI-U2 federation & peer-transfer bridge', () => {
     // U2-CR-03: catalog-sync strips skill:/role: prefixes.
     const skillCreate = await app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/skills',
       headers: UI,
-      payload: { kind: 'skill', name: 'sync-prefixed-skill', description: 'Prefix sync' }
+      payload: { name: 'sync-prefixed-skill', description: 'Prefix sync' }
     });
     expect(skillCreate.statusCode).toBe(200);
+    expect(skillCreate.json().data.slug).toBe('sync-prefixed-skill');
     const sync = await app.inject({
       method: 'POST',
       url: '/api/federation/catalog-sync',

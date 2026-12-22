@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   AgentRevisionConflictError,
   type AgentProfile,
@@ -11,7 +11,7 @@ import {
 } from '@sidera/agent';
 import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
 import { asRecord, badRequest, conflict, forbidden, notFound, optionalRecord } from '../../shared/http-errors.js';
-import { wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
+import { isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
 import {
   createMemoryStore,
   isMemoryScope,
@@ -440,6 +440,7 @@ function parseMcpDefinitionForUi(
     return {
       transport: 'http',
       url: source.url.trim(),
+      ...(typeof source.description === 'string' ? { description: source.description } : {}),
       ...(source.headers !== undefined
         ? { headers: normalizeMcpValueMap(source.headers, 'headers') }
         : {})
@@ -460,6 +461,7 @@ function parseMcpDefinitionForUi(
   return {
     transport: 'stdio',
     command: source.command.trim(),
+    ...(typeof source.description === 'string' ? { description: source.description } : {}),
     ...(Array.isArray(source.args) ? { args: [...(source.args as string[])] } : {}),
     ...(typeof source.cwd === 'string' ? { cwd: source.cwd } : {}),
     ...(source.env !== undefined ? { env: normalizeMcpValueMap(source.env, 'env') } : {})
@@ -485,6 +487,124 @@ function toMcpServerRecord(name: string, definition: Record<string, unknown>): M
     ...(definition.env && typeof definition.env === 'object'
       ? { env: definition.env as Readonly<Record<string, McpValue>> }
       : {})
+  };
+}
+
+function decodeParam(value: string): string {
+  if (!value.includes('%')) return value;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function stripMcpResourceId(value: string): string {
+  const trimmed = value.trim();
+  return trimmed.startsWith('mcp:') ? trimmed.slice('mcp:'.length).trim() : trimmed;
+}
+
+function mcpRecordDescription(server: McpServerRecord): string {
+  const custom = server.metadata?.description;
+  if (typeof custom === 'string' && custom.length > 0) return custom;
+  return (
+    server.description ||
+    (server.transport === 'http' ? server.url : server.command) ||
+    ''
+  );
+}
+
+function toUiMcpItem(server: McpServerRecord): Record<string, unknown> {
+  const cwdRaw = (server as { readonly cwd?: unknown }).cwd ?? server.metadata?.cwd;
+  const cwd = typeof cwdRaw === 'string' && cwdRaw.length > 0 ? cwdRaw : undefined;
+  return {
+    name: server.name,
+    resourceId: `mcp:${server.name}`,
+    kind: 'mcp',
+    description: mcpRecordDescription(server),
+    archived: server.archived === true,
+    revision: server.revision ?? 1,
+    configuration: {},
+    package: { ...server, ...(cwd ? { cwd } : {}) }
+  };
+}
+
+function assertMcpHostActionAllowed(request: FastifyRequest): void {
+  const rawPeerToken = request.headers['x-sidera-peer-token'];
+  const peerToken = Array.isArray(rawPeerToken) ? rawPeerToken[0] : rawPeerToken;
+  if (typeof peerToken === 'string' && peerToken.trim().length > 0) {
+    throw forbidden(
+      'Host-management actions cannot be invoked across machines',
+      'federation_host_action_forbidden'
+    );
+  }
+  if (request.accessContext?.authMode !== 'local_loopback') {
+    throw forbidden(
+      'MCP host-management actions require local loopback access',
+      'local_owner_required'
+    );
+  }
+}
+
+function normalizeIncomingMcpRecord(
+  name: string,
+  rawBody: Record<string, unknown>,
+  existing?: McpServerRecord | null
+): McpServerRecord {
+  const configRaw =
+    typeof rawBody.configuration === 'object' &&
+    rawBody.configuration !== null &&
+    !Array.isArray(rawBody.configuration)
+      ? (rawBody.configuration as Record<string, unknown>)
+      : null;
+  let definitionRaw: unknown;
+  if (rawBody.package !== undefined) definitionRaw = rawBody.package;
+  else if (rawBody.definition !== undefined) definitionRaw = rawBody.definition;
+  else if (configRaw && configRaw.definition !== undefined) definitionRaw = configRaw.definition;
+  else if (configRaw && configRaw.package !== undefined) definitionRaw = configRaw.package;
+  else if (configRaw && (configRaw.command !== undefined || configRaw.url !== undefined)) {
+    definitionRaw = configRaw;
+  } else definitionRaw = rawBody;
+  const definition = parseMcpDefinitionForUi(name, definitionRaw);
+  const record = toMcpServerRecord(name, definition);
+  const cwd = typeof definition.cwd === 'string' && definition.cwd.length > 0 ? definition.cwd : undefined;
+  const existingMeta = existing?.metadata ?? {};
+  const customMetaDescription =
+    typeof existingMeta.description === 'string' && existingMeta.description.length > 0
+      ? existingMeta.description
+      : undefined;
+  const bodyDescription =
+    typeof rawBody.description === 'string' && rawBody.description.trim().length > 0
+      ? rawBody.description.trim()
+      : undefined;
+  const definitionDescription =
+    typeof definition.description === 'string' && definition.description.trim().length > 0
+      ? definition.description.trim()
+      : undefined;
+  const fallbackDescription = record.transport === 'http' ? record.url : record.command;
+  const metaDescription =
+    bodyDescription ||
+    definitionDescription ||
+    customMetaDescription ||
+    existing?.description ||
+    fallbackDescription;
+  const existingSources = Array.isArray(existingMeta.sources)
+    ? existingMeta.sources.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  const sources = Array.isArray(configRaw?.sources)
+    ? (configRaw.sources as unknown[]).filter((entry): entry is string => typeof entry === 'string')
+    : existingSources;
+  const metadata: Record<string, unknown> = {
+    ...existingMeta,
+    ...(metaDescription ? { description: metaDescription } : {}),
+    sources,
+    ...(cwd ? { cwd } : {})
+  };
+  const description = bodyDescription ?? definitionDescription ?? existing?.description;
+  return {
+    ...record,
+    ...(description !== undefined ? { description } : {}),
+    metadata
   };
 }
 
@@ -1159,11 +1279,21 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
         }))
       }));
 
-      app.get('/api/connections/mcps', async () => ({
-        mcps: await mcps.listServers()
-      }));
+      app.get('/api/connections/mcps', async (request) => {
+        if (isUiClientRequest(request)) {
+          const includeArchived = parseIncludeArchivedFlag(request.query);
+          const list = await mcps.listServers();
+          const filtered = includeArchived ? list : list.filter((server) => server.archived !== true);
+          return wrapUiData(filtered.map((server) => toUiMcpItem(server)));
+        }
+        return {
+          mcps: await mcps.listServers()
+        };
+      });
 
       app.post('/api/connections/mcps', async (request) => {
+        const ui = isUiClientRequest(request);
+        assertMcpHostActionAllowed(request);
         const rawBody = asRecord(request.body);
         const assignIds = normalizeProfileIds(
           rawBody.assignToProfileIds ?? rawBody.profileIds
@@ -1171,17 +1301,26 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
         validateProfileIds(assignIds);
         const body = stripAssignmentFields(rawBody);
         const expectedRevision = parseExpectedRevision(rawBody.expectedRevision);
+        const nameRaw =
+          typeof rawBody.name === 'string' && rawBody.name.trim().length > 0
+            ? rawBody.name.trim()
+            : '';
+        const record = ui
+          ? normalizeIncomingMcpRecord(nameRaw, body)
+          : (body as unknown as McpServerRecord);
         const server = await (async (): Promise<McpServerRecord> => {
           try {
             return await mcps.upsertServer(
-              body as unknown as McpServerRecord,
+              record,
               expectedRevision !== undefined ? { expectedRevision } : undefined
             );
           } catch (error) {
             return mapRevisionConflict(error);
           }
         })();
+        publishCatalog('resources');
         const assignedProfiles = assignMcpToProfiles(assignIds, server.name);
+        if (ui) return wrapUiData(toUiMcpItem(server));
         return {
           server,
           ...(assignIds.length > 0 ? { assignedProfileIds: assignIds, assignedProfiles } : {})
@@ -1189,8 +1328,11 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
       });
 
       app.put('/api/connections/mcps/:name', async (request) => {
+        const ui = isUiClientRequest(request);
+        assertMcpHostActionAllowed(request);
         const params = (request.params ?? {}) as { name?: string };
-        const name = typeof params.name === 'string' ? params.name.trim() : '';
+        const rawName = typeof params.name === 'string' ? params.name.trim() : '';
+        const name = rawName.length > 0 ? stripMcpResourceId(decodeParam(rawName)) : '';
         if (name.length === 0) throw badRequest('name is required');
         const rawBody = asRecord(request.body);
         if (rawBody.name !== undefined && rawBody.name !== name) {
@@ -1202,20 +1344,38 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
         validateProfileIds(assignIds);
         const body = stripAssignmentFields(rawBody);
         const expectedRevision = parseExpectedRevision(rawBody.expectedRevision);
+        const existing = (await mcps.getServer(name)) ?? null;
+        if (ui && !existing) {
+          throw notFound(`MCP server not found: ${name}`, 'mcp_not_found');
+        }
+        if (expectedRevision !== undefined) {
+          const currentRevision = existing ? (existing.revision ?? 1) : 0;
+          if (expectedRevision !== currentRevision) {
+            throw conflict(
+              `Resource revision conflict: expected ${expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const record = ui
+          ? normalizeIncomingMcpRecord(name, body, existing)
+          : ({
+              ...body,
+              name
+            } as unknown as McpServerRecord);
         const server = await (async (): Promise<McpServerRecord> => {
           try {
             return await mcps.upsertServer(
-              {
-                ...body,
-                name
-              } as unknown as McpServerRecord,
+              record,
               expectedRevision !== undefined ? { expectedRevision } : undefined
             );
           } catch (error) {
             return mapRevisionConflict(error);
           }
         })();
+        publishCatalog('resources');
         const assignedProfiles = assignMcpToProfiles(assignIds, server.name);
+        if (ui) return wrapUiData(toUiMcpItem(server));
         return {
           server,
           ...(assignIds.length > 0 ? { assignedProfileIds: assignIds, assignedProfiles } : {})
@@ -1224,13 +1384,25 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
 
       for (const action of ['archive', 'unarchive'] as const) {
         app.post(`/api/connections/mcps/:name/${action}`, async (request) => {
+          const ui = isUiClientRequest(request);
+          assertMcpHostActionAllowed(request);
           const params = (request.params ?? {}) as { name?: string };
-          const name = typeof params.name === 'string' ? params.name.trim() : '';
+          const rawName = typeof params.name === 'string' ? params.name.trim() : '';
+          const name = rawName.length > 0 ? stripMcpResourceId(decodeParam(rawName)) : '';
           if (name.length === 0) throw badRequest('name is required');
           const existing = await mcps.getServer(name);
           if (!existing) throw notFound(`MCP server not found: ${name}`, 'mcp_not_found');
           const body = optionalRecord(request.body);
           const expectedRevision = parseExpectedRevision(body.expectedRevision);
+          if (expectedRevision !== undefined) {
+            const currentRevision = existing.revision ?? 1;
+            if (expectedRevision !== currentRevision) {
+              throw conflict(
+                `Resource revision conflict: expected ${expectedRevision}, current ${currentRevision}`,
+                'revision_conflict'
+              );
+            }
+          }
           const server = await (async (): Promise<McpServerRecord> => {
             try {
               return await mcps.setArchived(
@@ -1243,15 +1415,31 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
             }
           })();
           publishCatalog('resources');
+          if (ui) return wrapUiData(toUiMcpItem(server));
           return { server, ...server };
         });
       }
 
       app.delete('/api/connections/mcps/:name', async (request) => {
+        const ui = isUiClientRequest(request);
+        assertMcpHostActionAllowed(request);
         const params = (request.params ?? {}) as { name?: string };
-        const name = typeof params.name === 'string' ? params.name.trim() : '';
+        const rawName = typeof params.name === 'string' ? params.name.trim() : '';
+        const name = rawName.length > 0 ? stripMcpResourceId(decodeParam(rawName)) : '';
         if (name.length === 0) throw badRequest('name is required');
+        if (ui) {
+          const existing = await mcps.getServer(name);
+          if (!existing) throw notFound(`MCP server not found: ${name}`, 'mcp_not_found');
+          await mcps.removeServer(existing.name);
+          publishCatalog('resources');
+          return wrapUiData({
+            deleted: true,
+            name: existing.name,
+            resourceId: `mcp:${existing.name}`
+          });
+        }
         const removed = await mcps.removeServer(name);
+        if (removed) publishCatalog('resources');
         return { removed, name };
       });
 

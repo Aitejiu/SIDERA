@@ -132,6 +132,9 @@ function compressBuffer(buffer: Buffer, encoding: 'br' | 'gzip'): Promise<Buffer
 
 function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   const upperMethod = method.toUpperCase();
+  // MCP probe is allowed for paired devices by name; inline server definitions are
+  // rejected inside the connections module with local_owner_required.
+  if (pathname === '/api/connections/mcps/probe') return false;
   if (upperMethod === 'PATCH' && /^\/api\/remote\/settings\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/remote\/pairings\/?$/.test(pathname)) return true;
   if (upperMethod === 'DELETE' && /^\/api\/remote\/devices\/[^/]+\/?$/.test(pathname)) return true;
@@ -167,12 +170,6 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
     return true;
   }
   if (upperMethod === 'POST' && /^\/api\/mcp\/probe\/?$/.test(pathname)) return true;
-  if (
-    (upperMethod === 'PUT' || upperMethod === 'POST' || upperMethod === 'DELETE') &&
-    /^\/api\/resources\/mcp(?::|%3A)/i.test(pathname)
-  ) {
-    return true;
-  }
   if (upperMethod === 'POST' && /^\/api\/credentials\/?$/.test(pathname)) return true;
   if (
     upperMethod === 'PUT' &&
@@ -192,10 +189,9 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   ) {
     return true;
   }
-  if (upperMethod === 'POST' && /^\/api\/connections\/mcps\/?$/.test(pathname)) return true;
   if (
-    (upperMethod === 'PUT' || upperMethod === 'DELETE') &&
-    /^\/api\/connections\/mcps\/[^/]+\/?$/.test(pathname)
+    (upperMethod === 'POST' || upperMethod === 'PUT' || upperMethod === 'DELETE') &&
+    /^\/api\/connections\/mcps(?:\/[^/]+(?:\/(?:archive|unarchive))?)?\/?$/.test(pathname)
   ) {
     return true;
   }
@@ -502,7 +498,6 @@ export async function buildSideraApp(
   composition.modules.roles.register(app);
   composition.modules.skills.register(app);
   composition.modules.connections.register(app);
-  composition.modules.resources.register(app);
   composition.modules.chats.register(app);
   composition.modules.taskSpace.register(app);
   composition.modules.shares.register(app);

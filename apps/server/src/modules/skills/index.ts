@@ -112,6 +112,105 @@ function readSkillMarkdown(skill: SkillEntryRecord): string {
   }
 }
 
+interface PackageFile {
+  readonly path: string;
+  readonly encoding: 'utf8' | 'base64';
+  readonly content: string;
+  readonly sizeBytes: number;
+}
+
+interface SkillPackage {
+  readonly format: 'sidera-skill-v1';
+  readonly totalBytes: number;
+  readonly files: readonly PackageFile[];
+}
+
+function decodeParam(value: string): string {
+  if (!value.includes('%')) return value;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseIncludeArchivedQuery(rawQuery: unknown): boolean {
+  if (typeof rawQuery !== 'object' || rawQuery === null) return false;
+  const query = rawQuery as Record<string, unknown>;
+  const value = query.includeArchived;
+  return value === true || value === 'true' || value === '1' || value === 1;
+}
+
+function readSkillPackage(skills: SkillRegistry, slug: string): SkillPackage {
+  let fileMap: Readonly<Record<string, Uint8Array>>;
+  try {
+    fileMap = skills.readSkillFiles(slug);
+  } catch {
+    fileMap = {};
+  }
+  const files: PackageFile[] = [];
+  for (const relPath of Object.keys(fileMap).sort()) {
+    const bytes = fileMap[relPath]!;
+    const buffer = Buffer.from(bytes);
+    const text = buffer.toString('utf8');
+    const utf8 = !buffer.includes(0) && Buffer.from(text, 'utf8').equals(buffer);
+    files.push({
+      path: relPath,
+      encoding: utf8 ? 'utf8' : 'base64',
+      content: utf8 ? text : buffer.toString('base64'),
+      sizeBytes: buffer.length
+    });
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return {
+    format: 'sidera-skill-v1',
+    totalBytes: files.reduce((sum, file) => sum + file.sizeBytes, 0),
+    files
+  };
+}
+
+function skillSourcesOf(skill: SkillEntryRecord): string[] {
+  const sources = skill.metadata?.sources;
+  return Array.isArray(sources)
+    ? sources.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+}
+
+function skillDescriptionOf(skill: SkillEntryRecord): string {
+  const custom = skill.metadata?.description;
+  return typeof custom === 'string' && custom.length > 0 ? custom : skill.description;
+}
+
+function normalizePackageInputFiles(rawFiles: unknown): Record<string, string | Uint8Array> | null {
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) return null;
+  const files: Record<string, string | Uint8Array> = {};
+  for (const entry of rawFiles) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw badRequest('package.files entries must be objects');
+    }
+    const file = entry as Record<string, unknown>;
+    if (typeof file.path !== 'string' || file.path.trim().length === 0) {
+      throw badRequest('package file path must be a non-empty string');
+    }
+    if (typeof file.content !== 'string') {
+      throw badRequest('package file content must be a string');
+    }
+    const encoding = file.encoding === 'base64' ? 'base64' : 'utf8';
+    files[file.path.trim()] =
+      encoding === 'base64' ? Buffer.from(file.content, 'base64') : file.content;
+  }
+  return files;
+}
+
+function configuredSourcesOf(rawConfiguration: unknown): readonly string[] | undefined {
+  if (typeof rawConfiguration !== 'object' || rawConfiguration === null || Array.isArray(rawConfiguration)) {
+    return undefined;
+  }
+  const rawSources = (rawConfiguration as Record<string, unknown>).sources;
+  if (!Array.isArray(rawSources)) return undefined;
+  return rawSources.filter((entry): entry is string => typeof entry === 'string');
+}
+
 function sha256(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
@@ -817,6 +916,36 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
   const stripSkillResourceId = (value: string): string =>
     value.startsWith('skill:') ? value.slice('skill:'.length).trim() : value.trim();
 
+  const toUiSkillItem = (skill: SkillEntryRecord): Record<string, unknown> => {
+    let packageHash: string | undefined;
+    try {
+      packageHash = skills.computePackageHash(skill.slug);
+    } catch {
+      packageHash = undefined;
+    }
+    return {
+      slug: skill.slug,
+      resourceId: `skill:${skill.slug}`,
+      kind: 'skill',
+      name: skill.name,
+      description: skillDescriptionOf(skill),
+      archived: skill.archived === true,
+      revision: skill.revision ?? 1,
+      configuration: {
+        slug: skill.slug,
+        sources: skillSourcesOf(skill)
+      },
+      ...(packageHash ? { packageHash } : {}),
+      package: readSkillPackage(skills, skill.slug)
+    };
+  };
+
+  const slugParam = (raw: string | undefined): string => {
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (value.length === 0) return '';
+    return stripSkillResourceId(decodeParam(value));
+  };
+
   const validateProfileIds = (ids: readonly string[]): void => {
     if (ids.length === 0) return;
     if (!profiles) {
@@ -1423,7 +1552,15 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
     },
 
     register(app: FastifyInstance): void {
-      app.get('/api/skills', async () => ({ skills: skills.listSkills() }));
+      app.get('/api/skills', async (request) => {
+        if (isUiClientRequest(request)) {
+          const includeArchived = parseIncludeArchivedQuery(request.query);
+          const list = skills.listSkills();
+          const filtered = includeArchived ? list : list.filter((skill) => skill.archived !== true);
+          return wrapUiData(filtered.map((skill) => toUiSkillItem(skill)));
+        }
+        return { skills: skills.listSkills() };
+      });
 
       app.get('/api/skills/updates', async (request) => {
         const query = optionalRecord(request.query, 'Query parameters');
@@ -1658,12 +1795,24 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
         return wrapUiData({ imported });
       });
 
+      app.get('/api/skills/:slug/package', async (request) => {
+        const params = (request.params ?? {}) as { slug?: string };
+        const slug = slugParam(params.slug);
+        if (slug.length === 0) throw badRequest('slug is required');
+        const skill = skills.getSkill(slug);
+        if (!skill) throw notFound(`Skill not found: ${slug}`, 'skill_not_found');
+        return wrapUiData(readSkillPackage(skills, skill.slug));
+      });
+
       app.get('/api/skills/:slug', async (request) => {
         const params = (request.params ?? {}) as { slug?: string };
-        const slug = typeof params.slug === 'string' ? params.slug.trim() : '';
+        const slug = slugParam(params.slug);
         if (slug.length === 0) throw badRequest('slug is required');
         const skill = skills.getSkill(slug);
         if (!skill) throw notFound(`Skill not found: ${slug}`);
+        if (isUiClientRequest(request)) {
+          return wrapUiData({ ...toUiSkillItem(skill), content: readSkillMarkdown(skill) });
+        }
         return { skill, content: readSkillMarkdown(skill) };
       });
 
@@ -1677,44 +1826,66 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           'assignToProfileIds'
         );
         validateProfileIds(assignIds);
-        const content = resolveSkillMarkdown(body);
-        const extraFiles = normalizeExtraFiles(body.extraFiles);
-        const files: Record<string, string> = {
-          'SKILL.md': content,
-          ...(extraFiles ?? {})
-        };
+        const rawPackage =
+          typeof body.package === 'object' && body.package !== null && !Array.isArray(body.package)
+            ? (body.package as Record<string, unknown>)
+            : null;
+        const packageFiles = rawPackage ? normalizePackageInputFiles(rawPackage.files) : null;
+        let content: string;
+        let files: Record<string, string | Uint8Array>;
+        if (packageFiles) {
+          files = packageFiles;
+          const skillMd = files['SKILL.md'];
+          content = typeof skillMd === 'string' ? skillMd : '';
+        } else {
+          content = resolveSkillMarkdown(body);
+          const extraFiles = normalizeExtraFiles(body.extraFiles);
+          files = {
+            'SKILL.md': content,
+            ...(extraFiles ?? {})
+          };
+        }
         const skillSlugInput =
           typeof body.slug === 'string' && body.slug.trim().length > 0
             ? body.slug.trim()
             : undefined;
         const existingForCreate = skillSlugInput ? skills.getSkill(skillSlugInput) : null;
+        const frontmatterMeta = extractNameDescriptionFromMarkdown(content);
         const parsedDescription =
-          extractNameDescriptionFromMarkdown(content).description ??
+          frontmatterMeta.description ??
           (typeof body.description === 'string' ? body.description.trim() : '');
         const existingMeta = existingForCreate?.metadata ?? {};
+        const configuredSources = configuredSourcesOf(body.configuration);
+        const existingSources = Array.isArray(existingMeta.sources)
+          ? existingMeta.sources.filter((entry): entry is string => typeof entry === 'string')
+          : [];
         const skill = skills.upsertSkill({
           ...(skillSlugInput ? { slug: skillSlugInput } : {}),
           files,
           metadata: {
             ...existingMeta,
             ...(parsedDescription ? { description: parsedDescription } : {}),
-            sources: Array.isArray(existingMeta.sources)
-              ? existingMeta.sources.filter((entry): entry is string => typeof entry === 'string')
-              : []
+            sources: configuredSources !== undefined ? [...configuredSources] : existingSources
           }
         });
         recordSkillWrite(skill, { kind: 'created' });
         publishResources();
         const assignedProfiles = assignSlugsToProfiles(assignIds, [skill.slug]);
+        if (isUiClientRequest(request)) {
+          return wrapUiData(toUiSkillItem(skill));
+        }
         return {
           skill,
           ...(assignIds.length > 0 ? { assignedProfileIds: assignIds, assignedProfiles } : {})
         };
       });
 
-      app.put('/api/skills/:slug', async (request) => {
-        const params = (request.params ?? {}) as { slug?: string };
-        const slug = typeof params.slug === 'string' ? params.slug.trim() : '';
+      const updateSkill = async (
+        request: { readonly body?: unknown; readonly headers?: Record<string, unknown> },
+        rawSlug: string | undefined,
+        viaPackageRoute: boolean
+      ) => {
+        const slug = slugParam(rawSlug);
         if (slug.length === 0) throw badRequest('slug is required');
         const body = asRecord(request.body);
         const assignIds = normalizeProfileIds(
@@ -1723,41 +1894,95 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
         );
         validateProfileIds(assignIds);
         const existing = skills.getSkill(slug);
-        const existingContent = existing ? readSkillMarkdown(existing) : undefined;
-        const content = resolveSkillMarkdown(body, existingContent);
-        const extraFiles = normalizeExtraFiles(body.extraFiles);
-        const files: Record<string, string> = {
-          'SKILL.md': content,
-          ...(extraFiles ?? {})
-        };
+        if (viaPackageRoute && !existing) {
+          throw notFound(`Skill not found: ${slug}`, 'skill_not_found');
+        }
+        const expectedRevision = parseExpectedRevision(body.expectedRevision);
+        if (expectedRevision !== undefined) {
+          const currentRevision = existing ? (existing.revision ?? 1) : 0;
+          if (expectedRevision !== currentRevision) {
+            throw conflict(
+              `Skill revision conflict: expected ${expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const rawPackage =
+          typeof body.package === 'object' && body.package !== null && !Array.isArray(body.package)
+            ? (body.package as Record<string, unknown>)
+            : null;
+        if (viaPackageRoute && !rawPackage) throw badRequest('package is required');
+        const packageFiles = rawPackage ? normalizePackageInputFiles(rawPackage.files) : null;
+        if (viaPackageRoute && !packageFiles) {
+          throw badRequest('package.files must be a non-empty array');
+        }
+        let files: Record<string, string | Uint8Array>;
+        let content: string;
+        if (packageFiles) {
+          files = packageFiles;
+          const skillMd = files['SKILL.md'];
+          content = typeof skillMd === 'string' ? skillMd : '';
+        } else {
+          const existingContent = existing ? readSkillMarkdown(existing) : undefined;
+          content = resolveSkillMarkdown(body, existingContent);
+          const extraFiles = normalizeExtraFiles(body.extraFiles);
+          files = {
+            'SKILL.md': content,
+            ...(extraFiles ?? {})
+          };
+        }
         const existingMeta = existing?.metadata ?? {};
         const parsedDescription =
           extractNameDescriptionFromMarkdown(content).description ??
           (typeof body.description === 'string' ? body.description.trim() : '');
-        const skill = skills.upsertSkill({
-          slug,
-          files,
-          metadata: {
-            ...existingMeta,
-            ...(parsedDescription ? { description: parsedDescription } : {}),
-            sources: Array.isArray(existingMeta.sources)
-              ? existingMeta.sources.filter((entry): entry is string => typeof entry === 'string')
-              : []
+        const configuredSources = configuredSourcesOf(body.configuration);
+        const existingSources = Array.isArray(existingMeta.sources)
+          ? existingMeta.sources.filter((entry): entry is string => typeof entry === 'string')
+          : [];
+        const skill = (() => {
+          try {
+            return skills.upsertSkill(
+              {
+                slug,
+                files,
+                metadata: {
+                  ...existingMeta,
+                  ...(parsedDescription ? { description: parsedDescription } : {}),
+                  sources: configuredSources !== undefined ? [...configuredSources] : existingSources
+                }
+              },
+              expectedRevision !== undefined ? { expectedRevision } : undefined
+            );
+          } catch (error) {
+            return mapRevisionConflict(error);
           }
-        });
+        })();
         recordSkillWrite(skill, { kind: 'edited' });
         publishResources();
         const assignedProfiles = assignSlugsToProfiles(assignIds, [skill.slug]);
+        if (viaPackageRoute || isUiClientRequest({ headers: request.headers ?? {} })) {
+          return wrapUiData(toUiSkillItem(skill));
+        }
         return {
           skill,
           ...(assignIds.length > 0 ? { assignedProfileIds: assignIds, assignedProfiles } : {})
         };
+      };
+
+      app.put('/api/skills/:slug/package', async (request) => {
+        const params = (request.params ?? {}) as { slug?: string };
+        return updateSkill(request, params.slug, true);
+      });
+
+      app.put('/api/skills/:slug', async (request) => {
+        const params = (request.params ?? {}) as { slug?: string };
+        return updateSkill(request, params.slug, false);
       });
 
       for (const action of ['archive', 'unarchive'] as const) {
         app.post(`/api/skills/:slug/${action}`, async (request) => {
           const params = (request.params ?? {}) as { slug?: string };
-          const slug = typeof params.slug === 'string' ? stripSkillResourceId(params.slug) : '';
+          const slug = slugParam(params.slug);
           if (slug.length === 0) throw badRequest('slug is required');
           const existing = skills.getSkill(slug);
           if (!existing) throw notFound(`Skill not found: ${slug}`, 'skill_not_found');
@@ -1776,17 +2001,32 @@ export function createSkillsModule(options: SkillsModuleOptions): SkillsModule {
           })();
           publishResources();
           return isUiClientRequest(request)
-            ? wrapUiData({ ...updated, resourceId: `skill:${updated.slug}` })
+            ? wrapUiData(toUiSkillItem(updated))
             : { ...updated, resourceId: `skill:${updated.slug}` };
         });
       }
 
       app.delete('/api/skills/:slug', async (request) => {
         const params = (request.params ?? {}) as { slug?: string };
-        const slug = typeof params.slug === 'string' ? params.slug.trim() : '';
+        const slug = slugParam(params.slug);
         if (slug.length === 0) throw badRequest('slug is required');
+        if (isUiClientRequest(request)) {
+          const skill = skills.getSkill(slug);
+          if (!skill) throw notFound(`Skill not found: ${slug}`, 'skill_not_found');
+          skills.removeSkill(skill.slug);
+          sourceStore.remove(skill.slug);
+          publishResources();
+          return wrapUiData({
+            deleted: true,
+            slug: skill.slug,
+            resourceId: `skill:${skill.slug}`
+          });
+        }
         const removed = skills.removeSkill(slug);
-        if (removed) sourceStore.remove(slug);
+        if (removed) {
+          sourceStore.remove(slug);
+          publishResources();
+        }
         return { removed, slug };
       });
 

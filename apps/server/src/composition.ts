@@ -100,10 +100,6 @@ import {
   type RolesModule
 } from './modules/roles/index.js';
 import {
-  createResourcesModule,
-  type ResourcesModule
-} from './modules/resources/index.js';
-import {
   createRuntimesModule,
   evaluateRuntimeHealth,
   type RuntimesModule
@@ -175,7 +171,6 @@ export interface SideraCompositionModules {
   readonly roles: RolesModule;
   readonly skills: SkillsModule;
   readonly connections: ConnectionsModule;
-  readonly resources: ResourcesModule;
   readonly chats: ChatsModule;
   readonly taskSpace: TaskSpaceModule;
   readonly shares: SharesModule;
@@ -795,12 +790,6 @@ export async function createSideraComposition(
     ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
     uiEvents
   });
-  const resourcesModule = createResourcesModule({
-    skills: workspace.skills,
-    mcps: workspace.mcps,
-    dataDir,
-    uiEvents
-  });
   const localAppsProvider = options.localAppsProvider ?? createLocalAppsProvider();
   const localAppLauncher = options.localAppLauncher ?? createLocalAppLauncher();
   const openLocalAppPort = {
@@ -1163,7 +1152,6 @@ export async function createSideraComposition(
     roles: rolesModule,
     skills: skillsModule,
     connections: connectionsModule,
-    resources: resourcesModule,
     chats: chatsModule,
     taskSpace: taskSpaceModule,
     shares: sharesModule,

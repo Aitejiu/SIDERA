@@ -454,9 +454,9 @@ describe('L4-UI-U7 functional audit repairs', () => {
     for (const suffix of [
       '/api/chats',
       '/api/roles',
-      '/api/runtime-configs',
+      '/api/skills',
+      '/api/connections/mcps',
       '/api/runtimes',
-      '/api/resources',
       '/api/credentials',
       '/api/memory-connections',
       '/api/local-apps'
@@ -483,17 +483,43 @@ describe('L4-UI-U7 functional audit repairs', () => {
       runtimes: expect.arrayContaining([expect.objectContaining({ runtimeId: 'codex' })])
     });
 
-    const configs = await server.app.inject({
+    const rolesOffline = await server.app.inject({
       method: 'GET',
-      url: `${base}/api/runtime-configs`,
+      url: `${base}/api/roles`,
       headers: UI
     });
-    expect(configs.json().data).toEqual(
+    expect(rolesOffline.json().data).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ runtimeConfigId: 'rcfg_coder', runtimeId: 'codex' }),
-        expect.objectContaining({ runtimeConfigId: 'rcfg_assistant', runtimeId: 'claude' })
+        expect.objectContaining({
+          roleId: 'coder',
+          runtimeId: 'codex',
+          authSource: 'native_current',
+          credentialIds: [],
+          model: null
+        })
       ])
     );
+    const skillsOffline = await server.app.inject({
+      method: 'GET',
+      url: `${base}/api/skills`,
+      headers: UI
+    });
+    expect(skillsOffline.json().data).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          resourceId: 'skill:offline-skill',
+          kind: 'skill',
+          slug: 'offline-skill',
+          package: expect.objectContaining({ format: 'sidera-skill-v1' })
+        })
+      ])
+    );
+    const mcpsOffline = await server.app.inject({
+      method: 'GET',
+      url: `${base}/api/connections/mcps`,
+      headers: UI
+    });
+    expect(mcpsOffline.json().data).toEqual([]);
 
     for (const suffix of ['/api/credentials', '/api/memory-connections']) {
       const response = await server.app.inject({
@@ -689,29 +715,30 @@ describe('L4-UI-U7 functional audit repairs', () => {
     // Skills
     const skillCreate = await app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/skills',
       headers: UI,
-      payload: { kind: 'skill', name: 'u7-skill', description: 'U7 skill', configuration: {} }
+      payload: { name: 'u7-skill', description: 'U7 skill' }
     });
     expect(skillCreate.statusCode, skillCreate.body).toBe(200);
     const skillId = skillCreate.json().data.resourceId as string;
     expect(skillId).toBe('skill:u7-skill');
+    const skillSlug = skillCreate.json().data.slug as string;
     await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent(skillId)}/archive`,
+      url: `/api/skills/${encodeURIComponent(skillSlug)}/archive`,
       headers: UI,
       payload: { expectedRevision: 1 }
     });
     const skillStale = await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent(skillId)}/unarchive`,
+      url: `/api/skills/${encodeURIComponent(skillSlug)}/unarchive`,
       headers: UI,
       payload: { expectedRevision: 1 }
     });
     expect(skillStale.statusCode).toBe(409);
     const skillUnarchived = await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent(skillId)}/unarchive`,
+      url: `/api/skills/${encodeURIComponent(skillSlug)}/unarchive`,
       headers: UI,
       payload: { expectedRevision: 2 }
     });
@@ -719,14 +746,18 @@ describe('L4-UI-U7 functional audit repairs', () => {
     expect(skillUnarchived.json().data).toMatchObject({ archived: false, revision: 3 });
     const skillDeleted = await app.inject({
       method: 'DELETE',
-      url: `/api/resources/${encodeURIComponent(skillId)}`,
+      url: `/api/skills/${encodeURIComponent(skillSlug)}`,
       headers: UI
     });
     expect(skillDeleted.statusCode).toBe(200);
-    expect(skillDeleted.json().data).toEqual({ deleted: true, resourceId: skillId });
+    expect(skillDeleted.json().data).toEqual({
+      deleted: true,
+      slug: skillSlug,
+      resourceId: skillId
+    });
     const skillPackageAfter = await app.inject({
       method: 'GET',
-      url: `/api/resources/${encodeURIComponent(skillId)}/package`,
+      url: `/api/skills/${encodeURIComponent(skillSlug)}/package`,
       headers: UI
     });
     expect(skillPackageAfter.statusCode).toBe(404);
@@ -734,22 +765,23 @@ describe('L4-UI-U7 functional audit repairs', () => {
     // MCP servers
     const mcpCreate = await app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/connections/mcps',
       headers: UI,
-      payload: { kind: 'mcp', name: 'u7-mcp' }
+      payload: { name: 'u7-mcp', package: { transport: 'stdio', command: 'npx' } }
     });
     expect(mcpCreate.statusCode, mcpCreate.body).toBe(200);
-    const mcpId = mcpCreate.json().data.resourceId as string;
-    expect(mcpId).toBe('mcp:u7-mcp');
+    const mcpId = mcpCreate.json().data.name as string;
+    expect(mcpCreate.json().data.resourceId).toBe('mcp:u7-mcp');
+    expect(mcpId).toBe('u7-mcp');
     await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent(mcpId)}/archive`,
+      url: `/api/connections/mcps/${encodeURIComponent(mcpId)}/archive`,
       headers: UI,
       payload: { expectedRevision: 1 }
     });
     const mcpUnarchived = await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent(mcpId)}/unarchive`,
+      url: `/api/connections/mcps/${encodeURIComponent(mcpId)}/unarchive`,
       headers: UI,
       payload: { expectedRevision: 2 }
     });
@@ -765,7 +797,7 @@ describe('L4-UI-U7 functional audit repairs', () => {
     });
     const peerDelete = await app.inject({
       method: 'DELETE',
-      url: `/api/resources/${encodeURIComponent(mcpId)}`,
+      url: `/api/connections/mcps/${encodeURIComponent(mcpId)}`,
       headers: { 'x-sidera-peer-token': peerToken }
     });
     expect(peerDelete.statusCode).toBe(403);
@@ -798,7 +830,7 @@ describe('L4-UI-U7 functional audit repairs', () => {
     const cookie = rawCookie.split(';')[0]!;
     const pairedDelete = await app.inject({
       method: 'DELETE',
-      url: `/api/resources/${encodeURIComponent(mcpId)}`,
+      url: `/api/connections/mcps/${encodeURIComponent(mcpId)}`,
       headers: { cookie, ...UI },
       remoteAddress
     });
@@ -807,18 +839,22 @@ describe('L4-UI-U7 functional audit repairs', () => {
 
     const mcpDeleted = await app.inject({
       method: 'DELETE',
-      url: `/api/resources/${encodeURIComponent(mcpId)}`,
+      url: `/api/connections/mcps/${encodeURIComponent(mcpId)}`,
       headers: UI
     });
     expect(mcpDeleted.statusCode).toBe(200);
-    expect(mcpDeleted.json().data).toEqual({ deleted: true, resourceId: mcpId });
+    expect(mcpDeleted.json().data).toEqual({
+      deleted: true,
+      name: mcpId,
+      resourceId: 'mcp:' + mcpId
+    });
     const resourcesAfter = await app.inject({
       method: 'GET',
-      url: '/api/resources?includeArchived=true',
+      url: '/api/connections/mcps?includeArchived=true',
       headers: UI
     });
     expect(
-      resourcesAfter.json().data.some((entry: any) => entry.resourceId === mcpId)
+      resourcesAfter.json().data.some((entry: any) => entry.resourceId === 'mcp:' + mcpId)
     ).toBe(false);
 
     // Memory connections
@@ -1047,10 +1083,9 @@ describe('L4-UI-U7 functional audit repairs', () => {
     const roleId = roleCreate.json().data.roleId as string;
     const skillCreate = await app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/skills',
       headers: UI,
       payload: {
-        kind: 'skill',
         name: 'u7-archived-skill',
         description: 'Archived skill description',
         configuration: {}
@@ -1094,7 +1129,7 @@ describe('L4-UI-U7 functional audit repairs', () => {
     expect(roleArchive.statusCode).toBe(200);
     const skillArchive = await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent(skillResourceId)}/archive`,
+      url: `/api/skills/${encodeURIComponent(skillSlug)}/archive`,
       headers: UI,
       payload: { expectedRevision: 1 }
     });
@@ -1246,7 +1281,7 @@ describe('L4-UI-U7 functional audit repairs', () => {
 
     const offlineResourcesAll = await app.inject({
       method: 'GET',
-      url: '/api/m/mch_qa01_offline/api/resources?includeArchived=true',
+      url: '/api/m/mch_qa01_offline/api/skills?includeArchived=true',
       headers: UI
     });
     expect(offlineResourcesAll.statusCode).toBe(200);
@@ -1266,7 +1301,7 @@ describe('L4-UI-U7 functional audit repairs', () => {
     );
     const offlineResourcesActive = await app.inject({
       method: 'GET',
-      url: '/api/m/mch_qa01_offline/api/resources',
+      url: '/api/m/mch_qa01_offline/api/skills',
       headers: UI
     });
     expect(

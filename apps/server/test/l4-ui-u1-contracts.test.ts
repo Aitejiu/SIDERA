@@ -194,8 +194,8 @@ describe('L4-UI-U1 server contract bridge', () => {
 
       const created = await server.app.inject({
         method: 'POST',
-        url: '/api/resources',
-        payload: { kind: 'skill', name: 'events-skill', description: 'Events test' }
+        url: '/api/skills',
+        payload: { name: 'events-skill', description: 'Events test' }
       });
       expect(created.statusCode).toBe(200);
       await stream.waitFor(
@@ -471,57 +471,42 @@ describe('L4-UI-U1 server contract bridge', () => {
       }
     });
 
-    const configs = await server.app.inject({
+    const legacyConfigs = await server.app.inject({
       method: 'GET',
-      url: '/api/runtime-configs?includeArchived=true',
+      url: '/api/runtime-configs',
       headers: UI
     });
-    expect(configs.statusCode).toBe(200);
-    expect(configs.json().ok).toBe(true);
-    const configList = configs.json().data as Array<Record<string, any>>;
-    expect(configList.find((entry) => entry.runtimeConfigId === 'rcfg_manager')).toBeDefined();
-    expect(configList.every((entry) => typeof entry.runtimeId === 'string')).toBe(true);
-
-    const createdConfig = await server.app.inject({
-      method: 'POST',
-      url: '/api/runtime-configs',
-      payload: {
-        name: 'Claude Custom',
-        description: 'Studio config',
-        runtimeId: 'claude',
-        authSource: 'workbench_credential',
-        credentialIds: ['cred-1'],
-        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
-        thinking: { variant: 'high' }
-      }
+    expect(legacyConfigs.statusCode).toBe(404);
+    const legacyResources = await server.app.inject({
+      method: 'GET',
+      url: '/api/resources',
+      headers: UI
     });
-    expect(createdConfig.statusCode).toBe(200);
-    const config = createdConfig.json().data as Record<string, any>;
-    expect(config).toMatchObject({
-      name: 'Claude Custom',
-      runtimeId: 'claude',
-      authSource: 'workbench_credential',
-      credentialIds: ['cred-1'],
-      model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
-      thinking: { variant: 'high' },
-      archived: false,
-      revision: 1
+    expect(legacyResources.statusCode).toBe(404);
+    const initialRoles = await server.app.inject({
+      method: 'GET',
+      url: '/api/roles?includeArchived=true',
+      headers: UI
     });
+    expect(initialRoles.statusCode).toBe(200);
+    expect(initialRoles.json().ok).toBe(true);
+    const initialRoleList = initialRoles.json().data as Array<Record<string, any>>;
+    expect(initialRoleList.find((entry) => entry.roleId === 'manager')).toBeDefined();
+    expect(initialRoleList.every((entry) => typeof entry.runtimeId === 'string')).toBe(true);
 
     const skillCreated = await server.app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/skills',
+      headers: UI,
       payload: {
-        kind: 'skill',
         name: 'role-skill',
-        description: 'Role skill',
-        ownership: { kind: 'shared' },
-        configuration: {}
+        description: 'Role skill'
       }
     });
     expect(skillCreated.statusCode).toBe(200);
     const skillResource = skillCreated.json().data as Record<string, any>;
     expect(skillResource).toMatchObject({
+      slug: 'role-skill',
       resourceId: 'skill:role-skill',
       kind: 'skill',
       name: 'role-skill',
@@ -531,15 +516,20 @@ describe('L4-UI-U1 server contract bridge', () => {
     expect(skillResource.package.files[0].path).toBe('SKILL.md');
     const skillPackage = await server.app.inject({
       method: 'GET',
-      url: `/api/resources/${encodeURIComponent('skill:role-skill')}/package`
+      url: '/api/skills/role-skill/package'
     });
     expect(skillPackage.statusCode).toBe(200);
     expect(skillPackage.json().data.files[0].content).toContain('role-skill');
 
     const mcpCreated = await server.app.inject({
       method: 'POST',
-      url: '/api/resources',
-      payload: { kind: 'mcp', name: 'role-mcp', description: 'Role MCP' }
+      url: '/api/connections/mcps',
+      headers: UI,
+      payload: {
+        name: 'role-mcp',
+        description: 'Role MCP',
+        package: { transport: 'stdio', command: 'npx' }
+      }
     });
     expect(mcpCreated.statusCode).toBe(200);
     expect(mcpCreated.json().data).toMatchObject({
@@ -549,7 +539,8 @@ describe('L4-UI-U1 server contract bridge', () => {
     });
     const mcpPackagePut = await server.app.inject({
       method: 'PUT',
-      url: `/api/resources/${encodeURIComponent('mcp:role-mcp')}/package`,
+      url: '/api/connections/mcps/role-mcp',
+      headers: UI,
       payload: {
         expectedRevision: 1,
         package: { transport: 'stdio', command: 'node', args: ['-v'] }
@@ -563,14 +554,19 @@ describe('L4-UI-U1 server contract bridge', () => {
     });
     const mcpPackageGet = await server.app.inject({
       method: 'GET',
-      url: `/api/resources/${encodeURIComponent('mcp:role-mcp')}/package`
+      url: '/api/connections/mcps?includeArchived=true',
+      headers: UI
     });
     expect(mcpPackageGet.statusCode).toBe(200);
-    expect(mcpPackageGet.json().data.command).toBe('node');
+    const listedMcp = (mcpPackageGet.json().data as Array<Record<string, any>>).find(
+      (entry) => entry.resourceId === 'mcp:role-mcp'
+    );
+    expect(listedMcp!.package.command).toBe('node');
 
     const skillPackagePut = await server.app.inject({
       method: 'PUT',
-      url: `/api/resources/${encodeURIComponent('skill:role-skill')}/package`,
+      url: '/api/skills/role-skill/package',
+      headers: UI,
       payload: {
         expectedRevision: 1,
         package: {
@@ -590,14 +586,15 @@ describe('L4-UI-U1 server contract bridge', () => {
     expect(skillPackagePut.json().data.revision).toBe(2);
     const skillPackageAfter = await server.app.inject({
       method: 'GET',
-      url: `/api/resources/${encodeURIComponent('skill:role-skill')}/package`
+      url: '/api/skills/role-skill/package'
     });
     expect(
       (skillPackageAfter.json().data.files as Array<Record<string, any>>).map((file) => file.path)
     ).toEqual(expect.arrayContaining(['SKILL.md', 'notes/extra.txt']));
     const stalePackagePut = await server.app.inject({
       method: 'PUT',
-      url: `/api/resources/${encodeURIComponent('skill:role-skill')}/package`,
+      url: '/api/skills/role-skill/package',
+      headers: UI,
       payload: {
         expectedRevision: 1,
         package: {
@@ -617,7 +614,9 @@ describe('L4-UI-U1 server contract bridge', () => {
         description: 'Plans work',
         instructions: 'Be careful and concise',
         avatar: 'pixel:reviewer',
-        runtimeConfigId: config.runtimeConfigId,
+        runtimeId: 'claude',
+        authSource: 'workbench_credential',
+        credentialIds: ['cred-1'],
         resources: [
           { resourceId: 'skill:role-skill', revision: 2 },
           { resourceId: 'mcp:role-mcp', revision: 2 },
@@ -637,7 +636,9 @@ describe('L4-UI-U1 server contract bridge', () => {
       description: 'Plans work',
       instructions: 'Be careful and concise',
       avatar: 'pixel:reviewer',
-      runtimeConfigId: config.runtimeConfigId,
+      runtimeId: 'claude',
+      authSource: 'workbench_credential',
+      credentialIds: ['cred-1'],
       permissionMode: 'plan',
       studioAuthority: true,
       archived: false,
@@ -645,6 +646,7 @@ describe('L4-UI-U1 server contract bridge', () => {
       model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
       thinking: { variant: 'high' }
     });
+    expect(uiRole.runtimeConfigId).toBeUndefined();
     expect(uiRole.roleId).toBeTypeOf('string');
     expect(uiRole.resources).toEqual(
       expect.arrayContaining([
@@ -686,7 +688,9 @@ describe('L4-UI-U1 server contract bridge', () => {
         instructions: 'Updated instructions',
         permissionMode: 'full-access',
         studioAuthority: false,
-        runtimeConfigId: config.runtimeConfigId,
+        runtimeId: 'codex',
+        authSource: 'native_current',
+        credentialIds: [],
         resources: [{ resourceId: 'skill:role-skill', revision: 2 }],
         model: null,
         thinking: null,
@@ -700,6 +704,9 @@ describe('L4-UI-U1 server contract bridge', () => {
       instructions: 'Updated instructions',
       permissionMode: 'full-access',
       studioAuthority: false,
+      runtimeId: 'codex',
+      authSource: 'native_current',
+      credentialIds: [],
       revision: 2,
       model: null,
       thinking: null
@@ -735,14 +742,19 @@ describe('L4-UI-U1 server contract bridge', () => {
 
     const archivedSkill = await server.app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent('skill:role-skill')}/archive`,
+      url: '/api/skills/role-skill/archive',
+      headers: UI,
       payload: { expectedRevision: 2 }
     });
     expect(archivedSkill.statusCode).toBe(200);
-    expect(archivedSkill.json().data).toMatchObject({ archived: true, revision: 3 });
+    expect(archivedSkill.json().data).toMatchObject({
+      resourceId: 'skill:role-skill',
+      archived: true,
+      revision: 3
+    });
     const resourcesActive = await server.app.inject({
       method: 'GET',
-      url: '/api/resources',
+      url: '/api/skills',
       headers: UI
     });
     expect(
@@ -750,7 +762,7 @@ describe('L4-UI-U1 server contract bridge', () => {
     ).toBe(false);
     const resourcesAll = await server.app.inject({
       method: 'GET',
-      url: '/api/resources?includeArchived=true',
+      url: '/api/skills?includeArchived=true',
       headers: UI
     });
     expect(
@@ -986,7 +998,7 @@ describe('L4-UI-U1 server contract bridge', () => {
     expect(importedMcp.json().data.counts.created).toBe(1);
     const resources = await server.app.inject({
       method: 'GET',
-      url: '/api/resources?includeArchived=true',
+      url: '/api/connections/mcps?includeArchived=true',
       headers: UI
     });
     const hostMcpResource = (resources.json().data as Array<Record<string, any>>).find(
@@ -1063,13 +1075,18 @@ describe('L4-UI-U1 server contract bridge', () => {
     mcpServers.push(localMcp);
     const probeResource = await server.app.inject({
       method: 'POST',
-      url: '/api/resources',
-      payload: { kind: 'mcp', name: 'probe-mcp' }
+      url: '/api/connections/mcps',
+      headers: UI,
+      payload: {
+        name: 'probe-mcp',
+        package: { transport: 'stdio', command: 'npx' }
+      }
     });
     expect(probeResource.statusCode).toBe(200);
     const probePut = await server.app.inject({
       method: 'PUT',
-      url: `/api/resources/${encodeURIComponent('mcp:probe-mcp')}/package`,
+      url: '/api/connections/mcps/probe-mcp',
+      headers: UI,
       payload: {
         expectedRevision: 1,
         package: {
@@ -1457,7 +1474,8 @@ describe('L4-UI-U1 server contract bridge', () => {
     for (const readUrl of [
       '/api/runtimes',
       '/api/runtime-brands',
-      '/api/resources',
+      '/api/skills?includeArchived=true',
+      '/api/connections/mcps?includeArchived=true',
       '/api/credentials',
       '/api/memory-connections',
       '/api/mcp/host-discovered',

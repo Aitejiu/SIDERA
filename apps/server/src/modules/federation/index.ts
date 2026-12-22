@@ -1545,14 +1545,16 @@ export function createFederationModule(options: FederationModuleOptions): Federa
           avatar: role.avatar ?? null,
           archived: asset.archived === true,
           revision: 1,
-          runtimeConfigId: `rcfg_${role.id}`,
+          runtimeId: role.preferredRuntimeId ?? 'claude',
+          authSource: 'native_current',
+          credentialIds: [],
           resources: [
             ...role.skillSlugs.map((slug) => ({ resourceId: `skill:${slug}`, revision: 1 })),
             ...role.mcpServerNames.map((name) => ({ resourceId: `mcp:${name}`, revision: 1 }))
           ],
           permissionMode,
           studioAuthority: false,
-          model: null,
+          model: role.preferredModel ? { modelId: role.preferredModel } : null,
           thinking: null,
           runnable: Boolean(role.preferredRuntimeId)
         });
@@ -1563,45 +1565,48 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         body: JSON.stringify({ ok: true, data: roles })
       };
     }
-    if (pathname === '/api/resources') {
-      const resources = (peer.lastSnapshot.catalog?.skills ?? [])
+    if (pathname === '/api/skills') {
+      const skills = (peer.lastSnapshot.catalog?.skills ?? [])
         .filter((skillAsset) => includeArchived || skillAsset.archived !== true)
-        .map((skillAsset) => ({
-          resourceId: 'skill:' + skillAsset.id,
-          kind: 'skill',
-          name: skillAsset.skill?.name ?? skillAsset.id,
-          slug: skillAsset.id,
-          description: skillAsset.skill?.description ?? '',
-          archived: skillAsset.archived === true,
-          enabled: true
-        }));
+        .map((skillAsset) => {
+          const content = skillAsset.skill?.content ?? '';
+          const sizeBytes = Buffer.byteLength(content, 'utf8');
+          return {
+            slug: skillAsset.id,
+            resourceId: 'skill:' + skillAsset.id,
+            kind: 'skill',
+            name: skillAsset.skill?.name ?? skillAsset.id,
+            description: skillAsset.skill?.description ?? '',
+            archived: skillAsset.archived === true,
+            revision: 1,
+            configuration: { slug: skillAsset.id, sources: [] },
+            package: {
+              format: 'sidera-skill-v1',
+              totalBytes: sizeBytes,
+              files: skillAsset.skill?.content
+                ? [
+                    {
+                      path: 'SKILL.md',
+                      encoding: 'utf8',
+                      content: skillAsset.skill.content,
+                      sizeBytes
+                    }
+                  ]
+                : []
+            }
+          };
+        });
       return {
         statusCode: 200,
         headers,
-        body: JSON.stringify({ ok: true, data: resources })
+        body: JSON.stringify({ ok: true, data: skills })
       };
     }
-    if (pathname === '/api/runtime-configs') {
-      const timestamp = peer.lastSeenAt ?? new Date(0).toISOString();
-      const configs = peer.lastSnapshot.catalog.roles
-        .map((asset) => asset.role)
-        .filter((role): role is NonNullable<typeof role> => Boolean(role))
-        .map((role) => ({
-          runtimeConfigId: `rcfg_${role.id}`,
-          name: role.name || role.id,
-          description: role.description || '',
-          runtimeId: role.preferredRuntimeId ?? 'claude',
-          authSource: 'native_current',
-          credentialIds: [],
-          archived: false,
-          revision: 1,
-          createdAt: timestamp,
-          updatedAt: timestamp
-        }));
+    if (pathname === '/api/connections/mcps') {
       return {
         statusCode: 200,
         headers,
-        body: JSON.stringify({ ok: true, data: configs })
+        body: JSON.stringify({ ok: true, data: [] })
       };
     }
     if (pathname === '/api/credentials') {

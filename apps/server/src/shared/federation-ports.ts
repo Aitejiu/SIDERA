@@ -434,12 +434,6 @@ export function isFederationHostActionPath(apiPath: string, method?: string): bo
     return true;
   }
   if (/^\/api\/mcp\/probe\/?$/.test(pathname) && matches('POST')) return true;
-  if (
-    /^\/api\/resources\/mcp(?::|%3A)/i.test(pathname) &&
-    matches('PUT', 'POST', 'DELETE')
-  ) {
-    return true;
-  }
   if (/^\/api\/credentials\/?$/.test(pathname) && matches('POST')) return true;
   if (/^\/api\/credentials\/[^/]+\/secret\/?$/.test(pathname) && matches('PUT')) {
     return true;
@@ -457,7 +451,7 @@ export function isFederationHostActionPath(apiPath: string, method?: string): bo
     return true;
   }
   if (
-    /^\/api\/connections\/mcps(?:\/[^/]+)?\/?$/.test(pathname) &&
+    /^\/api\/connections\/mcps(?:\/[^/]+(?:\/(?:archive|unarchive))?)?\/?$/.test(pathname) &&
     matches('POST', 'PUT', 'DELETE')
   ) {
     return true;

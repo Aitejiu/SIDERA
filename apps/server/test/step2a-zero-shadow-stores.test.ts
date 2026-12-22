@@ -153,23 +153,7 @@ describe('Step 2A L4 zero shadow stores', () => {
     });
     const app = server1.app;
 
-    // 1) Runtime config + role create/edit/archive.
-    const cfgRes = await app.inject({
-      method: 'POST',
-      url: '/api/runtime-configs',
-      headers: UI,
-      payload: {
-        name: 'Shadow Cfg',
-        description: 'Shadow config description',
-        runtimeId: 'codex',
-        authSource: 'workbench_credential',
-        credentialIds: ['cred-shadow'],
-        model: { providerId: 'openai', modelId: 'gpt-shadow' },
-        thinking: { variant: 'high' }
-      }
-    });
-    expect(cfgRes.statusCode, cfgRes.body).toBe(200);
-    const config = cfgRes.json().data as Record<string, any>;
+    // 1) Role create/edit/archive via clean /api/roles contract.
     const roleCreate = await app.inject({
       method: 'POST',
       url: '/api/roles',
@@ -177,7 +161,9 @@ describe('Step 2A L4 zero shadow stores', () => {
       payload: {
         name: 'Shadow Role',
         description: 'Keeps model config',
-        runtimeConfigId: config.runtimeConfigId,
+        runtimeId: 'codex',
+        authSource: 'workbench_credential',
+        credentialIds: ['cred-shadow'],
         permissionMode: 'plan',
         studioAuthority: true,
         resources: [{ resourceId: 'mem:default', revision: 1 }],
@@ -189,12 +175,15 @@ describe('Step 2A L4 zero shadow stores', () => {
     const createdRole = roleCreate.json().data as Record<string, any>;
     expect(createdRole).toMatchObject({
       name: 'Shadow Role',
-      runtimeConfigId: config.runtimeConfigId,
+      runtimeId: 'codex',
+      authSource: 'workbench_credential',
+      credentialIds: ['cred-shadow'],
       revision: 1,
       archived: false,
       model: { providerId: 'openai', modelId: 'gpt-shadow' },
       thinking: { variant: 'high' }
     });
+    expect(createdRole.runtimeConfigId).toBeUndefined();
     const roleId = createdRole.roleId as string;
     const rolePatch = await app.inject({
       method: 'PATCH',
@@ -204,7 +193,7 @@ describe('Step 2A L4 zero shadow stores', () => {
         expectedRevision: 1,
         name: 'Shadow Role v2',
         description: 'Keeps model config v2',
-        runtimeConfigId: config.runtimeConfigId,
+        runtimeId: 'codex',
         model: { providerId: 'openai', modelId: 'gpt-shadow-2' },
         thinking: { variant: 'xhigh' },
         studioAuthority: false
@@ -230,9 +219,9 @@ describe('Step 2A L4 zero shadow stores', () => {
     // 2) Skill + MCP create / archive / restore.
     const skillCreate = await app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/skills',
+      headers: UI,
       payload: {
-        kind: 'skill',
         name: 'shadow-skill',
         description: 'Shadow skill description',
         configuration: { sources: ['claude'] }
@@ -248,14 +237,16 @@ describe('Step 2A L4 zero shadow stores', () => {
     });
     const skillArchive = await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent('skill:shadow-skill')}/archive`,
+      url: `/api/skills/${encodeURIComponent('shadow-skill')}/archive`,
+      headers: UI,
       payload: { expectedRevision: 1 }
     });
     expect(skillArchive.statusCode).toBe(200);
     expect(skillArchive.json().data).toMatchObject({ archived: true, revision: 2 });
     const skillUnarchive = await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent('skill:shadow-skill')}/unarchive`,
+      url: `/api/skills/${encodeURIComponent('shadow-skill')}/unarchive`,
+      headers: UI,
       payload: { expectedRevision: 2 }
     });
     expect(skillUnarchive.statusCode).toBe(200);
@@ -263,13 +254,12 @@ describe('Step 2A L4 zero shadow stores', () => {
 
     const mcpCreate = await app.inject({
       method: 'POST',
-      url: '/api/resources',
+      url: '/api/connections/mcps',
+      headers: UI,
       payload: {
-        kind: 'mcp',
         name: 'shadow-mcp',
         description: 'Shadow MCP description',
-        command: 'node',
-        args: ['-v'],
+        package: { transport: 'stdio', command: 'node', args: ['-v'] },
         configuration: { sources: ['codex'] }
       }
     });
@@ -282,14 +272,16 @@ describe('Step 2A L4 zero shadow stores', () => {
     });
     const mcpArchive = await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent('mcp:shadow-mcp')}/archive`,
+      url: `/api/connections/mcps/${encodeURIComponent('shadow-mcp')}/archive`,
+      headers: UI,
       payload: { expectedRevision: 1 }
     });
     expect(mcpArchive.statusCode).toBe(200);
     expect(mcpArchive.json().data).toMatchObject({ archived: true, revision: 2 });
     const mcpUnarchive = await app.inject({
       method: 'POST',
-      url: `/api/resources/${encodeURIComponent('mcp:shadow-mcp')}/unarchive`,
+      url: `/api/connections/mcps/${encodeURIComponent('shadow-mcp')}/unarchive`,
+      headers: UI,
       payload: { expectedRevision: 2 }
     });
     expect(mcpUnarchive.statusCode).toBe(200);
@@ -518,22 +510,6 @@ describe('Step 2A L4 zero shadow stores', () => {
       archived: true,
       revision: 3,
       studioAuthority: false,
-      runtimeConfigId: config.runtimeConfigId,
-      model: { providerId: 'openai', modelId: 'gpt-shadow-2' },
-      thinking: { variant: 'xhigh' }
-    });
-
-    const configsAfter = await app2.inject({
-      method: 'GET',
-      url: '/api/runtime-configs?includeArchived=true',
-      headers: UI
-    });
-    const configAfter = (configsAfter.json().data as Array<Record<string, any>>).find(
-      (entry) => entry.runtimeConfigId === config.runtimeConfigId
-    );
-    expect(configAfter).toMatchObject({
-      runtimeConfigId: config.runtimeConfigId,
-      name: 'Shadow Cfg',
       runtimeId: 'codex',
       authSource: 'workbench_credential',
       credentialIds: ['cred-shadow'],
@@ -541,19 +517,32 @@ describe('Step 2A L4 zero shadow stores', () => {
       thinking: { variant: 'xhigh' }
     });
 
-    const resourcesAfter = await app2.inject({
+    const legacyConfigsAfter = await app2.inject({
       method: 'GET',
-      url: '/api/resources?includeArchived=true',
+      url: '/api/runtime-configs?includeArchived=true',
       headers: UI
     });
-    const resourcesData = resourcesAfter.json().data as Array<Record<string, any>>;
-    expect(resourcesData.find((entry) => entry.resourceId === 'skill:shadow-skill')).toMatchObject({
+    expect(legacyConfigsAfter.statusCode).toBe(404);
+
+    const skillsAfter = await app2.inject({
+      method: 'GET',
+      url: '/api/skills?includeArchived=true',
+      headers: UI
+    });
+    const skillsData = skillsAfter.json().data as Array<Record<string, any>>;
+    expect(skillsData.find((entry) => entry.resourceId === 'skill:shadow-skill')).toMatchObject({
       archived: false,
       revision: 3,
       description: 'Shadow skill description',
       configuration: { sources: ['claude'] }
     });
-    expect(resourcesData.find((entry) => entry.resourceId === 'mcp:shadow-mcp')).toMatchObject({
+    const mcpsAfter = await app2.inject({
+      method: 'GET',
+      url: '/api/connections/mcps?includeArchived=true',
+      headers: UI
+    });
+    const mcpsData = mcpsAfter.json().data as Array<Record<string, any>>;
+    expect(mcpsData.find((entry) => entry.resourceId === 'mcp:shadow-mcp')).toMatchObject({
       archived: false,
       revision: 3,
       description: 'Shadow MCP description'
@@ -803,19 +792,6 @@ describe('Step 2A L4 zero shadow stores', () => {
       actorHost: createFakeActorHost(),
       hostHomeDir
     });
-    const cfgRes = await server.app.inject({
-      method: 'POST',
-      url: '/api/runtime-configs',
-      headers: UI,
-      payload: {
-        name: 'Clear Cfg',
-        runtimeId: 'claude',
-        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
-        thinking: { variant: 'high' }
-      }
-    });
-    expect(cfgRes.statusCode).toBe(200);
-    const cfg = cfgRes.json().data as Record<string, any>;
     const roleRes = await server.app.inject({
       method: 'POST',
       url: '/api/roles',
@@ -823,7 +799,9 @@ describe('Step 2A L4 zero shadow stores', () => {
       payload: {
         name: 'Clear Role',
         description: 'Role that will be cleared',
-        runtimeConfigId: cfg.runtimeConfigId,
+        runtimeId: 'claude',
+        authSource: 'native_current',
+        credentialIds: [],
         model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
         thinking: { variant: 'high' }
       }
@@ -848,17 +826,12 @@ describe('Step 2A L4 zero shadow stores', () => {
     expect(profile?.preferredModel).toBeUndefined();
     expect(profile?.preferredProviderId).toBeUndefined();
     expect(profile?.preferredEffort).toBeUndefined();
-    const configs = await server.app.inject({
+    const legacyConfigs = await server.app.inject({
       method: 'GET',
       url: '/api/runtime-configs?includeArchived=true',
       headers: UI
     });
-    const cfgAfter = (configs.json().data as Array<Record<string, any>>).find(
-      (entry) => entry.runtimeConfigId === cfg.runtimeConfigId
-    );
-    expect(cfgAfter).toBeDefined();
-    expect(cfgAfter!.model).toBeUndefined();
-    expect(cfgAfter!.thinking).toBeUndefined();
+    expect(legacyConfigs.statusCode).toBe(404);
   });
 
   it('attributes drained L2 queued turns to their own executions and preserves terminal ordering', async () => {
@@ -1349,16 +1322,21 @@ describe('Step 2A L4 zero shadow stores', () => {
       ephemeral: { demandId: 'dmd-legacy', archived: false }
     });
 
-    const configsRes = await server1.app.inject({
+    const legacyConfigsRes = await server1.app.inject({
       method: 'GET',
       url: '/api/runtime-configs?includeArchived=true',
       headers: UI
     });
-    const migratedConfig = (configsRes.json().data as Array<Record<string, any>>).find(
-      (entry) => entry.runtimeConfigId === 'rcfg_legacy-role'
+    expect(legacyConfigsRes.statusCode).toBe(404);
+    const migratedRolesRes = await server1.app.inject({
+      method: 'GET',
+      url: '/api/roles?includeArchived=true',
+      headers: UI
+    });
+    const migratedRole = (migratedRolesRes.json().data as Array<Record<string, any>>).find(
+      (entry) => entry.roleId === 'legacy-role'
     );
-    expect(migratedConfig).toMatchObject({
-      runtimeConfigId: 'rcfg_legacy-role',
+    expect(migratedRole).toMatchObject({
       runtimeId: 'codex',
       authSource: 'workbench_credential',
       credentialIds: ['cred-legacy'],
@@ -1382,18 +1360,24 @@ describe('Step 2A L4 zero shadow stores', () => {
       metadata: { description: 'Legacy custom mcp desc', sources: ['codex'] }
     });
 
-    const resourcesRes = await server1.app.inject({
+    const skillsRes = await server1.app.inject({
       method: 'GET',
-      url: '/api/resources?includeArchived=true',
+      url: '/api/skills?includeArchived=true',
       headers: UI
     });
-    const resourcesData = resourcesRes.json().data as Array<Record<string, any>>;
-    expect(resourcesData.find((entry) => entry.resourceId === 'skill:legacy-skill')).toMatchObject({
+    const skillsData = skillsRes.json().data as Array<Record<string, any>>;
+    expect(skillsData.find((entry) => entry.resourceId === 'skill:legacy-skill')).toMatchObject({
       archived: true,
       description: 'Legacy custom skill desc',
       configuration: { sources: ['claude'] }
     });
-    expect(resourcesData.find((entry) => entry.resourceId === 'mcp:legacy-mcp')).toMatchObject({
+    const mcpsRes = await server1.app.inject({
+      method: 'GET',
+      url: '/api/connections/mcps?includeArchived=true',
+      headers: UI
+    });
+    const mcpsData = mcpsRes.json().data as Array<Record<string, any>>;
+    expect(mcpsData.find((entry) => entry.resourceId === 'mcp:legacy-mcp')).toMatchObject({
       archived: true,
       description: 'Legacy custom mcp desc'
     });
