@@ -24,7 +24,7 @@ const agentPkgDir = path.join(repoRoot, 'packages', 'agent');
 const tscBin = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
 // Re-locked L1 and L2 freeze commits for the Step 1B seams pass.
 const LOCKED_L1_COMMIT = '411e91412073511e220e22d840581af530a71bb4';
-const LOCKED_L2_COMMIT = '3ce7244a45e6ca0ca896d9533c2f12b84e901086';
+const LOCKED_L2_COMMIT = '012b6363e75bf5ae268473074d8092cee3e796c6';
 
 function run(cmd, args, cwd) {
   return execFileSync(cmd, args, {
