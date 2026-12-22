@@ -301,7 +301,7 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
 .runtimeIssuesList{display:flex;flex-direction:column}
 .runtimeIssuesMeta{margin-bottom:2px}
 .runtimeIssuesMeta small{font-size:12px;color:var(--sub)}
-.runtimeIssueCurrent{grid-area:action;align-self:center;font-size:12px;color:var(--sub);white-space:nowrap}
+.runtimeIssueCurrent{align-self:center;padding:4px 10px;font-size:12px;color:var(--sub);white-space:nowrap}
 .runtimeIssueRow{display:grid;grid-template-columns:6px 144px minmax(0,1fr) auto;gap:10px;align-items:center;min-height:44px;border-bottom:1px solid var(--edge);padding:0;font-size:13px;text-align:left;width:100%}
 .runtimeIssueDot{width:6px;height:6px;border-radius:50%;background:var(--bad);flex:none}
 .runtimeIssueBrand{font-size:13px;font-weight:550;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -317,6 +317,7 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
  .runtimeIssueBrand{grid-area:brand;white-space:normal}
  .runtimeIssueReason{grid-area:reason}
  .runtimeIssueRow button{grid-area:action;min-height:44px;width:88px;height:44px;padding:0;display:inline-flex;align-items:center;justify-content:center}
+ .runtimeIssueCurrent{grid-area:action;justify-self:center;padding:0}
  .runtimeIssuesEmpty button{min-height:44px}
 }
 @media(prefers-reduced-motion:reduce){

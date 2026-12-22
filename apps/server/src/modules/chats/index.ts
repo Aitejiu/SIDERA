@@ -12,6 +12,8 @@ import type {
   AgentSession,
   AgentSessionEvent,
   AgentWorkspace,
+  LedgerTurnCompletedEntry,
+  QueuedAgentInput,
   RuntimePromptImage,
   SessionState,
   TurnExecutionResult,
@@ -491,6 +493,17 @@ function runShellCommand(
   });
 }
 
+interface ActiveUiExecution {
+  readonly inputId: string;
+  readonly executionId: string;
+  readonly isDrainedL2Turn?: boolean;
+  beforeGit: GitWorkspaceSummary | null;
+  assistantText: string;
+  settled: boolean;
+  readonly toolStarted: Set<string>;
+  gitFinalizePromise: Promise<void> | null;
+}
+
 export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
   const { workspace, defaultWorkspaceCwd, allowedRoots } = options;
   const dataDir = path.resolve(options.dataDir);
@@ -524,17 +537,14 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     );
     return sessionExtensionMetadataFromChatMetadata(normalized);
   };
-  const activeExecutions = new Map<
+  const activeExecutions = new Map<string, ActiveUiExecution>();
+  const trackedL2Queues = new Map<
     string,
-    {
-      readonly inputId: string;
-      readonly executionId: string;
-      beforeGit: GitWorkspaceSummary | null;
-      assistantText: string;
-      settled: boolean;
-      toolStarted: Set<string>;
-    }
+    Array<{ readonly queueId: string; readonly text: string; readonly enqueuedAt: string }>
   >();
+  const withdrawingL2QueueIds = new Map<string, Set<string>>();
+  const pendingGitFinalizers = new Map<string, Set<Promise<void>>>();
+  const outerSendDepth = new Map<string, number>();
   const uiManagedQueuedInputs = new Set<string>();
 
   const sessions = new Map<string, AgentSession>();
@@ -1011,47 +1021,43 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     return queued[0] ?? null;
   };
 
-  const finishUiExecution = async (params: {
+  const waitPendingGitFinalizers = async (chatId: string): Promise<void> => {
+    const pending = [...(pendingGitFinalizers.get(chatId) ?? [])];
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
+  };
+
+  const settleActiveUiExecutionSync = (params: {
     readonly session: AgentSession;
-    readonly hub: ChatEventHub;
-    readonly active: {
-      readonly inputId: string;
-      readonly executionId: string;
-      beforeGit: GitWorkspaceSummary | null;
-      assistantText: string;
-      settled: boolean;
-      readonly toolStarted: Set<string>;
-    };
+    readonly active: ActiveUiExecution;
     readonly outcome: 'succeeded' | 'failed' | 'interrupted';
     readonly finalText: string;
+    readonly ledgerTurnId?: string;
     readonly reasonCode?: string;
     readonly errorMessage?: string;
-  }): Promise<void> => {
-    const { session, hub, active, outcome, finalText, reasonCode, errorMessage } = params;
+  }): void => {
+    const { session, active, outcome, finalText, ledgerTurnId, reasonCode, errorMessage } =
+      params;
     const chatId = session.id;
+    if (active.settled) return;
     active.settled = true;
-    if (activeExecutions.get(chatId) === active) activeExecutions.delete(chatId);
-    runtimeStatus.markRunning(chatId, false);
-    const metadata = ensureMetadataForState(session.state);
-    const workspaceCwd = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd);
-    let changes: TurnChangesSummary | null = null;
-    if (workspaceCwd && active.beforeGit) {
-      try {
-        const afterGit = await getGitWorkspaceSummary(workspaceCwd);
-        changes = diffTurnChanges(active.beforeGit, afterGit);
-      } catch {
-        changes = null;
-      }
+    if (activeExecutions.get(chatId) === active) {
+      activeExecutions.delete(chatId);
     }
-    writeTurnSnapshot(chatId, active.executionId, changes);
-    appendUiRecord(
+    if (typeof ledgerTurnId === 'string' && ledgerTurnId.trim().length > 0) {
+      recordStore.markLedgerTurnProjected(chatId, ledgerTurnId);
+      recordStore.markLedgerTurnProjected(chatId, active.inputId);
+    } else if (active.inputId.trim().length > 0) {
+      recordStore.markLedgerTurnProjected(chatId, active.inputId);
+    }
+    writeTurnSnapshot(chatId, active.executionId, null);
+    const terminalRec = appendUiRecord(
       chatId,
       'terminal',
       {
         outcome,
         text: finalText,
-        ...(reasonCode ? { reasonCode } : {}),
-        ...(changes && changes.fileCount > 0 ? { turnChangesSummary: changes } : {})
+        ...(reasonCode ? { reasonCode } : {})
       },
       { executionId: active.executionId }
     );
@@ -1071,21 +1077,74 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       ...(reasonCode ? { reasonCode } : {}),
       ...(errorMessage ? { errorMessage } : {})
     });
-    try {
-      const latest = await workspace.sessionStore.loadSessionState(chatId);
-      if (latest) {
-        metadataStore.upsert(chatId, {
-          updatedAt: latest.updatedAt,
-          lastReadAt: null,
-          unreadCompletedAt: new Date().toISOString()
-        });
+    const metadata = ensureMetadataForState(session.state);
+    const workspaceCwd = metadata.unbound
+      ? null
+      : (metadata.workspaceCwd ?? session.state.cwd);
+    const finalize = async (): Promise<void> => {
+      try {
+        if (workspaceCwd && active.beforeGit) {
+          let changes: TurnChangesSummary | null = null;
+          try {
+            const afterGit = await getGitWorkspaceSummary(workspaceCwd);
+            changes = diffTurnChanges(active.beforeGit, afterGit);
+          } catch {
+            changes = null;
+          }
+          writeTurnSnapshot(chatId, active.executionId, changes);
+          if (changes && changes.fileCount > 0) {
+            recordStore.patchRecordData(chatId, terminalRec.sequence, {
+              turnChangesSummary: changes
+            });
+          }
+        }
+      } finally {
+        try {
+          const latest = await workspace.sessionStore.loadSessionState(chatId);
+          if (latest) {
+            metadataStore.upsert(chatId, {
+              updatedAt: latest.updatedAt,
+              lastReadAt: null,
+              unreadCompletedAt: new Date().toISOString()
+            });
+          }
+        } catch {
+          // Index persistence is best-effort after turn settlement.
+        }
+        await flushSessionMeta();
+        publishUi('chats.changed', { chatId });
+        publishUi('chat.unread', { chatId });
       }
-    } catch {
-      // Index persistence is best-effort after turn settlement.
+    };
+    const finalizer = finalize().catch(() => undefined);
+    active.gitFinalizePromise = finalizer;
+    let pending = pendingGitFinalizers.get(chatId);
+    if (!pending) {
+      pending = new Set();
+      pendingGitFinalizers.set(chatId, pending);
     }
+    pending.add(finalizer);
+    void finalizer.then(() => {
+      const current = pendingGitFinalizers.get(chatId);
+      if (!current) return;
+      current.delete(finalizer);
+      if (current.size === 0) pendingGitFinalizers.delete(chatId);
+    });
+  };
+
+  const finishUiExecution = async (params: {
+    readonly session: AgentSession;
+    readonly hub: ChatEventHub;
+    readonly active: ActiveUiExecution;
+    readonly outcome: 'succeeded' | 'failed' | 'interrupted';
+    readonly finalText: string;
+    readonly reasonCode?: string;
+    readonly errorMessage?: string;
+    readonly ledgerTurnId?: string;
+  }): Promise<void> => {
+    settleActiveUiExecutionSync(params);
+    await waitPendingGitFinalizers(params.session.id);
     await flushSessionMeta();
-    publishUi('chats.changed', { chatId });
-    publishUi('chat.unread', { chatId });
   };
 
   const maybeStartNextQueuedUiInput = (session: AgentSession): void => {
@@ -1106,13 +1165,14 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     const executionId = `exec_${randomUUID()}`;
     const hub = ensureHub(chatId);
     runtimeStatus.markRunning(chatId, true);
-    const active = {
+    const active: ActiveUiExecution = {
       inputId: inputRecord.inputId,
       executionId,
-      beforeGit: null as GitWorkspaceSummary | null,
+      beforeGit: null,
       assistantText: '',
       settled: false,
-      toolStarted: new Set<string>()
+      toolStarted: new Set<string>(),
+      gitFinalizePromise: null
     };
     activeExecutions.set(chatId, active);
     recordStore.updateInput(chatId, inputRecord.inputId, {
@@ -1162,6 +1222,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       ...(reasonCode ? { reasonCode } : {}),
       ...(errorMessage ? { errorMessage } : {})
     });
+    runtimeStatus.markRunning(chatId, false);
     hub.append({
       kind: outcome === 'succeeded' ? 'turn_settled' : 'turn_failed',
       sessionId: chatId,
@@ -1703,11 +1764,212 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     }
   };
 
+  const withdrawL2QueuedInput = async (
+    session: AgentSession,
+    queueId: string
+  ): Promise<{ readonly withdrawn: boolean }> => {
+    let set = withdrawingL2QueueIds.get(session.id);
+    if (!set) {
+      set = new Set();
+      withdrawingL2QueueIds.set(session.id, set);
+    }
+    set.add(queueId);
+    try {
+      return await session.withdraw(queueId);
+    } finally {
+      set.delete(queueId);
+      if (set.size === 0) withdrawingL2QueueIds.delete(session.id);
+    }
+  };
+
+  const handleQueueUpdated = (
+    session: AgentSession,
+    queuedInputs: readonly QueuedAgentInput[]
+  ): void => {
+    const chatId = session.id;
+    const prev = trackedL2Queues.get(chatId) ?? [];
+    const curr = queuedInputs.map((item) => ({
+      queueId: item.queueId,
+      text: item.text,
+      enqueuedAt: item.enqueuedAt
+    }));
+    trackedL2Queues.set(chatId, curr);
+    const prevIds = new Set(prev.map((item) => item.queueId));
+    const currIds = new Set(curr.map((item) => item.queueId));
+
+    for (const item of curr) {
+      if (prevIds.has(item.queueId)) continue;
+      if (recordStore.getInput(chatId, item.queueId)) continue;
+      const created = recordStore.createInput(chatId, {
+        inputId: item.queueId,
+        kind: 'message',
+        text: item.text,
+        status: 'queued',
+        createdAt: item.enqueuedAt
+      });
+      appendUiRecord(chatId, 'input.submitted', {
+        inputId: item.queueId,
+        kind: 'message',
+        text: item.text,
+        queueOrder: created.queueOrder
+      });
+    }
+
+    const withdrawing = withdrawingL2QueueIds.get(chatId);
+    for (const item of prev) {
+      if (currIds.has(item.queueId)) continue;
+      if (withdrawing?.has(item.queueId)) {
+        recordStore.updateInput(chatId, item.queueId, { status: 'withdrawn' });
+        continue;
+      }
+      let queuedInput = recordStore.getInput(chatId, item.queueId);
+      if (!queuedInput) {
+        queuedInput = recordStore.createInput(chatId, {
+          inputId: item.queueId,
+          kind: 'message',
+          text: item.text,
+          status: 'queued',
+          createdAt: item.enqueuedAt
+        });
+        appendUiRecord(chatId, 'input.submitted', {
+          inputId: item.queueId,
+          kind: 'message',
+          text: item.text,
+          queueOrder: queuedInput.queueOrder
+        });
+      }
+      const existingActive = activeExecutions.get(chatId);
+      if (existingActive && !existingActive.settled) {
+        settleActiveUiExecutionSync({
+          session,
+          active: existingActive,
+          outcome: 'failed',
+          finalText: existingActive.assistantText,
+          reasonCode: 'turn_superseded'
+        });
+      }
+      const executionId = `exec_${randomUUID()}`;
+      recordStore.updateInput(chatId, item.queueId, {
+        status: 'running',
+        executionId
+      });
+      appendUiRecord(
+        chatId,
+        'input.accepted',
+        { inputId: item.queueId, executionId },
+        { executionId }
+      );
+      const drainedActive: ActiveUiExecution = {
+        inputId: item.queueId,
+        executionId,
+        isDrainedL2Turn: true,
+        beforeGit: null,
+        assistantText: '',
+        settled: false,
+        toolStarted: new Set<string>(),
+        gitFinalizePromise: null
+      };
+      activeExecutions.set(chatId, drainedActive);
+      runtimeStatus.markRunning(chatId, true);
+      const metadata = ensureMetadataForState(session.state);
+      const workspaceCwd = metadata.unbound
+        ? null
+        : (metadata.workspaceCwd ?? session.state.cwd);
+      const skipTurnGitSnapshot =
+        metadata.roleKind === 'worker' ||
+        metadata.roleKind === 'reviewer' ||
+        metadata.roleKind === 'verifier';
+      if (workspaceCwd && !skipTurnGitSnapshot) {
+        void captureGitBaseline(workspaceCwd)
+          .then((baseline) => {
+            if (!drainedActive.settled) {
+              drainedActive.beforeGit = baseline;
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+  };
+
+  const handleLedgerAppendedTurn = (
+    session: AgentSession,
+    entry: LedgerTurnCompletedEntry
+  ): void => {
+    const chatId = session.id;
+    const active = activeExecutions.get(chatId);
+    if (active && !active.settled) {
+      const outcome: 'succeeded' | 'failed' | 'interrupted' =
+        entry.outcome === 'failed'
+          ? 'failed'
+          : entry.outcome === 'aborted'
+            ? 'interrupted'
+            : 'succeeded';
+      const reasonCode =
+        outcome === 'failed'
+          ? 'turn_failed'
+          : outcome === 'interrupted'
+            ? 'interrupted'
+            : undefined;
+      const errorMessage = entry.errorMessage;
+      const finalText = entry.assistantText || active.assistantText;
+      settleActiveUiExecutionSync({
+        session,
+        active,
+        outcome,
+        finalText,
+        ledgerTurnId: entry.turnId,
+        ...(reasonCode ? { reasonCode } : {}),
+        ...(errorMessage ? { errorMessage } : {})
+      });
+      if (
+        active.isDrainedL2Turn === true &&
+        (trackedL2Queues.get(chatId)?.length ?? 0) === 0 &&
+        (outerSendDepth.get(chatId) ?? 0) === 0
+      ) {
+        void (async () => {
+          try {
+            await waitPendingGitFinalizers(chatId);
+            await flushSessionMeta();
+          } catch {
+            // Best-effort finalization for drained turns.
+          }
+          if (!activeExecutions.has(chatId)) {
+            runtimeStatus.markRunning(chatId, false);
+          }
+          const hub = ensureHub(chatId);
+          hub.append({
+            kind: 'turn_settled',
+            sessionId: chatId,
+            timestamp: new Date().toISOString()
+          });
+          hub.append({
+            kind: 'chat_status',
+            sessionId: chatId,
+            running: false,
+            status: 'idle',
+            timestamp: new Date().toISOString()
+          });
+          maybeStartNextQueuedUiInput(session);
+        })();
+      }
+      return;
+    }
+    recordStore.ingestLedgerEntry(chatId, entry, metadataStore.get(chatId));
+  };
+
   const attachSession = (session: AgentSession): AgentSession => {
     const existing = sessions.get(session.id);
     if (existing) return existing;
     const metadata = ensureMetadataForState(session.state);
     sessions.set(session.id, session);
+    trackedL2Queues.set(
+      session.id,
+      session.state.queuedInputs.map((item) => ({
+        queueId: item.queueId,
+        text: item.text,
+        enqueuedAt: item.enqueuedAt
+      }))
+    );
     if (
       !metadata.unbound &&
       session.state.cwd &&
@@ -1725,19 +1987,22 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       if (
         event.kind === 'session_updated' ||
         event.kind === 'turn_ended' ||
-        event.kind === 'ledger_appended'
+        event.kind === 'ledger_appended' ||
+        event.kind === 'queue_updated'
       ) {
         metadataStore.syncFromSessionState?.(session.state);
       }
       if (event.kind === 'ledger_appended' && event.entry.kind === 'turn_completed') {
         try {
-          recordStore.ingestLedgerEntry(
-            session.id,
-            event.entry,
-            metadataStore.get(session.id)
-          );
+          handleLedgerAppendedTurn(session, event.entry);
         } catch {
           // Live ledger projection is best effort; cold-start hydration remains authoritative.
+        }
+      } else if (event.kind === 'queue_updated') {
+        try {
+          handleQueueUpdated(session, event.queuedInputs);
+        } catch {
+          // Queue projection is best effort; L2 queue state remains authoritative.
         }
       }
       if (event.kind === 'user_question') {
@@ -1772,8 +2037,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     }
     const state = await workspace.sessionStore.loadSessionState(sessionId);
     if (!state) throw notFound(`Chat session not found: ${sessionId}`, 'chat_not_found');
-    const session = await workspace.openSession({ sessionId });
     await recordStore.ensureHydrated(sessionId);
+    const session = await workspace.openSession({ sessionId });
     return attachSession(session);
   };
 
@@ -1816,6 +2081,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     patch: Partial<SessionState>
   ): Promise<AgentSession> => {
     const sessionId = session.id;
+    trackedL2Queues.delete(sessionId);
+    withdrawingL2QueueIds.delete(sessionId);
     const nextState: SessionState = {
       ...session.state,
       ...patch,
@@ -1891,13 +2158,14 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       metadata.roleKind === 'worker' ||
       metadata.roleKind === 'reviewer' ||
       metadata.roleKind === 'verifier';
-    const active = {
+    const active: ActiveUiExecution = {
       inputId: inputRecord.inputId,
       executionId,
-      beforeGit: null as GitWorkspaceSummary | null,
+      beforeGit: null,
       assistantText: '',
       settled: false,
-      toolStarted: new Set<string>()
+      toolStarted: new Set<string>(),
+      gitFinalizePromise: null
     };
     activeExecutions.set(sessionId, active);
     runtimeStatus.markRunning(sessionId, true);
@@ -1908,6 +2176,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       status: 'running',
       timestamp: new Date().toISOString()
     });
+    outerSendDepth.set(sessionId, (outerSendDepth.get(sessionId) ?? 0) + 1);
     void (async () => {
       let settled: TurnExecutionResult | null = null;
       let failure: unknown = null;
@@ -1921,12 +2190,17 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         });
       } catch (err) {
         failure = err;
+      } finally {
+        const depth = (outerSendDepth.get(sessionId) ?? 1) - 1;
+        if (depth <= 0) outerSendDepth.delete(sessionId);
+        else outerSendDepth.set(sessionId, depth);
       }
       const failureRecord =
         typeof failure === 'object' && failure !== null
           ? (failure as { readonly code?: unknown; readonly message?: unknown })
           : null;
       if (failureRecord?.code === 'turn_active') {
+        active.settled = true;
         recordStore.updateInput(sessionId, inputRecord!.inputId, {
           status: 'failed',
           reasonCode: 'turn_active',
@@ -1977,22 +2251,47 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       const finalText = settled?.assistantText ?? active.assistantText;
       const trackedOutcome: 'completed' | 'aborted' | 'failed' =
         outcome === 'succeeded' ? 'completed' : outcome === 'interrupted' ? 'aborted' : 'failed';
-      try {
-        await finishUiExecution({
+
+      const stillActive = activeExecutions.get(sessionId);
+      if (stillActive && !stillActive.settled) {
+        if (stillActive !== active) {
+          settleActiveUiExecutionSync({
+            session,
+            active: stillActive,
+            outcome: 'failed',
+            finalText: stillActive.assistantText,
+            reasonCode: 'drained_turn_failed',
+            ...(failure !== null
+              ? { errorMessage: failure instanceof Error ? failure.message : String(failure) }
+              : {})
+          });
+        }
+      }
+      if (!active.settled) {
+        settleActiveUiExecutionSync({
           session,
-          hub,
           active,
           outcome,
           finalText,
+          ...(settled?.turnId ? { ledgerTurnId: settled.turnId } : {}),
           ...(reasonCode ? { reasonCode } : {}),
           ...(errorMessage ? { errorMessage } : {})
         });
-      } finally {
+      }
+
+      await waitPendingGitFinalizers(sessionId);
+      await flushSessionMeta();
+      if (!activeExecutions.has(sessionId)) {
+        runtimeStatus.markRunning(sessionId, false);
+      }
+      try {
         notifySettled({
           outcome: trackedOutcome,
           assistantText: finalText,
           ...(errorMessage !== undefined ? { errorMessage } : {})
         });
+      } catch {
+        // Settlement observers must never break turn cleanup.
       }
       if (failure !== null) {
         hub.append({
@@ -2255,6 +2554,10 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     removeShadowProfile(id);
     metadataStore.remove(id);
     activeExecutions.delete(id);
+    trackedL2Queues.delete(id);
+    withdrawingL2QueueIds.delete(id);
+    pendingGitFinalizers.delete(id);
+    outerSendDepth.delete(id);
     recordStore.deleteChat(id);
     try {
       fs.rmSync(path.join(dataDir, 'l4', 'turn-snapshots', id), {
@@ -3211,7 +3514,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             'queue_item_not_found'
           );
         }
-        const withdrawResult = await session.withdraw(queueId);
+        const withdrawResult = await withdrawL2QueuedInput(session, queueId);
         if (!withdrawResult.withdrawn) {
           throw notFound(
             `Queued message not found: ${queueId}`,
@@ -3247,7 +3550,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             'queue_item_not_found'
           );
         }
-        const withdrawResult = await session.withdraw(queueId);
+        const withdrawResult = await withdrawL2QueuedInput(session, queueId);
         if (!withdrawResult.withdrawn) {
           throw notFound(
             `Queued message not found: ${queueId}`,
@@ -3339,7 +3642,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         const id = requireParam(request.params, 'id');
         const queueId = requireParam(request.params, 'queueId');
         const session = await ensureSession(id);
-        const result = await session.withdraw(queueId);
+        const result = await withdrawL2QueuedInput(session, queueId);
         return { withdrawn: result.withdrawn, queueId, sessionId: id };
       });
 
@@ -3820,6 +4123,18 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           const raw = body.permissionMode === 'plan' ? 'read-only' : body.permissionMode;
           nextPermissionMode = parsePermissionMode(raw);
         }
+        const currentPermissionMode =
+          session.state.permissionMode ?? existing.permissionMode ?? null;
+        if (
+          hasPermissionPatch &&
+          nextPermissionMode !== currentPermissionMode &&
+          isRunning(id)
+        ) {
+          throw conflict(
+            'Cannot change the chat permissions while a turn is running',
+            'chat_busy'
+          );
+        }
         const baseProfileId = resolveBaseProfileId(existing, session.state);
         if (!isRunning(id)) {
           const roleDefaults = resolveRoleDefaults(baseProfileId);
@@ -3833,13 +4148,14 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           const needsReplace =
             (session.state.model ?? null) !== desiredModel ||
             (session.state.effort ?? null) !== desiredEffort ||
-            (session.state.profileId ?? null) !== desiredProfileId;
+            (session.state.profileId ?? null) !== desiredProfileId ||
+            (session.state.permissionMode ?? null) !== nextPermissionMode;
           if (needsReplace) {
             session = await replaceSessionWithState(session, {
               model: desiredModel,
               effort: desiredEffort,
               profileId: desiredProfileId,
-              ...(hasPermissionPatch ? { permissionMode: nextPermissionMode } : {})
+              permissionMode: nextPermissionMode
             });
           }
           if (nextPermissionMode === null) removeShadowProfile(id);

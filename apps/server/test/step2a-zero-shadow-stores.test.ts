@@ -652,11 +652,20 @@ describe('Step 2A L4 zero shadow stores', () => {
     const dataDir = makeTempDir('sdr-step2a-perm-data-');
     const cwd = makeTempDir('sdr-step2a-perm-cwd-');
     const hostHomeDir = makeTempDir('sdr-step2a-perm-home-');
+    const runtime = createFakeRuntime({
+      turns: [
+        {
+          matchText: 'permission busy turn',
+          replyText: 'permission turn done',
+          barrierId: 'perm-busy'
+        }
+      ]
+    });
     const server1 = await startServer({
       dataDir,
       defaultWorkspaceCwd: cwd,
       runtimeEngine: createStubRuntimeEngine(),
-      runtimePort: createFakeRuntime(),
+      runtimePort: runtime,
       actorHost: createFakeActorHost(),
       hostHomeDir
     });
@@ -693,10 +702,59 @@ describe('Step 2A L4 zero shadow stores', () => {
       expect(raw.json().chatMetadata.revision).toBe(disk.revision);
       expect(ui.json().data.revision).toBe(disk.revision);
     }
-    const planBefore = JSON.parse(
+
+    const switchFullAccess = await server1.app.inject({
+      method: 'PUT',
+      url: `/api/chats/${planId}/settings`,
+      headers: UI,
+      payload: { permissionMode: 'full-access' }
+    });
+    expect(switchFullAccess.statusCode, switchFullAccess.body).toBe(200);
+    const switchedDetail = await server1.app.inject({
+      method: 'GET',
+      url: `/api/chats/${planId}`
+    });
+    expect(switchedDetail.json().state.permissionMode).toBe('full-access');
+    expect(switchedDetail.json().chatMetadata.permissionMode).toBe('full-access');
+    const switchedDisk = JSON.parse(
       fs.readFileSync(path.join(dataDir, 'agent', 'sessions', planId, 'state.json'), 'utf8')
     ) as Record<string, any>;
-    const planRevision = planBefore.revision as number;
+    expect(switchedDisk.permissionMode).toBe('full-access');
+    expect(switchedDetail.json().state.revision).toBe(switchedDisk.revision);
+    expect(switchedDetail.json().chatMetadata.revision).toBe(switchedDisk.revision);
+
+    const busySend = await server1.app.inject({
+      method: 'POST',
+      url: `/api/chats/${planId}/messages`,
+      payload: { text: 'permission busy turn' }
+    });
+    expect(busySend.statusCode, busySend.body).toBe(202);
+    await runtime.waitForBarrier('perm-busy', 5000);
+    const busySwitch = await server1.app.inject({
+      method: 'PUT',
+      url: `/api/chats/${planId}/settings`,
+      headers: UI,
+      payload: { permissionMode: 'read-only' }
+    });
+    expect(busySwitch.statusCode, busySwitch.body).toBe(409);
+    expect(busySwitch.json().error).toBe('chat_busy');
+    runtime.releaseBarrier('perm-busy');
+    await waitForCondition(async () => {
+      const detail = await server1.app.inject({ method: 'GET', url: `/api/chats/${planId}` });
+      const body = detail.json() as Record<string, any>;
+      return body.running === false && body.state?.turnCount === 1;
+    }, 6000, 25);
+    const planDetailBeforeRestart = await server1.app.inject({
+      method: 'GET',
+      url: `/api/chats/${planId}`
+    });
+    expect(planDetailBeforeRestart.json().state.permissionMode).toBe('full-access');
+    const planDiskBefore = JSON.parse(
+      fs.readFileSync(path.join(dataDir, 'agent', 'sessions', planId, 'state.json'), 'utf8')
+    ) as Record<string, any>;
+    const planRevision = planDiskBefore.revision as number;
+    expect(planDetailBeforeRestart.json().state.revision).toBe(planRevision);
+    expect(planDetailBeforeRestart.json().chatMetadata.revision).toBe(planRevision);
 
     await server1.close();
     servers.splice(servers.indexOf(server1), 1);
@@ -708,20 +766,24 @@ describe('Step 2A L4 zero shadow stores', () => {
       actorHost: createFakeActorHost(),
       hostHomeDir
     });
-    for (const chatId of [readOnlyId, planId]) {
+    const expectedModes: ReadonlyArray<readonly [string, string]> = [
+      [readOnlyId, 'read-only'],
+      [planId, 'full-access']
+    ];
+    for (const [chatId, expectedMode] of expectedModes) {
       const raw = await server2.app.inject({ method: 'GET', url: `/api/chats/${chatId}` });
       const ui = await server2.app.inject({
         method: 'GET',
         url: `/api/chats/${chatId}`,
         headers: UI
       });
-      expect(raw.json().state.permissionMode).toBe('read-only');
-      expect(raw.json().chatMetadata.permissionMode).toBe('read-only');
-      expect(ui.json().data.permissionMode).toBe('read-only');
+      expect(raw.json().state.permissionMode).toBe(expectedMode);
+      expect(raw.json().chatMetadata.permissionMode).toBe(expectedMode);
+      expect(ui.json().data.permissionMode).toBe(expectedMode);
       expect(
         server2.composition.workspace.profiles.getProfile(`__chat_perm__${chatId}`)?.permissions
           ?.mode
-      ).toBe('read-only');
+      ).toBe(expectedMode);
     }
     const planAfter = await server2.app.inject({ method: 'GET', url: `/api/chats/${planId}` });
     expect(planAfter.json().state.revision).toBe(planRevision);
@@ -799,12 +861,12 @@ describe('Step 2A L4 zero shadow stores', () => {
     expect(cfgAfter!.thinking).toBeUndefined();
   });
 
-  it('hydrates a cold ledger before new live turns and preserves queued ordering', async () => {
+  it('attributes drained L2 queued turns to their own executions and preserves terminal ordering', async () => {
     const dataDir = makeTempDir('sdr-step2a-cr05-data-');
     const cwd = makeTempDir('sdr-step2a-cr05-cwd-');
     const hostHomeDir = makeTempDir('sdr-step2a-cr05-home-');
     const seedRuntime = createFakeRuntime({
-      turns: [{ matchText: 'historical turn', replyText: 'historical reply' }]
+      turns: [{ matchText: 'historical-turn', replyText: 'historical-reply' }]
     });
     const server1 = await startServer({
       dataDir,
@@ -825,7 +887,7 @@ describe('Step 2A L4 zero shadow stores', () => {
     const historicalSend = await server1.app.inject({
       method: 'POST',
       url: `/api/chats/${chatId}/messages`,
-      payload: { text: 'historical turn' }
+      payload: { text: 'historical-turn' }
     });
     expect(historicalSend.statusCode).toBe(202);
     await waitForCondition(async () => {
@@ -838,8 +900,8 @@ describe('Step 2A L4 zero shadow stores', () => {
 
     const liveRuntime = createFakeRuntime({
       turns: [
-        { matchText: 'new after restart', replyText: 'new reply', barrierId: 'cr05-barrier' },
-        { matchText: 'queued after restart', replyText: 'queued reply' }
+        { matchText: 'new-A', replyText: 'reply-A', delayMs: 60 },
+        { matchText: 'queued-B', replyText: 'reply-B' }
       ]
     });
     const server2 = await startServer({
@@ -850,22 +912,26 @@ describe('Step 2A L4 zero shadow stores', () => {
       actorHost: createFakeActorHost(),
       hostHomeDir
     });
-    // Cold start: do not touch /inputs or /records before sending a new message.
+    // Cold start: do not touch /inputs or /records before sending new-A.
     const firstNew = await server2.app.inject({
       method: 'POST',
       url: `/api/chats/${chatId}/messages`,
-      payload: { text: 'new after restart' }
+      payload: { text: 'new-A' }
     });
     expect(firstNew.statusCode, firstNew.body).toBe(202);
-    await liveRuntime.waitForBarrier('cr05-barrier', 5000);
+    expect(firstNew.json().mode).toBe('started');
+    await waitForCondition(
+      () => liveRuntime.getPrompts().some((prompt) => prompt.includes('new-A')),
+      3000,
+      5
+    );
     const secondNew = await server2.app.inject({
       method: 'POST',
       url: `/api/chats/${chatId}/messages`,
-      payload: { text: 'queued after restart' }
+      payload: { text: 'queued-B' }
     });
     expect(secondNew.statusCode, secondNew.body).toBe(202);
     expect(secondNew.json().mode).toBe('queued');
-    liveRuntime.releaseBarrier('cr05-barrier');
     await waitForCondition(async () => {
       const detail = await server2.app.inject({ method: 'GET', url: `/api/chats/${chatId}` });
       const body = detail.json() as Record<string, any>;
@@ -880,11 +946,17 @@ describe('Step 2A L4 zero shadow stores', () => {
     expect(inputsRes.statusCode).toBe(200);
     const inputs = inputsRes.json().data as Array<Record<string, any>>;
     expect(inputs.map((entry) => entry.text)).toEqual([
-      'historical turn',
-      'new after restart',
-      'queued after restart'
+      'historical-turn',
+      'new-A',
+      'queued-B'
     ]);
     expect(inputs.map((entry) => entry.queueOrder)).toEqual([1, 2, 3]);
+    expect(inputs.every((entry) => entry.status === 'succeeded')).toBe(true);
+    const executionIds = inputs.map((entry) => entry.executionId);
+    expect(
+      executionIds.every((value) => typeof value === 'string' && value.length > 0)
+    ).toBe(true);
+    expect(new Set(executionIds).size).toBe(3);
 
     const recordsRes = await server2.app.inject({
       method: 'GET',
@@ -896,11 +968,92 @@ describe('Step 2A L4 zero shadow stores', () => {
     expect(records.map((entry) => entry.sequence)).toEqual(
       records.map((_, index) => index + 1)
     );
+    const textByExecution = new Map<string, string>(
+      inputs.map((entry) => [String(entry.executionId), String(entry.text)])
+    );
+    const inputIdToText = new Map<string, string>(
+      inputs.map((entry) => [String(entry.inputId), String(entry.text)])
+    );
+    const expectedTexts = ['historical-turn', 'new-A', 'queued-B'];
+    const expectedReplies = ['historical-reply', 'reply-A', 'reply-B'];
+
+    const submitted = records.filter((entry) => entry.kind === 'input.submitted');
+    expect(submitted).toHaveLength(3);
+    expect(submitted.map((entry) => String(entry.data.text))).toEqual(expectedTexts);
+
+    const accepted = records.filter((entry) => entry.kind === 'input.accepted');
+    expect(accepted).toHaveLength(3);
     expect(
-      records
-        .filter((entry) => entry.kind === 'input.submitted')
-        .map((entry) => String(entry.data.text))
-    ).toEqual(['historical turn', 'new after restart', 'queued after restart']);
+      accepted.map((entry) => inputIdToText.get(String(entry.data.inputId)))
+    ).toEqual(expectedTexts);
+
+    const terminals = records.filter((entry) => entry.kind === 'terminal');
+    expect(terminals).toHaveLength(3);
+    expect(terminals.map((entry) => String(entry.data.text))).toEqual(expectedReplies);
+
+    const finished = records.filter((entry) => entry.kind === 'input.finished');
+    expect(finished).toHaveLength(3);
+    expect(
+      finished.map((entry) => inputIdToText.get(String(entry.data.inputId)))
+    ).toEqual(expectedTexts);
+
+    const indexOfRecord = (predicate: (entry: Record<string, any>) => boolean): number =>
+      records.findIndex(predicate);
+    const aInputId = String(inputs[1]!.inputId);
+    const bInputId = String(inputs[2]!.inputId);
+    const aExecutionId = String(inputs[1]!.executionId);
+    const bExecutionId = String(inputs[2]!.executionId);
+    const aTerminalIndex = indexOfRecord(
+      (entry) => entry.kind === 'terminal' && entry.data.text === 'reply-A'
+    );
+    const aFinishedIndex = indexOfRecord(
+      (entry) =>
+        entry.kind === 'input.finished' && String(entry.data.inputId) === aInputId
+    );
+    const bAcceptedIndex = indexOfRecord(
+      (entry) =>
+        entry.kind === 'input.accepted' && String(entry.data.inputId) === bInputId
+    );
+    const bReplyIndex = indexOfRecord(
+      (entry) => entry.kind === 'reply.delta' && entry.executionId === bExecutionId
+    );
+    const bTerminalIndex = indexOfRecord(
+      (entry) => entry.kind === 'terminal' && entry.data.text === 'reply-B'
+    );
+    const bFinishedIndex = indexOfRecord(
+      (entry) =>
+        entry.kind === 'input.finished' && String(entry.data.inputId) === bInputId
+    );
+    expect(aTerminalIndex).toBeGreaterThanOrEqual(0);
+    expect(aFinishedIndex).toBeGreaterThanOrEqual(0);
+    expect(bAcceptedIndex).toBeGreaterThanOrEqual(0);
+    expect(bReplyIndex).toBeGreaterThanOrEqual(0);
+    expect(bTerminalIndex).toBeGreaterThanOrEqual(0);
+    expect(bFinishedIndex).toBeGreaterThanOrEqual(0);
+    expect(aTerminalIndex).toBeLessThan(bAcceptedIndex);
+    expect(aFinishedIndex).toBeLessThan(bAcceptedIndex);
+    expect(aTerminalIndex).toBeLessThan(bReplyIndex);
+    expect(aFinishedIndex).toBeLessThan(bReplyIndex);
+    expect(aTerminalIndex).toBeLessThan(bTerminalIndex);
+    expect(aFinishedIndex).toBeLessThan(bTerminalIndex);
+    expect(aTerminalIndex).toBeLessThan(bFinishedIndex);
+    expect(aFinishedIndex).toBeLessThan(bFinishedIndex);
+
+    const replyByExecution = new Map<string, string>();
+    for (const record of records) {
+      if (record.kind !== 'reply.delta') continue;
+      const execId = String(record.executionId ?? '');
+      replyByExecution.set(
+        execId,
+        (replyByExecution.get(execId) ?? '') + String(record.data.delta ?? '')
+      );
+    }
+    expect(replyByExecution.size).toBe(3);
+    expect(replyByExecution.get(String(inputs[0]!.executionId))).toBe('historical-reply');
+    expect(replyByExecution.get(aExecutionId)).toBe('reply-A');
+    expect(replyByExecution.get(bExecutionId)).toBe('reply-B');
+    expect(textByExecution.get(aExecutionId)).toBe('new-A');
+    expect(textByExecution.get(bExecutionId)).toBe('queued-B');
   });
 
   it('writes a clean migration marker and tolerates symlinked or corrupt legacy files', async () => {

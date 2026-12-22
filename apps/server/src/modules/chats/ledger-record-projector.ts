@@ -121,6 +121,12 @@ export interface LedgerRecordProjector extends UiRecordStore {
     entry: LedgerTurnCompletedEntry,
     meta?: ChatMetadata | null
   ): void;
+  markLedgerTurnProjected(chatId: string, turnId: string): void;
+  patchRecordData(
+    chatId: string,
+    sequence: number,
+    patch: Record<string, unknown>
+  ): UiChatRecord | null;
 }
 
 interface ChatProjectorState {
@@ -130,6 +136,7 @@ interface ChatProjectorState {
   nextOrder: number;
   inputs: Map<string, UiInputRecord>;
   records: UiChatRecord[];
+  readonly projectedTurnIds: Set<string>;
 }
 
 interface PendingProjectedRecord {
@@ -146,7 +153,8 @@ function emptyState(): ChatProjectorState {
     nextSequence: 1,
     nextOrder: 0,
     inputs: new Map(),
-    records: []
+    records: [],
+    projectedTurnIds: new Set<string>()
   };
 }
 
@@ -359,6 +367,7 @@ export function createLedgerRecordProjector(input: {
 
       for (const entry of turnEntries) {
         const inputId = entry.turnId || `turn_${entry.turnNumber}`;
+        state.projectedTurnIds.add(inputId);
         if (liveInputIds.has(inputId) || liveSubmittedInputIds.has(inputId)) continue;
         const createdAt = entry.timestamp || fallbackTime;
         const executionId = entry.turnId || inputId;
@@ -496,16 +505,29 @@ export function createLedgerRecordProjector(input: {
         if (liveInputIds.has(queued.queueId) || projectedInputIds.has(queued.queueId)) continue;
         projectedInputIds.add(queued.queueId);
         const enqueuedAt = queued.enqueuedAt || fallbackTime;
+        const queueOrder = ++baselineOrder;
         queuedInputs.push({
           inputId: queued.queueId,
           kind: 'message',
           text: queued.text,
-          queueOrder: ++baselineOrder,
+          queueOrder,
           revision: 1,
           status: 'queued',
           createdAt: enqueuedAt,
           updatedAt: enqueuedAt
         });
+        if (!liveSubmittedInputIds.has(queued.queueId)) {
+          baselineRecords.push({
+            kind: 'input.submitted',
+            createdAt: enqueuedAt,
+            data: {
+              inputId: queued.queueId,
+              kind: 'message',
+              text: queued.text,
+              queueOrder
+            }
+          });
+        }
       }
       baselineInputs.push(...queuedInputs);
 
@@ -617,6 +639,29 @@ export function createLedgerRecordProjector(input: {
 
     ensureHydrated,
 
+    markLedgerTurnProjected(chatId: string, turnId: string): void {
+      const trimmed = typeof turnId === 'string' ? turnId.trim() : '';
+      if (trimmed.length === 0) return;
+      getState(chatId).projectedTurnIds.add(trimmed);
+    },
+
+    patchRecordData(
+      chatId: string,
+      sequence: number,
+      patch: Record<string, unknown>
+    ): UiChatRecord | null {
+      const state = getState(chatId);
+      const index = state.records.findIndex((record) => record.sequence === sequence);
+      if (index === -1) return null;
+      const record = state.records[index]!;
+      const updated: UiChatRecord = {
+        ...record,
+        data: { ...record.data, ...patch }
+      };
+      state.records[index] = updated;
+      return cloneRecord(updated);
+    },
+
     ingestLedgerEntry(
       chatId: string,
       entry: LedgerTurnCompletedEntry,
@@ -625,19 +670,12 @@ export function createLedgerRecordProjector(input: {
       if (entry.kind !== 'turn_completed') return;
       const state = getState(chatId);
       const inputId = entry.turnId || `turn_${entry.turnNumber}`;
-      if (state.inputs.has(inputId)) return;
-      if (
-        state.records.some(
-          (record) =>
-            record.kind === 'input.submitted' && record.data.inputId === inputId
-        )
-      ) {
-        return;
-      }
+      if (state.projectedTurnIds.has(inputId) || state.inputs.has(inputId)) return;
       const fallbackTime = meta?.createdAt ?? new Date().toISOString();
       const queueOrder = ++state.nextOrder;
       const projectedInput = buildProjectedTurnInput(entry, queueOrder, fallbackTime);
       state.inputs.set(projectedInput.inputId, projectedInput);
+      state.projectedTurnIds.add(inputId);
       for (const pending of buildProjectedTurnRecords(entry, queueOrder, fallbackTime)) {
         pushLiveRecord(chatId, pending.kind, pending.data, {
           ...(pending.executionId ? { executionId: pending.executionId } : {}),

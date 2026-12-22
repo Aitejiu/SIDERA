@@ -688,4 +688,77 @@ describe('Step 3A runtimes + Magpie analytics', () => {
     }
   });
 
+
+  it('keeps managedExternally results self_managed without network package-manager fallback', async () => {
+    const root = makeTempDir('sdr-step3a-managed-target-');
+    const prefix = path.join(root, 'prefix');
+    const packageDir = path.join(prefix, 'lib', 'node_modules', 'opencode-ai');
+    fs.mkdirSync(packageDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(packageDir, 'package.json'),
+      JSON.stringify({ name: 'opencode-ai', version: '1.0.0' }),
+      'utf8'
+    );
+    const executablePath = path.join(packageDir, 'bin.js');
+    fs.writeFileSync(executablePath, '#!/usr/bin/env node\n', 'utf8');
+    const installation = {
+      runtimeId: 'opencode',
+      kind: 'opencode',
+      version: '1.0.0',
+      executablePath
+    };
+    let fetchCalls = 0;
+    const host: V2UpdaterHostPort = {
+      async listInstallations() {
+        return [installation];
+      },
+      async describeInstallation() {
+        return installation;
+      },
+      async checkUpdate() {
+        return {
+          currentVersion: '1.0.0',
+          updateAvailable: false,
+          managedExternally: true
+        };
+      },
+      async upgrade() {
+        return { runtimeId: 'opencode', kind: 'unsupported', reason: 'managed_externally' };
+      }
+    };
+    const updater = createHostRuntimeUpdater({
+      host,
+      fetch: (async () => {
+        fetchCalls += 1;
+        return new Response(JSON.stringify({ version: '9.9.9' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }) as typeof fetch,
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: '',
+        stderr: ''
+      }),
+      env: { PATH: process.env.PATH ?? '' },
+      homeDir: root
+    });
+    try {
+      const info = await updater.checkOne('opencode', { refresh: true });
+      expect(info).toMatchObject({
+        runtimeId: 'opencode',
+        installedVersion: '1.0.0',
+        latestVersion: null,
+        status: 'self_managed',
+        updateAvailable: false,
+        canOneClickUpdate: false
+      });
+      expect(fetchCalls).toBe(0);
+    } finally {
+      await updater.close();
+    }
+  });
+
 });

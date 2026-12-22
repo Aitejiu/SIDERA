@@ -1587,7 +1587,7 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
     try {
       const info = await host.checkUpdate(installation.runtimeId);
       const hostLatest = typeof info?.latestVersion === 'string' ? info.latestVersion.trim() : '';
-      if (info === null || hostLatest.length === 0) {
+      if (info?.managedExternally !== true && (info === null || hostLatest.length === 0)) {
         const fallback = await probeManagedFallbackLatest(target);
         if (fallback !== null) {
           const effectiveInstalled =

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
@@ -459,6 +461,19 @@ describe('Step 3A Magpie interactive usage chart', () => {
         (button) => button.textContent === '重新检测'
       )
     ).toBe(true);
+  });
+
+
+  it('keeps runtimeIssueCurrent in the desktop auto grid column and restores its mobile grid area', () => {
+    const css = readFileSync(join(import.meta.dirname, 'studio.css'), 'utf8').replace(/\s+/g, '');
+    const topRuleMatch = /\.runtimeIssueCurrent\{([^}]*)\}/.exec(css);
+    expect(topRuleMatch).toBeTruthy();
+    expect(topRuleMatch![1]).not.toContain('grid-area:action');
+    expect(topRuleMatch![1]).toContain('align-self:center');
+    const containerIndex = css.indexOf('@container(max-width:600px){');
+    expect(containerIndex).toBeGreaterThanOrEqual(0);
+    const containerBlock = css.slice(containerIndex);
+    expect(containerBlock).toContain('.runtimeIssueCurrent{grid-area:action;justify-self:center;padding:0}');
   });
 
 });
