@@ -161,6 +161,9 @@ interface RuntimePeer extends PersistedPeer {
 const MAX_SUMMARY_BYTES = 12 * 1024 * 1024;
 const PEER_SUMMARY_TIMEOUT_MS = 1100;
 const TUNNEL_CONNECT_TIMEOUT_MS = 900;
+const TUNNEL_KEEPALIVE_MS = 15_000;
+const TUNNEL_RECONNECT_INTERVAL_MS = 15_000;
+const DIRECT_PROBE_CAP_MS = 2500;
 
 function sha256Buffer(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
@@ -617,6 +620,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
   let disposed = false;
   let lastPersistAt = 0;
   let startupTunnelTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectTimer: ReturnType<typeof setInterval> | null = null;
 
   const saveState = (force = false): void => {
     if (disposed) return;
@@ -666,14 +670,16 @@ export function createFederationModule(options: FederationModuleOptions): Federa
   const buildSelfEndpoints = (): FederationEndpoint[] => {
     const baseUrlRaw = options.getBaseUrl() || 'http://127.0.0.1:4520';
     let baseUrl = baseUrlRaw.trim().replace(/\/+$/, '');
+    let baseIsLoopback = true;
     try {
       const parsed = new URL(baseUrl);
       baseUrl = `${parsed.protocol}//${parsed.host}`;
+      baseIsLoopback = isLoopbackHost(parsed.hostname);
     } catch {
       baseUrl = 'http://127.0.0.1:4520';
+      baseIsLoopback = true;
     }
     const port = parseUrlPort(baseUrl);
-    const interfaces = (options.networkInterfacesProvider ?? os.networkInterfaces)();
     const endpoints: FederationEndpoint[] = [];
     const seen = new Set<string>();
     const push = (kind: FederationEndpointKind, url: string, label?: string): void => {
@@ -681,14 +687,17 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       seen.add(url);
       endpoints.push({ kind, url, ...(label ? { label } : {}) });
     };
-    for (const [name, addresses] of Object.entries(interfaces ?? {})) {
-      if (!Array.isArray(addresses)) continue;
-      for (const address of addresses) {
-        if (!address || (address.family !== 'IPv4' && (address.family as unknown) !== 4) || address.internal) continue;
-        const host = address.address;
-        if (host.startsWith('169.254.')) continue;
-        const kind = classifyIpv4(host);
-        push(kind, `http://${host}:${port}`, name);
+    if (!baseIsLoopback) {
+      const interfaces = (options.networkInterfacesProvider ?? os.networkInterfaces)();
+      for (const [name, addresses] of Object.entries(interfaces ?? {})) {
+        if (!Array.isArray(addresses)) continue;
+        for (const address of addresses) {
+          if (!address || (address.family !== 'IPv4' && (address.family as unknown) !== 4) || address.internal) continue;
+          const host = address.address;
+          if (host.startsWith('169.254.')) continue;
+          const kind = classifyIpv4(host);
+          push(kind, `http://${host}:${port}`, name);
+        }
       }
     }
     let baseKind: FederationEndpointKind = 'lan';
@@ -701,6 +710,38 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     push(baseKind, baseUrl, 'self');
     push('loopback', `http://127.0.0.1:${port}`, 'loopback');
     return endpoints;
+  };
+
+  const ownBaseOrigin = (): string | null => {
+    try {
+      const parsed = new URL(options.getBaseUrl() || 'http://127.0.0.1:4520');
+      return `${parsed.protocol}//${parsed.host}`;
+    } catch {
+      return null;
+    }
+  };
+
+  const filterPeerEndpoints = (peer: RuntimePeer): FederationEndpoint[] => {
+    const ownOrigin = ownBaseOrigin();
+    const selfHostname = persisted.self.hostname.trim();
+    const peerHostname = peer.hostname.trim();
+    const hostnamesDiffer = Boolean(
+      peerHostname && selfHostname && peerHostname !== selfHostname
+    );
+    const usable: FederationEndpoint[] = [];
+    for (const endpoint of peer.endpoints) {
+      let parsed: URL;
+      try {
+        parsed = new URL(endpoint.url);
+      } catch {
+        continue;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      if (ownOrigin && `${parsed.protocol}//${parsed.host}` === ownOrigin) continue;
+      if (hostnamesDiffer && endpoint.kind === 'loopback') continue;
+      usable.push(endpoint);
+    }
+    return usable;
   };
 
   const getSelfIdentity = (): FederationMachineIdentity => ({
@@ -765,7 +806,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       'x-sidera-peer-token': peer.peerToken,
       'x-sidera-peer-machine': persisted.self.machineId
     };
-    const endpoints = [...peer.endpoints];
+    const endpoints = filterPeerEndpoints(peer);
     const cached = directEndpointCache.get(peer.machineId);
     if (cached && cached.expiresAt > Date.now()) {
       const idx = endpoints.findIndex((entry) => entry.url === cached.url);
@@ -1468,6 +1509,61 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         body: JSON.stringify({ ok: true, data: resources })
       };
     }
+    if (pathname === '/api/runtime-configs') {
+      const timestamp = peer.lastSeenAt ?? new Date(0).toISOString();
+      const configs = peer.lastSnapshot.catalog.roles
+        .map((asset) => asset.role)
+        .filter((role): role is NonNullable<typeof role> => Boolean(role))
+        .map((role) => ({
+          runtimeConfigId: `rcfg_${role.id}`,
+          name: role.name || role.id,
+          description: role.description || '',
+          runtimeId: role.preferredRuntimeId ?? 'claude',
+          authSource: 'native_current',
+          credentialIds: [],
+          archived: false,
+          revision: 1,
+          createdAt: timestamp,
+          updatedAt: timestamp
+        }));
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ ok: true, data: configs })
+      };
+    }
+    if (pathname === '/api/credentials') {
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ ok: true, data: [] })
+      };
+    }
+    if (pathname === '/api/memory-connections') {
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ ok: true, data: [] })
+      };
+    }
+    if (pathname === '/api/local-apps') {
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            apps: [],
+            availableApps: [],
+            editors: [],
+            terminals: [],
+            system: [],
+            installedIds: [],
+            platform: peer.platform || 'unknown'
+          }
+        })
+      };
+    }
     if (pathname === '/api/runtimes') {
       const runtimes = peer.lastSnapshot.runtimes.map((runtime) => ({
         runtimeId: runtime.id,
@@ -1481,7 +1577,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       return {
         statusCode: 200,
         headers,
-        body: JSON.stringify({ ok: true, data: runtimes })
+        body: JSON.stringify({ ok: true, data: runtimes, preferences: {}, runtimes })
       };
     }
     if (pathname === '/api/task-space/summaries') {
@@ -1637,16 +1733,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
   const openTunnel = async (peer: RuntimePeer): Promise<TunnelConnection | null> => {
     const existing = tunnels.get(peer.machineId);
     if (existing && !existing.isClosed) return existing;
-    const endpointUrls = peer.endpoints
-      .map((endpoint) => endpoint.url)
-      .filter((url) => {
-        try {
-          const parsed = new URL(url);
-          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-        } catch {
-          return false;
-        }
-      });
+    const endpointUrls = filterPeerEndpoints(peer).map((endpoint) => endpoint.url);
     for (const endpointUrl of endpointUrls) {
       const parsed = new URL(endpointUrl);
       const host = parsed.hostname.replace(/^\[|\]$/g, '');
@@ -1736,6 +1823,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         socket.destroy();
         return null;
       }
+      socket.setKeepAlive(true, TUNNEL_KEEPALIVE_MS);
       const connection = new TunnelConnection({
         socket,
         remoteMachineId: peer.machineId,
@@ -1764,7 +1852,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       'x-sidera-peer-token': peer.peerToken,
       'x-sidera-peer-machine': persisted.self.machineId
     };
-    const endpoints = [...peer.endpoints];
+    const endpoints = filterPeerEndpoints(peer);
     const cached = directEndpointCache.get(machineId);
     if (cached && cached.expiresAt > Date.now()) {
       const index = endpoints.findIndex((endpoint) => endpoint.url === cached.url);
@@ -1777,16 +1865,55 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     const transport = request.transport ?? 'auto';
     let lastError: unknown = null;
     const replayableBody = body === undefined || body === null || typeof body === 'string' || Buffer.isBuffer(body);
+    const activeTunnel = (): TunnelConnection | null => {
+      const tunnel = tunnels.get(machineId);
+      return tunnel && !tunnel.isClosed ? tunnel : null;
+    };
+    let tunnelAttempted = false;
+    const tryTunnel = async (): Promise<FederationProxyResponse | null> => {
+      if (tunnelAttempted) return null;
+      tunnelAttempted = true;
+      const tunnel = activeTunnel();
+      if (!tunnel) return null;
+      try {
+        const response = await tunnel.sendRequest({
+          path: request.path,
+          method: request.method,
+          headers: request.headers,
+          body,
+          signal: request.signal
+        });
+        updatePeerOnline(peer, 'tunnel', 0);
+        return response;
+      } catch (error) {
+        lastError = error;
+        return null;
+      }
+    };
+    if (transport === 'auto' && peer.connectionKind === 'tunnel' && activeTunnel()) {
+      const viaTunnel = await tryTunnel();
+      if (viaTunnel) return viaTunnel;
+    }
     if (transport !== 'tunnel') {
+      const tunnelOpen = Boolean(activeTunnel());
       for (let index = 0; index < endpoints.length; index += 1) {
         const endpoint = endpoints[index]!;
+        const baseTimeout = request.timeoutMs ?? 1800;
+        const cacheMatch = Boolean(
+          cached && cached.expiresAt > Date.now() && cached.url === endpoint.url
+        );
+        const shouldCapProbe =
+          transport === 'auto' &&
+          (tunnelOpen || endpoints.length > 1) &&
+          !cacheMatch &&
+          (baseTimeout === 0 || baseTimeout > DIRECT_PROBE_CAP_MS);
         try {
           const response = await requestBaseUrl(endpoint.url, request.path, {
             method: request.method,
             headers,
             body: replayableBody ? body : index === 0 ? body : null,
             signal: request.signal,
-            timeoutMs: request.timeoutMs ?? 1800
+            timeoutMs: shouldCapProbe ? DIRECT_PROBE_CAP_MS : baseTimeout
           });
           directEndpointCache.set(machineId, {
             url: endpoint.url,
@@ -1801,22 +1928,8 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       }
     }
     if (transport !== 'direct') {
-      const tunnel = tunnels.get(machineId);
-      if (tunnel && !tunnel.isClosed) {
-        try {
-          const response = await tunnel.sendRequest({
-            path: request.path,
-            method: request.method,
-            headers: request.headers,
-            body,
-            signal: request.signal
-          });
-          updatePeerOnline(peer, 'tunnel', 0);
-          return response;
-        } catch (error) {
-          lastError = error;
-        }
-      }
+      const viaTunnel = await tryTunnel();
+      if (viaTunnel) return viaTunnel;
     }
     peer.online = false;
     peer.connectionKind = peer.lastSnapshot ? 'snapshot' : 'offline';
@@ -1826,6 +1939,25 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       'peer_unreachable',
       `Peer machine is unreachable: ${machineId}${lastError instanceof Error ? ` (${lastError.message})` : ''}`
     );
+  };
+
+  const reconnectPeerTunnel = async (peer: RuntimePeer): Promise<void> => {
+    try {
+      const existing = tunnels.get(peer.machineId);
+      if (existing && !existing.isClosed) return;
+      const opened = await openTunnel(peer);
+      if (!opened) return;
+      try {
+        const summary = await fetchPeerSummary(peer, true);
+        peer.lastSnapshot = summary.snapshot;
+        updatePeerOnline(peer, 'tunnel', summary.latencyMs);
+      } catch {
+        updatePeerOnline(peer, 'tunnel', peer.latencyMs ?? 0);
+      }
+      saveState(true);
+    } catch {
+      // Reconnect is best-effort for persisted peers.
+    }
   };
 
   const registerPeer = async (input: FederationRegisterPeerInput): Promise<FederationMachineIdentity> => {
@@ -2189,6 +2321,9 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     let suffix = pathname.startsWith(marker) ? pathname.slice(marker.length) : pathname;
     if (suffix.length === 0) suffix = '/';
     if (!suffix.startsWith('/')) suffix = `/${suffix}`;
+    if (suffix !== '/api' && !suffix.startsWith('/api/')) {
+      suffix = suffix === '/' ? '/api' : `/api${suffix}`;
+    }
     return `${suffix}${query}`;
   };
 
@@ -2372,6 +2507,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         socket.write(
           'HTTP/1.1 101 Switching Protocols\r\nUpgrade: sidera-federation/1\r\nConnection: Upgrade\r\n\r\n'
         );
+        (socket as net.Socket).setKeepAlive?.(true, TUNNEL_KEEPALIVE_MS);
       } catch {
         socket.destroy();
         return;
@@ -2398,26 +2534,27 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     startupTunnelTimer = null;
     if (disposed) return;
     for (const peer of peers.values()) {
-      void (async () => {
-        try {
-          const existing = tunnels.get(peer.machineId);
-          if (existing && !existing.isClosed) return;
-          const opened = await openTunnel(peer);
-          if (!opened) return;
-          try {
-            const summary = await fetchPeerSummary(peer, true);
-            peer.lastSnapshot = summary.snapshot;
-            updatePeerOnline(peer, 'tunnel', summary.latencyMs);
-          } catch {
-            updatePeerOnline(peer, 'tunnel', peer.latencyMs ?? 0);
-          }
-          saveState(true);
-        } catch {
-          // Startup reconnect is best-effort for persisted peers.
-        }
-      })();
+      void reconnectPeerTunnel(peer);
     }
   }, 50);
+  reconnectTimer = setInterval(() => {
+    if (disposed) return;
+    for (const peer of peers.values()) {
+      const tunnel = tunnels.get(peer.machineId);
+      if (tunnel && !tunnel.isClosed) continue;
+      const hasDialableEndpoint = peer.endpoints.some((endpoint) => {
+        if (endpoint.kind !== 'loopback') return true;
+        try {
+          return !isLoopbackHost(new URL(endpoint.url).hostname);
+        } catch {
+          return false;
+        }
+      });
+      if (!hasDialableEndpoint) continue;
+      void reconnectPeerTunnel(peer);
+    }
+  }, TUNNEL_RECONNECT_INTERVAL_MS);
+  reconnectTimer.unref?.();
 
   const api: FederationModule = {
     name: 'federation',
@@ -3139,6 +3276,10 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       if (startupTunnelTimer !== null) {
         clearTimeout(startupTunnelTimer);
         startupTunnelTimer = null;
+      }
+      if (reconnectTimer !== null) {
+        clearInterval(reconnectTimer);
+        reconnectTimer = null;
       }
       for (const { server, listener } of upgradeListeners.splice(0)) {
         try {

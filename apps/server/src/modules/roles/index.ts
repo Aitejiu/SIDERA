@@ -1321,6 +1321,35 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         return wrapUiData(await uiRole(profile));
       });
 
+      app.post('/api/roles/:id/unarchive', async (request) => {
+        const params = (request.params ?? {}) as { id?: string };
+        const id = typeof params.id === 'string' ? params.id.trim() : '';
+        if (id.length === 0) throw badRequest('Role id is required');
+        const profile = profiles.getProfile(id);
+        if (!profile) throw notFound(`Role not found: ${id}`);
+        const body = optionalRecord(request.body);
+        const metadata = metadataStore.get(id);
+        const currentRevision = metadata.revision ?? 1;
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          if (body.expectedRevision !== currentRevision) {
+            throw conflict(
+              `Role revision conflict: expected ${body.expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        metadataStore.update(id, { archived: false, revision: currentRevision + 1 });
+        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
+        return wrapUiData(await uiRole(profile));
+      });
+
       app.post('/api/agent-builder/turns', async (request) => {
         const body = asRecord(request.body);
         const userRequest =
@@ -1464,6 +1493,10 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         const removed = profiles.removeProfile(id);
         if (!removed) {
           throw notFound(`Role not found: ${id}`);
+        }
+        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
+        if (isUiClientRequest(request)) {
+          return wrapUiData({ deleted: true, roleId: id });
         }
         return { removed: true, id };
       });

@@ -1002,6 +1002,64 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
         return wrapUiData(serializeMemoryConnection(updated));
       });
 
+      app.post('/api/memory-connections/:connectionId/unarchive', async (request) => {
+        const params = (request.params ?? {}) as { connectionId?: string };
+        const connectionId =
+          typeof params.connectionId === 'string' ? params.connectionId.trim() : '';
+        if (connectionId.length === 0) throw badRequest('connectionId is required');
+        const index = memoryConnections.findIndex((entry) => entry.connectionId === connectionId);
+        if (index < 0) {
+          throw notFound(`Memory connection not found: ${connectionId}`, 'memory_connection_not_found');
+        }
+        const existing = memoryConnections[index]!;
+        const body = optionalRecord(request.body);
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          if (body.expectedRevision !== existing.revision) {
+            throw conflict(
+              `Memory connection revision conflict: expected ${body.expectedRevision}, current ${existing.revision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const updated: MemoryConnectionRecord = {
+          ...existing,
+          archived: false,
+          revision: existing.revision + 1
+        };
+        memoryConnections[index] = updated;
+        saveMemoryConnections();
+        publishCatalog('resources');
+        return wrapUiData(serializeMemoryConnection(updated));
+      });
+
+      app.delete('/api/memory-connections/:connectionId', async (request) => {
+        const params = (request.params ?? {}) as { connectionId?: string };
+        const connectionId =
+          typeof params.connectionId === 'string' ? params.connectionId.trim() : '';
+        if (connectionId.length === 0) throw badRequest('connectionId is required');
+        if (connectionId === 'mem:default') {
+          throw badRequest(
+            'The default memory connection cannot be deleted',
+            'cannot_delete_default_memory'
+          );
+        }
+        const index = memoryConnections.findIndex((entry) => entry.connectionId === connectionId);
+        if (index < 0) {
+          throw notFound(`Memory connection not found: ${connectionId}`, 'memory_connection_not_found');
+        }
+        memoryConnections.splice(index, 1);
+        saveMemoryConnections();
+        publishCatalog('resources');
+        return wrapUiData({ deleted: true, connectionId });
+      });
+
       app.get('/api/memory-connections/:connectionId/items', async (request) => {
         const params = (request.params ?? {}) as { connectionId?: string };
         const connectionId =

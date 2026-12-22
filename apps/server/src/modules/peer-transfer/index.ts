@@ -31,6 +31,7 @@ export const MAX_STREAM_BYTES = 10 * 1024 * 1024 * 1024;
 const RELAY_GUARD_BYTES = 20 * 1024 * 1024;
 const JOIN_CODE_TTL_MS = 10 * 60 * 1000;
 const DIRECT_PROBE_TIMEOUT_MS = 80;
+const JOIN_PROBE_TIMEOUT_MS = 3500;
 const DIRECT_PROBE_CACHE_MS = 5 * 60 * 1000;
 const MAX_TICKET_AGE_MS = 10 * 60 * 1000;
 
@@ -327,7 +328,8 @@ function endpointPriority(kind: FederationEndpointKind): number {
 }
 
 async function raceCandidateEndpoints(
-  candidates: readonly { readonly url: string; readonly kind: FederationEndpointKind }[]
+  candidates: readonly { readonly url: string; readonly kind: FederationEndpointKind }[],
+  timeoutMs = DIRECT_PROBE_TIMEOUT_MS
 ): Promise<{ readonly url: string; readonly latencyMs: number } | null> {
   const unique = new Map<string, FederationEndpointKind>();
   for (const candidate of candidates) {
@@ -336,7 +338,7 @@ async function raceCandidateEndpoints(
   const attempts = [...unique.entries()].map(async ([url, kind]) => {
     const started = Date.now();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DIRECT_PROBE_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(`${url}/api/peer-transfer/join/probe`, {
         method: 'GET',
@@ -996,9 +998,19 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
         const externalEndpoints = identity.endpoints.filter(
           (endpoint) => endpoint.kind !== 'loopback' && !isLoopbackUrl(endpoint.url)
         );
-        const usableEndpoints = externalEndpoints.length > 0 ? externalEndpoints : identity.endpoints;
-        const urls = [...new Set(usableEndpoints.map((endpoint) => endpoint.url))];
+        const loopbackEndpoints = identity.endpoints.filter(
+          (endpoint) => endpoint.kind === 'loopback' || isLoopbackUrl(endpoint.url)
+        );
+        const displayEndpoints =
+          externalEndpoints.length > 0 ? externalEndpoints : identity.endpoints;
+        const urls = [...new Set(displayEndpoints.map((endpoint) => endpoint.url))];
         if (urls.length === 0) urls.push('http://127.0.0.1:4520');
+        const endpointMap = new Map<string, FederationEndpoint>();
+        for (const endpoint of [...externalEndpoints, ...loopbackEndpoints]) {
+          if (!endpointMap.has(endpoint.url)) endpointMap.set(endpoint.url, endpoint);
+        }
+        const usableEndpoints =
+          endpointMap.size > 0 ? [...endpointMap.values()] : identity.endpoints;
         const selfLabel =
           typeof body.labelHint === 'string' && body.labelHint.trim().length > 0
             ? body.labelHint.trim()
@@ -1035,12 +1047,12 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
             candidates.push({ url: endpoint.url, kind: endpoint.kind });
           }
         }
-        const winner = await raceCandidateEndpoints(candidates);
+        const winner = await raceCandidateEndpoints(candidates, JOIN_PROBE_TIMEOUT_MS);
         if (!winner) {
           throw new HttpError(
             502,
             'peer_unreachable',
-            'No candidate endpoint responded within 80ms'
+            `No candidate endpoint responded within ${JOIN_PROBE_TIMEOUT_MS}ms`
           );
         }
         const localIdentity = federation.getSelfIdentity();

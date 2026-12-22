@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -54,12 +56,21 @@ export interface RemoteAccessModule {
   dispose(): void;
 }
 
+export interface KeepAwakeRunner {
+  readonly supported: boolean;
+  start(): boolean;
+  stop(): void;
+  isActive(): boolean;
+}
+
 export interface RemoteAccessModuleOptions {
   readonly dataDir: string;
   readonly networkInterfacesProvider?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   readonly getMachineId?: () => string;
   readonly getListenPort?: () => number;
   readonly getListenHost?: () => string;
+  readonly keepAwakeRunner?: KeepAwakeRunner;
+  readonly disableKeepAwakeSpawn?: boolean;
 }
 
 interface PersistedPairing {
@@ -87,6 +98,7 @@ interface RemoteAccessFile {
   readonly settings: {
     readonly remoteEnabled: boolean;
     readonly machineLabel: string;
+    readonly keepAwakeEnabled?: boolean;
   };
   readonly pairings: PersistedPairing[];
   readonly devices: PersistedDevice[];
@@ -217,15 +229,70 @@ function generatePairingCode(): string {
   return code;
 }
 
-function createDefaultState(): RemoteAccessFile {
+function createDefaultState(): {
+  readonly version: 1;
+  readonly settings: {
+    readonly remoteEnabled: boolean;
+    readonly machineLabel: string;
+    readonly keepAwakeEnabled: boolean;
+  };
+  readonly pairings: PersistedPairing[];
+  readonly devices: PersistedDevice[];
+} {
   return {
     version: 1,
     settings: {
       remoteEnabled: false,
-      machineLabel: os.hostname()
+      machineLabel: os.hostname(),
+      keepAwakeEnabled: false
     },
     pairings: [],
     devices: []
+  };
+}
+
+function createDefaultKeepAwakeRunner(disableSpawn: boolean): KeepAwakeRunner {
+  const supported =
+    !disableSpawn &&
+    process.platform === 'darwin' &&
+    fs.existsSync('/usr/bin/caffeinate');
+  let child: ReturnType<typeof spawn> | null = null;
+  const isActive = (): boolean =>
+    Boolean(child && child.exitCode === null && !child.killed);
+  return {
+    supported,
+    start(): boolean {
+      if (!supported) return false;
+      if (isActive()) return true;
+      try {
+        const next = spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], {
+          stdio: 'ignore'
+        });
+        next.unref();
+        next.once('exit', () => {
+          if (child === next) child = null;
+        });
+        next.once('error', () => {
+          if (child === next) child = null;
+        });
+        child = next;
+        return isActive();
+      } catch {
+        child = null;
+        return false;
+      }
+    },
+    stop(): void {
+      const current = child;
+      child = null;
+      if (!current) return;
+      try {
+        current.kill();
+      } catch {
+        // Ignore child kill failures.
+      }
+    },
+    isActive
   };
 }
 
@@ -234,7 +301,7 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
   const loaded = readJsonFile<Partial<RemoteAccessFile> | null>(filePath, null);
   const state: {
     version: 1;
-    settings: { remoteEnabled: boolean; machineLabel: string };
+    settings: { remoteEnabled: boolean; machineLabel: string; keepAwakeEnabled: boolean };
     pairings: PersistedPairing[];
     devices: PersistedDevice[];
   } =
@@ -247,7 +314,8 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
               typeof loaded.settings?.machineLabel === 'string' &&
               loaded.settings.machineLabel.trim().length > 0
                 ? loaded.settings.machineLabel
-                : os.hostname()
+                : os.hostname(),
+            keepAwakeEnabled: loaded.settings?.keepAwakeEnabled === true
           },
           pairings: Array.isArray(loaded.pairings)
             ? loaded.pairings.map((pairing) => ({
@@ -277,6 +345,25 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
 
   const rateLimitByIp = new Map<string, number[]>();
   let disposed = false;
+  const keepAwakeRunner: KeepAwakeRunner =
+    options.keepAwakeRunner ??
+    createDefaultKeepAwakeRunner(options.disableKeepAwakeSpawn === true);
+
+  const reconcileKeepAwake = (): void => {
+    if (disposed) {
+      if (keepAwakeRunner.isActive()) keepAwakeRunner.stop();
+      return;
+    }
+    const shouldRun = state.settings.keepAwakeEnabled && state.settings.remoteEnabled;
+    if (shouldRun) {
+      if (keepAwakeRunner.supported && !keepAwakeRunner.isActive()) {
+        keepAwakeRunner.start();
+      }
+    } else if (keepAwakeRunner.isActive()) {
+      keepAwakeRunner.stop();
+    }
+  };
+  reconcileKeepAwake();
 
   const persist = (): void => {
     writeJsonAtomic0600(filePath, {
@@ -406,9 +493,9 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
       remoteEnabled: state.settings.remoteEnabled,
       machineId: options.getMachineId?.() ?? '',
       machineLabel: state.settings.machineLabel,
-      keepAwakeEnabled: false,
-      keepAwakeActive: false,
-      keepAwakeSupported: false,
+      keepAwakeEnabled: state.settings.keepAwakeEnabled,
+      keepAwakeActive: keepAwakeRunner.isActive(),
+      keepAwakeSupported: keepAwakeRunner.supported,
       currentDeviceId: context.deviceId ?? null,
       listenHost,
       listenPort,
@@ -451,6 +538,7 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
         remoteEnabled: enabled
       };
       persist();
+      reconcileKeepAwake();
     },
 
     register(app: FastifyInstance): void {
@@ -463,6 +551,15 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
         const body = optionalRecord(request.body);
         if (body.remoteEnabled !== undefined && typeof body.remoteEnabled !== 'boolean') {
           throw badRequest('remoteEnabled must be a boolean');
+        }
+        if (body.keepAwakeEnabled !== undefined && typeof body.keepAwakeEnabled !== 'boolean') {
+          throw badRequest('keepAwakeEnabled must be a boolean');
+        }
+        if (body.keepAwakeEnabled === true && !keepAwakeRunner.supported) {
+          throw badRequest(
+            'Keep awake is not supported on this host',
+            'keep_awake_unsupported'
+          );
         }
         if (body.machineLabel !== undefined) {
           if (typeof body.machineLabel !== 'string' || body.machineLabel.trim().length === 0) {
@@ -480,9 +577,14 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
           machineLabel:
             typeof body.machineLabel === 'string'
               ? body.machineLabel.trim()
-              : state.settings.machineLabel
+              : state.settings.machineLabel,
+          keepAwakeEnabled:
+            typeof body.keepAwakeEnabled === 'boolean'
+              ? body.keepAwakeEnabled
+              : state.settings.keepAwakeEnabled
         };
         persist();
+        reconcileKeepAwake();
         const context = classifyRequest(request);
         return isUiClientRequest(request) ? buildUiStatus(context) : buildStatus(context);
       });
@@ -734,6 +836,7 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      keepAwakeRunner.stop();
       rateLimitByIp.clear();
     }
   };

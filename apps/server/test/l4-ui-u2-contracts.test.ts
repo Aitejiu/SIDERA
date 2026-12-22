@@ -1785,6 +1785,7 @@ describe('L4-UI-U2 federation & peer-transfer bridge', () => {
     );
     const app = server.app;
     const selfId = server.composition.modules.federation.getSelfMachineId();
+    server.composition.runtimeHostEnv.SIDERA_API_URL = `http://192.168.60.10:${new URL(url).port}`;
 
     const mint = await app.inject({
       method: 'POST',

@@ -21,6 +21,7 @@ export interface ResourceArchiveStore {
   get(resourceId: string): ResourceMeta | null;
   list(): readonly ResourceMeta[];
   set(resourceId: string, patch: ResourceMetaPatch): ResourceMeta;
+  delete(resourceId: string): boolean;
   filePath(): string;
 }
 
@@ -108,6 +109,13 @@ export function createResourceArchiveStore(dataDir: string): ResourceArchiveStor
       resources[resourceId] = next;
       save();
       return clone(next);
+    },
+
+    delete(resourceId: string): boolean {
+      if (!Object.hasOwn(resources, resourceId)) return false;
+      delete resources[resourceId];
+      save();
+      return true;
     },
 
     filePath(): string {

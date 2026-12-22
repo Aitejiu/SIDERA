@@ -71,12 +71,12 @@ function Sharing({chat,close,turnIndex}:any){
  <><Field multi rows={7} disabled={draft===undefined} value={draft} on={D} label="精简总结" placeholder={draft===undefined?'正在生成总结…':'输入总结'}/>
 </>}
  <div className="deliver">
- <Pick label="分享至" options={options({chat:'已有对话',new:'新建角色对话',task:'项目任务',blackboard:'共享黑板',...(mode?{plan:'新建待规划任务'}:{})})} value={dest} on={v=>{I(false);T(v)}}/>
- {dest==='chat'?<Pick label="选择接收对话" options={chatOptions(app.chats.filter(c=>c.chatId!==chat.chatId))} value={target} on={v=>{I(false);C(v)}}/>:
- <Pick label="选择项目" value={project} options={[...(dest==='new'?[{label:'日常对话',id:''}]:[]),...projects]} on={v=>{I(false);B(v);A('')}}/>}
+ <Pick label="分享至" options={options({chat:'已有对话',new:'新建角色对话',task:'项目任务',blackboard:'共享黑板',...(mode?{plan:'新建待规划任务'}:{})})} value={dest} on={T}/>
+ {dest==='chat'?<Pick label="选择接收对话" options={chatOptions(app.chats.filter(c=>c.chatId!==chat.chatId))} value={target} on={C}/>:
+ <Pick label="选择项目" value={project} options={[...(dest==='new'?[{label:'日常对话',id:''}]:[]),...projects]} on={v=>{B(v);A('')}}/>}
  </div>
- {dest==='new'&&<Pick label="选择接收角色" options={roleOptions(app)} value={role} on={v=>{I(false);R(v)}}/>}
- {dest==='task'&&<Pick label={loadError?.message||'选择任务'} value={task} options={(data?.tasks||[]).map(t=>({id:t.taskId,label:t.title}))} on={v=>{I(false);A(v)}}/>}
+ {dest==='new'&&<Pick label="选择接收角色" options={roleOptions(app)} value={role} on={R}/>}
+ {dest==='task'&&<Pick label={loadError?.message||'选择任务'} value={task} options={(data?.tasks||[]).map(t=>({id:t.taskId,label:t.title}))} on={A}/>}
  {dest==='plan'&&<><Field label="任务标题" value={title} on={U} maxLength={160}/><Pick label="任务分类" value={category} options={options(categories)} on={K}/></>}
  {!!mode&&<label className="line"><input type="checkbox" checked={index} onChange={e=>I(e.target.checked)}/>授权接收方检索本次脱敏历史快照（{turns.length} 轮）</label>}
  {toChat&&<label className="line"><input type="checkbox" checked={direct} onChange={e=>setDirect(e.target.checked)}/>直接后台发送</label>}

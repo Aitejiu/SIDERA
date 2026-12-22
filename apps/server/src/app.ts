@@ -168,7 +168,7 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   }
   if (upperMethod === 'POST' && /^\/api\/mcp\/probe\/?$/.test(pathname)) return true;
   if (
-    (upperMethod === 'PUT' || upperMethod === 'POST') &&
+    (upperMethod === 'PUT' || upperMethod === 'POST' || upperMethod === 'DELETE') &&
     /^\/api\/resources\/mcp(?::|%3A)/i.test(pathname)
   ) {
     return true;

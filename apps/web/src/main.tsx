@@ -275,7 +275,25 @@ export function App() {
   if (remote.claiming || (remote.ready && remote.status && !remote.status.authenticated)) {
     return <><RemotePairingGate status={remote.status} claiming={remote.claiming} initialError={remote.claimError} onClaim={remote.claimWithCode}/>{toast && <div role="status" className="toast">{toast}</div>}</>;
   }
-  if (!db) return <div className="empty"><p>{error || (federation.isRemoteMachine ? `正在连接「${federation.activeMachine?.label || '远程机器'}」…` : '正在连接本地工作台…')}</p>{error && federation.isRemoteMachine && <button type="button" className="border" style={{ marginTop: 12 }} onClick={() => federation.selectMachine(null)}>切回本机</button>}</div>;
+  if (!db) {
+    if (!error) {
+      return <div className="empty"><p>{federation.isRemoteMachine ? `正在连接「${federation.activeMachine?.label || '远程机器'}」…` : '正在连接本地工作台…'}</p></div>;
+    }
+    return (
+      <ctx.Provider value={{ federation, pop, close: () => pop(null), refresh, mob, remote: remote.status, remoteAccess: remote }}>
+        <div className="empty">
+          <p>{error}</p>
+          <div className="line wrap" style={{ justifyContent: 'center', marginTop: 12 }}>
+            <button type="button" className="primary" onClick={() => { err(''); refresh().catch(e => { if (e?.code !== 'remote_auth_required') err(e.message); }); }}>重试连接</button>
+            {federation.isRemoteMachine && <button type="button" className="border" onClick={() => federation.selectMachine(null)}>切回本机</button>}
+            {federation.supported && <button type="button" className="border" onClick={() => federation.openModal(0)}>机器管理</button>}
+          </div>
+        </div>
+        <ContextHost/><ConfirmHost/>{popup === 'cmd' ? null : popup}
+        {toast && <div role="status" className="toast">{toast}</div>}
+      </ctx.Provider>
+    );
+  }
   const groups=[
     ['快捷操作', [['新建对话',Plus,()=>go('chats/new')],['切换外观',Sun,()=>setTheme(+!dark)],['切换会话侧栏',PanelLeft,()=>side(!sidebar)],['手机远程与设备配对',Smartphone,remote.openModal],...(federation.supported?[['多机互联与跨机传输',Server,federation.openModal]]:[])]],
     ['工作台导航',nav.map(([s,n,I])=>[n,I,()=>go(s)])],

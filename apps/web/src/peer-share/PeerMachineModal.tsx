@@ -658,12 +658,21 @@ export function PeerMachineModal({
         <ul className="peerMachineList" aria-label="已连接机器">
           {machines.map((machine) => {
             const isSelf = machine.isSelf || machine.machineId === selfId;
+            const isActiveScope =
+              (!fed?.activeMachineId && isSelf) || fed?.activeMachineId === machine.machineId;
             const label = displayLabel(machine);
             const status = machineStatusInfo(machine);
             const channels = machineCardChannels(machine);
             const isEditing = renameId === machine.machineId;
             const onlineRemote = !isSelf && machine.online;
             const dropActive = dropTargetId === machine.machineId;
+            const showScopeSwitch =
+              !isActiveScope && (isSelf || machine.online || machine.hasSnapshot);
+            const scopeSwitchLabel = isSelf
+              ? '切回本机'
+              : machine.online
+                ? '切换至此机器'
+                : '查看离线快照';
             return (
               <li
                 key={machine.machineId}
@@ -734,6 +743,7 @@ export function PeerMachineModal({
                         {isSelf && <span className="peerBadge muted">本机</span>}
                         <span className="peerBadge muted">{platformLabel(machine.platform)}</span>
                         <span className={`peerBadge ${status.tone}`}>{status.text}</span>
+                        {isActiveScope && <span className="peerBadge ok">当前工作台</span>}
                         <button
                           type="button"
                           className="peerSmallBtn peerRenameBtn"
@@ -850,6 +860,21 @@ export function PeerMachineModal({
                         移除
                       </button>
                     )}
+                  </div>
+                )}
+
+                {showScopeSwitch && (
+                  <div className="line wrap peerMachineActions peerScopeActions">
+                    <button
+                      type="button"
+                      className="primary peerScopeSwitchBtn"
+                      onClick={() => {
+                        fed?.selectMachine(isSelf ? null : machine.machineId);
+                        close();
+                      }}
+                    >
+                      {scopeSwitchLabel}
+                    </button>
                   </div>
                 )}
 

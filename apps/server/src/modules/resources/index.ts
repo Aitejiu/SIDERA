@@ -569,6 +569,81 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
         publishResources();
         return wrapUiData(mcpResource(server));
       });
+
+      app.post('/api/resources/:resourceId/unarchive', async (request) => {
+        const params = (request.params ?? {}) as { resourceId?: string };
+        const raw = typeof params.resourceId === 'string' ? params.resourceId : '';
+        if (raw.length === 0) throw badRequest('resourceId is required');
+        const parsed = parseResourceId(raw);
+        const body = optionalRecord(request.body);
+        const expectedRevision = parseExpectedRevision(body.expectedRevision);
+        if (parsed.kind === 'skill') {
+          const skill = skills.getSkill(parsed.id);
+          if (!skill) throw notFound(`Skill not found: ${parsed.id}`, 'resource_not_found');
+          const resourceId = `skill:${skill.slug}`;
+          const current = metaFor(resourceId, skill.description);
+          if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+            throw conflict(
+              `Resource revision conflict: expected ${expectedRevision}, current ${current.revision}`,
+              'revision_conflict'
+            );
+          }
+          store.set(resourceId, {
+            archived: false,
+            revision: current.revision + 1,
+            description: current.description || skill.description,
+            sources: current.sources
+          });
+          publishResources();
+          return wrapUiData(skillResource(skill));
+        }
+        assertMcpHostActionAllowed(request);
+        const server = await mcps.getServer(parsed.id);
+        if (!server) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
+        const resourceId = `mcp:${server.name}`;
+        const current = metaFor(
+          resourceId,
+          server.description || (server.transport === 'http' ? server.url : server.command)
+        );
+        if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+          throw conflict(
+            `Resource revision conflict: expected ${expectedRevision}, current ${current.revision}`,
+            'revision_conflict'
+          );
+        }
+        store.set(resourceId, {
+          archived: false,
+          revision: current.revision + 1,
+          description: current.description,
+          sources: current.sources
+        });
+        publishResources();
+        return wrapUiData(mcpResource(server));
+      });
+
+      app.delete('/api/resources/:resourceId', async (request) => {
+        const params = (request.params ?? {}) as { resourceId?: string };
+        const raw = typeof params.resourceId === 'string' ? params.resourceId : '';
+        if (raw.length === 0) throw badRequest('resourceId is required');
+        const parsed = parseResourceId(raw);
+        if (parsed.kind === 'skill') {
+          const skill = skills.getSkill(parsed.id);
+          if (!skill) throw notFound(`Skill not found: ${parsed.id}`, 'resource_not_found');
+          const resourceId = `skill:${skill.slug}`;
+          skills.removeSkill(skill.slug);
+          store.delete(resourceId);
+          publishResources();
+          return wrapUiData({ deleted: true, resourceId });
+        }
+        assertMcpHostActionAllowed(request);
+        const server = await mcps.getServer(parsed.id);
+        if (!server) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
+        const resourceId = `mcp:${server.name}`;
+        await mcps.removeServer(server.name);
+        store.delete(resourceId);
+        publishResources();
+        return wrapUiData({ deleted: true, resourceId });
+      });
     }
   };
 }

@@ -430,7 +430,7 @@ export function isFederationHostActionPath(apiPath: string, method?: string): bo
   if (/^\/api\/mcp\/probe\/?$/.test(pathname) && matches('POST')) return true;
   if (
     /^\/api\/resources\/mcp(?::|%3A)/i.test(pathname) &&
-    matches('PUT', 'POST')
+    matches('PUT', 'POST', 'DELETE')
   ) {
     return true;
   }

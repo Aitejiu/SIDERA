@@ -3,7 +3,7 @@ import {contextMenu} from './ContextMenu'
 import {Shelf} from './Navigation'
 import {useUpdates,Updates,Receipts} from './Updates'
 import { useState } from 'react';
-import { ChartNoAxesCombined, Plus, ChevronRight, RefreshCw, KeyRound, Server, Database, Archive, Activity, Trash2, UsersRound, FolderOpen, Scan } from 'lucide-react';
+import { ChartNoAxesCombined, Plus, ChevronRight, RefreshCw, KeyRound, Server, Database, Archive, ArchiveRestore, Activity, Trash2, UsersRound, FolderOpen, Scan, SquarePen } from 'lucide-react';
 import { Head, Save, Editor, Assign, useForm, toggle } from './Studio';
 import { api, run, notice, by, matches, Avatar, Icon, Pick, Clip, Tabs, SearchBox, Modal, Empty, useApp, useGet } from './core';
 import {UsageTrend} from './UsageTrend'
@@ -206,6 +206,18 @@ export function Connections() {
     });
     await refresh();
   }
+  const unarchiveItem=async(x:any)=>{
+    if(tab===0) await api('resources/' + x.resourceId + '/unarchive',{expectedRevision:x.revision});
+    else if(tab===2) await api('memory-connections/' + x.connectionId + '/unarchive',{expectedRevision:x.revision || x.resourceRef?.revision});
+    await refresh();
+  }
+  const deleteItem=async(x:any)=>{
+    if(tab===1) return;
+    if(!await askConfirm({title:'永久删除'+names[tab]+'「'+(x.name||x.alias)+'」？',description:tab===0?'永久删除后此 MCP 服务配置将无法恢复。':'永久删除后此记忆连接将无法恢复。',tone:'danger',action:'永久删除'})) return;
+    if(tab===0) await api('resources/' + x.resourceId,undefined,'DELETE');
+    else await api('memory-connections/' + x.connectionId,undefined,'DELETE');
+    await refresh();
+  }
   const counts=[res.filter(x=>x.kind==='mcp'&&!x.archived).length,keys.filter(k=>k.status==='active').length,mem.filter(x=>!x.archived).length]
   const credentialsUnknown=Boolean(activePanoMachine&&(activePanoMachine.connectionsSummary?.hasFullVisibility===false||activePanoMachine.connectionsSummary?.credentialCount===null))
   return <><Shelf title="连接与凭据" action={<>{tab===0&&<Icon i={Scan} label="从本机导入 MCP" doIt={scanMcp}/>}<Icon i={Plus} label={joinName('添加',names[tab])} doIt={create}/></>}>
@@ -219,15 +231,20 @@ export function Connections() {
   const mountedCount = roles.filter(r=>!r.archived&&by(r.resources,'resourceId',x.connectionId||x.resourceId)).length;
   const rowMenu = !arch && tab === 0 ? contextMenu([
     [UsersRound, '分配给智能体', () => pop(<Assign xs={[x]} />)],
+    [SquarePen, '编辑 MCP 服务', () => pop(<Connection tab={0} item={x} />)],
     [Activity, '测试连接', () => probe({ resourceId: x.resourceId, revision: x.revision })],
     [Archive, joinName('归档', names[tab]), () => archiveItem(x), 'danger']
   ]) : {};
   return <div className="row line wrap connectionRow" key={x.resourceId||x.credentialId||x.connectionId||i} {...rowMenu}><I /><div className="grow"><b>{x.name||x.alias}</b><small>{tab===0?[x.description||x.package?.transport,`${mountedCount} 个智能体已挂载`].filter(Boolean).join(' · '):(x.description||x.providerId||x.package?.transport||x.usage)}</small></div>
  {!arch&&tab===0&&<button type="button" onClick={()=>pop(<Assign xs={[x]}/>)}><UsersRound/>分配给智能体</button>}
+ {!arch&&tab===0&&<button type="button" onClick={()=>pop(<Connection tab={0} item={x}/>)}>编辑</button>}
  {!arch&&tab===2&&<button type="button" onClick={()=>pop(<Assign xs={[x.resourceRef||x]}/>)}><UsersRound/>{mountedCount} 个智能体</button>}{tab === 2 ? <button onClick={() => pop(<Memory item={x} />)}>查看记忆</button> : !arch && (tab === 1 ? <button onClick={() => pop(<Connection tab={1} item={x} />)}>轮换</button> : <button onClick={() => run(() => probe({
         resourceId: x.resourceId,
         revision: x.revision
-      }))}>测试连接</button>)}{!arch && <button onClick={() => run(() => archiveItem(x))}><Archive />{tab === 1 ? '吊销' : '归档'}</button>}</div>;
+      }))}>测试连接</button>)}{!arch && <button onClick={() => run(() => archiveItem(x))}><Archive />{tab === 1 ? '吊销' : '归档'}</button>}
+ {!!arch && (tab === 0 || tab === 2) && <button type="button" onClick={() => run(() => unarchiveItem(x))}><ArchiveRestore/>恢复</button>}
+ {!!arch && (tab === 0 || tab === 2) && (tab === 0 || x.connectionId !== 'mem:default') && <button type="button" onClick={() => run(() => deleteItem(x))}><Trash2/>永久删除</button>}
+ </div>;
  })}
  {!items.length&&<div className="connectionEmpty">
  {q||arch?<Empty>暂无匹配记录</Empty>:<>
@@ -323,8 +340,10 @@ function Connection({
       refresh,
       remote
     } = useApp(),
+    editingMcp = tab === 0 && Boolean(item),
+    initialHttp = editingMcp && item?.package?.transport === 'http' ? 1 : 0,
     [mode, M] = useState(0),
-    [http, H] = useState(preset?.http?1:0);
+    [http, H] = useState(editingMcp ? initialHttp : preset?.http ? 1 : 0);
   const {
     x,
     patch,
@@ -332,7 +351,22 @@ function Connection({
   } = useForm({
     name: item?.alias || '',
     purpose: 'model-provider',
-    args: '',...preset
+    args: '',...preset,
+    ...(editingMcp ? {
+      name: item.name,
+      http: initialHttp,
+      url: item.package?.url || '',
+      command: item.package?.command || '',
+      args: (item.package?.args || []).join('\n'),
+      cwd: item.package?.cwd || '',
+      json: JSON.stringify({
+        mcpServers: {
+          [item.name]: item.package?.transport === 'http'
+            ? { type: 'http', url: item.package.url }
+            : { command: item.package?.command, args: item.package?.args || [] }
+        }
+      }, null, 2)
+    } : {})
   });
   async function def() {
     const json = mode ? x.json : JSON.stringify({
@@ -342,7 +376,7 @@ function Connection({
           type: 'http'
         } : {
           command: x.command,
-          args: x.args.split('\n').filter(Boolean),
+          args: (x.args || '').split('\n').filter(Boolean),
           cwd: x.cwd || undefined
         }
       }
@@ -375,7 +409,13 @@ function Connection({
       ownership: {
         kind: 'shared'
       }
-    });else {
+    });else if (editingMcp) {
+      const { definition } = await def();
+      await api('resources/' + item.resourceId + '/package', {
+        expectedRevision: item.revision,
+        package: definition
+      }, 'PUT');
+    } else {
       const {
         name,
         definition
@@ -397,9 +437,9 @@ function Connection({
     await refresh();
     close();
   }
-  return <Modal title={(item ? '轮换' : '新建') + names[tab]} close={close}>
+  return <Modal title={joinName(item ? (tab === 1 ? '轮换' : '编辑') : '新建', names[tab])} close={close}>
  {tab === 0 && <Tabs value={mode} on={M} items={['表单配置', 'JSON 配置']} />}
- {!mode && !item && field('name', '名称')}
+ {!mode && (!item || editingMcp) && field('name', '名称', editingMcp ? { disabled: true } : {})}
  {tab === 0 ? mode ? field('json', 'MCP JSON', {
       multi: true,
       rows: 10
@@ -421,7 +461,7 @@ function Connection({
     })}
  <ModalFoot close={close} left={tab === 0 && <button onClick={() => run(async () => probe({
         definition: (await def()).definition
-      }))}><Activity />测试连接</button>}><Save disabled={tab === 1 && (!x.secret || !x.name)} on={save} /></ModalFoot></Modal>;
+      }))}><Activity />测试连接</button>}><Save disabled={(tab === 1 && (!x.secret || (!item && !x.name?.trim()))) || (tab === 2 && !x.name?.trim()) || (tab === 0 && !mode && ((!item && !x.name?.trim()) || (http ? !x.url?.trim() : !x.command?.trim())))} on={save} /></ModalFoot></Modal>;
 }
 function Memory({
   item

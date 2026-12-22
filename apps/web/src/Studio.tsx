@@ -1,8 +1,8 @@
 import {pixelAvatars,askConfirm,ModalFoot,Alert} from './core'
-import {contextMenu} from './ContextMenu'
+import {contextMenu,RowMenu} from './ContextMenu'
 import {Shelf} from './Navigation'
 import { useState, useEffect, useRef } from 'react';
-import { Plus, ChevronRight, RefreshCw, ArrowLeft, Archive, Copy, SquarePen, MessageSquare, Scan, Blocks, SlidersHorizontal, Check, File, UsersRound, ShieldCheck } from 'lucide-react';
+import { Plus, ChevronRight, RefreshCw, ArrowLeft, Archive, ArchiveRestore, Trash2, Copy, SquarePen, MessageSquare, Scan, Blocks, SlidersHorizontal, Check, File, UsersRound, ShieldCheck } from 'lucide-react';
 import { useApp, useGet, api, by, id, Pop, active, notice, run, matches, Avatar, SearchBox, Pick, Menu, Modal, Tabs, Icon, Field, Empty, modes } from './core';
 import { Rich } from './Stream';
 import { Runtime, Connections } from './Systems';
@@ -221,6 +221,17 @@ function Library({skill}){
    await api((skill?'resources':'roles')+'/'+item[pk]+'/archive',{expectedRevision:item.revision})
    await refresh();go(section)
  }
+ const unarchive=async(item)=>{
+   if(!item)return
+   await api((skill?'resources':'roles')+'/'+item[pk]+'/unarchive',{expectedRevision:item.revision})
+   await refresh()
+ }
+ const removeForever=async(item)=>{
+   if(!item||!await askConfirm({title:'永久删除'+title+'「'+item.name+'」？',description:'永久删除后无法恢复，相关配置与文件将被移除。',tone:'danger',action:'永久删除'}))return
+   await api((skill?'resources':'roles')+'/'+item[pk],undefined,'DELETE')
+   await refresh()
+   if(key===item[pk])go(section)
+ }
  const next=skill?roles.filter(r=>active(r)&&by(r.resources,'resourceId',item?.resourceId)):[]
  const skillUpdates=useSkillUpdates(items,skill)
  const openScanSkills=()=>pop(<ScanSkills onImported={()=>{void skillUpdates.refreshNow(false)}}/>)
@@ -254,12 +265,17 @@ function Library({skill}){
    if(available.length===1)start(available[0])
    else pop(<Modal title="选择使用技能的智能体" close={()=>pop(null)}><div className="choiceList">{available.map(r=><button className="choiceRow" key={r.roleId} onClick={()=>start(r)}><RoleSummary role={r}/><ChevronRight/></button>)}</div></Modal>)
   }
-  const menu=contextMenu(tab?[[File,'查看详情',()=>go(route)]]:[
+  const options=tab?[
+    [File,'查看详情',()=>go(route)],
+    [ArchiveRestore,'恢复',()=>unarchive(x)],
+    [Trash2,'永久删除',()=>removeForever(x),'danger']
+  ]:[
     [MessageSquare,skill?'新建对话使用':'用此智能体新建对话',skill?useSkill:()=>fresh(x.roleId)],
     [SquarePen,skill?'编辑技能':'编辑智能体',()=>go(route,{editing:true})],
     skill?[UsersRound,'启用 / 停用 · 分配给智能体',()=>assign([x])]:[Copy,'复制智能体',()=>edit(x)],
     [Archive,'归档'+title,()=>archive(x),'danger']
-  ])
+  ]
+  const menu=contextMenu(options)
   const skillStatus=skill&&!x.archived
    ?skillUpdates.busy(x.resourceId)
     ?skillUpdates.jobs.some(j=>j.resourceId===x.resourceId&&j.status==='running')?'正在更新…':'排队中…'
@@ -272,6 +288,7 @@ function Library({skill}){
   {skill&&skillStatus&&<span className="brandUpdate">{skillStatus}</span>}
   {!skill&&!isEphemeral(x)&&<i className={'health '+(x.runnable?'ready':'')} title={x.runnable?'就绪':'待配置'}/>}</button>
   {isEphemeral(x)&&<button type="button" className="border compactBtn promoteRoleBtn" onClick={()=>run(()=>promoteEphemeral(x))}>转为常驻</button>}
+  <RowMenu options={options} label={'更多操作：' + x.name} />
   </div>
  })}
  {federated?(panoVisible.length===0&&<Empty>暂无匹配的{title}</Empty>):(!visible.length&&<Empty>暂无匹配的{title}</Empty>)}</div>
@@ -286,6 +303,9 @@ function Library({skill}){
  {skill&&skillUpdates.button}
  {skill&&skillUpdates.batch}
  {!item.archived&&(skill?<button type="button" className="primary" onClick={()=>assign([item])}><UsersRound/>分配给智能体</button>:<button type="button" className="primary" onClick={()=>fresh(item.roleId)}><MessageSquare/>开始对话</button>)}
+ {!item.archived
+  ?<button type="button" className="border" onClick={()=>run(()=>archive(item))}><Archive/>归档</button>
+  :<><button type="button" className="border" onClick={()=>run(()=>unarchive(item))}><ArchiveRestore/>恢复</button><button type="button" className="border" onClick={()=>run(()=>removeForever(item))}><Trash2/>永久删除</button></>}
 
  </Head>
  {skill&&skillUpdates.errors.batch&&<p role="alert" className="minus skillBatchError">{skillUpdates.errors.batch}</p>}

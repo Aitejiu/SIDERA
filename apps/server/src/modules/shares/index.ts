@@ -165,16 +165,21 @@ function buildEnvelope(input: {
   readonly shareId: string;
   readonly mode: 'selected_turns' | 'summary_and_index';
   readonly title: string;
+  readonly sourceTitle: string;
   readonly chatId: string;
   readonly createdAt: string;
   readonly turns: readonly SanitizedShareTurn[];
   readonly summaryMarkdown: string | null;
+  readonly searchable: boolean;
 }): string {
   const attributes = [
     `id="${escapeEnvelopeAttribute(input.shareId)}"`,
     `mode="${escapeEnvelopeAttribute(input.mode)}"`,
     `title="${escapeEnvelopeAttribute(input.title)}"`,
+    `source_title="${escapeEnvelopeAttribute(input.sourceTitle)}"`,
     `source-chat="${escapeEnvelopeAttribute(input.chatId)}"`,
+    `turns="${String(input.turns.length)}"`,
+    `searchable="${input.searchable ? 'true' : 'false'}"`,
     `created-at="${escapeEnvelopeAttribute(input.createdAt)}"`
   ].join(' ');
   const sections: string[] = [];
@@ -458,14 +463,17 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
           : null;
     const shareId = `shr_${randomUUID()}`;
     const createdAt = new Date().toISOString();
+    const searchable = input.searchable === true;
     const envelope = buildEnvelope({
       shareId,
       mode,
       title,
+      sourceTitle,
       chatId: input.chatId,
       createdAt,
       turns: turnsForShare,
-      summaryMarkdown
+      summaryMarkdown,
+      searchable
     });
     const targetKind = input.targetKind ?? 'chat';
     const deliveryMode = input.deliveryMode ?? 'stage_draft';
@@ -648,7 +656,7 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       turnNumbers,
       summaryMarkdown,
       turns: turnsForShare,
-      searchable: input.searchable === true,
+      searchable,
       snapshotTurnCount: turnsForShare.length,
       ...(input.note !== undefined ? { note: input.note } : {}),
       delivered,

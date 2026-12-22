@@ -90,6 +90,7 @@ import {
 } from './modules/peer-transfer/index.js';
 import {
   createRemoteAccessModule,
+  type KeepAwakeRunner,
   type RemoteAccessModule
 } from './modules/remote-access/index.js';
 import {
@@ -159,6 +160,8 @@ export interface SideraServerOptions {
   readonly sshRunnerPort?: SshRunnerPort;
   readonly machineLabel?: string;
   readonly remoteEnabled?: boolean;
+  readonly keepAwakeRunner?: KeepAwakeRunner;
+  readonly disableKeepAwakeSpawn?: boolean;
 }
 
 export interface SideraCompositionModules {
@@ -461,6 +464,12 @@ export async function createSideraComposition(
     dataDir,
     ...(options.networkInterfacesProvider !== undefined
       ? { networkInterfacesProvider: options.networkInterfacesProvider }
+      : {}),
+    ...(options.keepAwakeRunner !== undefined
+      ? { keepAwakeRunner: options.keepAwakeRunner }
+      : {}),
+    ...(options.disableKeepAwakeSpawn !== undefined
+      ? { disableKeepAwakeSpawn: options.disableKeepAwakeSpawn }
       : {}),
     getMachineId: () => federationModuleRef?.getSelfMachineId() ?? '',
     getListenPort: () => {
