@@ -1273,3 +1273,99 @@ describe('step1b R2 repair regressions (B02 + CR-01..05)', () => {
     expect(reheld.holdExpiresAt).toBeTruthy();
   });
 });
+
+describe('step1b R3 CR-06 queued override isolation', () => {
+  it('does not leak a stale L3 queued override into post-hub L4 remounts for an already mounted bound session', async () => {
+    const cwd = makeTempDir('sdr-step1b-r3-cr06-cwd-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        { matchText: 'first l4 chat', replyText: 'first l4 reply' },
+        {
+          matchText: 'busy l4 turn',
+          replyText: 'busy l4 reply',
+          barrierId: 'cr06-busy-barrier'
+        },
+        { matchText: 'l3 queued wake while busy', replyText: 'queued l3 reply' },
+        { matchText: 'post-hub plain l4 chat', replyText: 'plain l4 reply' }
+      ]
+    });
+    const mountPlugin = createL3ActorMountPlugin();
+    const workspace = createAgentWorkspace({
+      dataDir: makeTempDir('sdr-step1b-r3-cr06-ws-'),
+      runtime: fakeRuntime,
+      plugins: [mountPlugin],
+      handoff: false
+    });
+    try {
+      const managerSession = await workspace.openSession({
+        sessionId: 'chat_mgr_1',
+        cwd,
+        runtimeId: 'claude'
+      });
+      const first = await managerSession.send('first l4 chat');
+      expect(first.assistantText).toBe('first l4 reply');
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(1);
+
+      const actorHost = createL2ActorHost({ workspace, mountPlugin });
+      const hub = createOrchestrationHub({
+        dataDir: makeTempDir('sdr-step1b-r3-cr06-hub-'),
+        actorHost
+      });
+      const run = await hub.createRun({
+        runId: 'cr06-run',
+        objective: 'Prevent stale queued override leak after hub dispose'
+      });
+      await run.seats.registerSeat({
+        seatId: 'manager',
+        name: 'Manager',
+        runtimeId: 'claude',
+        boundSessionId: 'chat_mgr_1',
+        wakeDeliveryMode: 'enqueue_if_busy',
+        env: { SIDERA_ROLE: 'manager-l3' },
+        permissions: { mode: 'read-only' }
+      });
+      await run.start();
+
+      const busyPromise = managerSession.send('busy l4 turn');
+      await fakeRuntime.waitForBarrier('cr06-busy-barrier');
+      expect(managerSession.isBusy).toBe(true);
+
+      const queuedWake = await run.wakeSeat('manager', {
+        prompt: 'l3 queued wake while busy'
+      });
+      expect(queuedWake).toMatchObject({
+        outcome: 'queued',
+        sessionId: 'chat_mgr_1'
+      });
+      expect(typeof queuedWake?.queuedInputId).toBe('string');
+
+      fakeRuntime.releaseBarrier('cr06-busy-barrier');
+      const busyTurn = await busyPromise;
+      expect(busyTurn.assistantText).toBe('busy l4 reply');
+      await waitFor(() => managerSession.state.turnCount === 3);
+      expect(managerSession.state.queuedInputs).toHaveLength(0);
+
+      await hub.dispose();
+      await actorHost.dispose();
+
+      await managerSession.updateSettings({ effort: 'high' });
+      const postHub = await managerSession.send('post-hub plain l4 chat');
+      expect(postHub.assistantText).toBe('plain l4 reply');
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(2);
+      const latestOpened = fakeRuntime.getOpenedSessions().at(-1)!;
+      expect(
+        latestOpened.options.mcp?.servers?.some(
+          (server) => server.name === 'sidera_orchestration'
+        ) ?? false
+      ).toBe(false);
+      expect(latestOpened.options.instructions?.appendSystemPrompt ?? '').not.toContain(
+        'You are seat manager'
+      );
+      expect(latestOpened.options.env?.SIDERA_ROLE).toBeUndefined();
+      expect(latestOpened.options.env ?? {}).toEqual({});
+      expect(latestOpened.options.permissions?.mode).not.toBe('read-only');
+    } finally {
+      await workspace.dispose();
+    }
+  });
+});

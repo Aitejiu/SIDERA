@@ -79,8 +79,8 @@ export function createL3ActorMountPlugin(): L3ActorMountPlugin {
     [L3_MOUNT_PLUGIN_SYMBOL]: controller,
     onBeforeMount(ctx) {
       const syncOverride = overrides.get(ctx.sessionId);
-      const queuedOverride =
-        syncOverride === undefined ? queuedOverrides.get(ctx.sessionId) : undefined;
+      const queuedOverride = queuedOverrides.get(ctx.sessionId);
+      queuedOverrides.delete(ctx.sessionId);
       const override = syncOverride ?? queuedOverride;
       mountedSignatures.set(
         ctx.sessionId,
@@ -121,12 +121,10 @@ export function createL3ActorMountPlugin(): L3ActorMountPlugin {
           ...(narrowed.writablePaths ?? [])
         );
       }
-      if (queuedOverride !== undefined) {
-        queuedOverrides.delete(ctx.sessionId);
-      }
     },
     onDispose(ctx) {
       mountedSignatures.delete(ctx.sessionId);
+      queuedOverrides.delete(ctx.sessionId);
     }
   };
 }
@@ -277,8 +275,14 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       if (typeof sessionKey !== 'string' || sessionKey.trim().length === 0) {
         throw new OrchestrationValidationError('sessionKey must be a non-empty string');
       }
+      const prevSession = sessions.get(sessionKey);
       const trimmed = typeof sessionId === 'string' ? sessionId.trim() : '';
-      if (sessionId === null || trimmed.length === 0) {
+      const isUnbind = sessionId === null || trimmed.length === 0;
+      if (prevSession && (isUnbind || prevSession.id !== trimmed)) {
+        controller.deleteOverride(prevSession.id);
+        controller.deleteQueuedOverride(prevSession.id);
+      }
+      if (isUnbind) {
         boundSessionIds.delete(sessionKey);
         return;
       }
@@ -326,6 +330,8 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       if (session && explicitSessionId !== undefined && session.id !== explicitSessionId) {
         const previous = session;
         sessions.delete(request.sessionKey);
+        controller.deleteOverride(previous.id);
+        controller.deleteQueuedOverride(previous.id);
         if (ownedSessions.has(previous.id)) {
           ownedSessions.delete(previous.id);
           controller.clearSession(previous.id);
@@ -341,6 +347,8 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       ) {
         const previous = session;
         sessions.delete(request.sessionKey);
+        controller.deleteOverride(previous.id);
+        controller.deleteQueuedOverride(previous.id);
         if (ownedSessions.has(previous.id)) {
           ownedSessions.delete(previous.id);
           controller.clearSession(previous.id);
@@ -375,7 +383,9 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
         if (request.deliveryMode === 'enqueue_if_busy' && session.isBusy) {
           if (hasOverride) {
             assertOverrideMountSupported(session.profileId ?? request.profileId);
-            controller.setQueuedOverride(session.id, override);
+            if (controller.getMountedSignature(session.id) === undefined) {
+              controller.setQueuedOverride(session.id, override);
+            }
           }
           return await enqueueQueuedTurn(request, session);
         }
@@ -471,7 +481,9 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
             if (request.deliveryMode === 'enqueue_if_busy' && isBusyError(err)) {
               if (hasOverride) {
                 assertOverrideMountSupported(session.profileId ?? request.profileId);
-                controller.setQueuedOverride(sessionId, override);
+                if (controller.getMountedSignature(session.id) === undefined) {
+                  controller.setQueuedOverride(session.id, override);
+                }
               }
               return await enqueueQueuedTurn(request, session);
             }
@@ -522,6 +534,8 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       const session = sessions.get(sessionKey);
       if (!session) return;
       sessions.delete(sessionKey);
+      controller.deleteOverride(session.id);
+      controller.deleteQueuedOverride(session.id);
       if (ownedSessions.has(session.id)) {
         ownedSessions.delete(session.id);
         controller.clearSession(session.id);
@@ -533,6 +547,8 @@ export function createL2ActorHost(options: L2ActorHostOptions = {}): L2ActorHost
       const activeSessions = [...sessions.values()];
       sessions.clear();
       for (const session of activeSessions) {
+        controller.deleteOverride(session.id);
+        controller.deleteQueuedOverride(session.id);
         if (ownedSessions.has(session.id)) {
           ownedSessions.delete(session.id);
           controller.clearSession(session.id);
