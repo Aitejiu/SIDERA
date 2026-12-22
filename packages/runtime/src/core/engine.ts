@@ -245,11 +245,22 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
         }
       }
 
+      const overrideBin = binaryOverrides.get(sessionOptions.runtimeId);
+      const hasExplicitSessionBinOverride = Boolean(
+        harness.binaryOverrideEnv &&
+          sessionOptions.env &&
+          Object.hasOwn(sessionOptions.env, harness.binaryOverrideEnv)
+      );
+      const sessionHostEnv: NodeJS.ProcessEnv =
+        overrideBin !== undefined && harness.binaryOverrideEnv && !hasExplicitSessionBinOverride
+          ? { ...hostEnv, [harness.binaryOverrideEnv]: overrideBin }
+          : hostEnv;
+
       const builder = new MountBuilder({
         profileRoot: sessionOptions.profileRoot,
         runtimeId: sessionOptions.runtimeId,
         hostHome,
-        hostEnv,
+        hostEnv: sessionHostEnv,
         redactor,
         requestedPermissionMode: sessionOptions.permissions?.mode
       });
@@ -259,23 +270,21 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
         harness,
         profileDir: builder.profileDir,
         hostHome,
-        hostEnv,
+        hostEnv: sessionHostEnv,
         isResume: sessionOptions.resume !== undefined,
         isFork: sessionOptions.fork !== undefined
       };
 
       try {
-        for (const mod of modules) {
-          await mod.apply(ctx, builder);
-        }
-
-        const overrideBin = binaryOverrides.get(sessionOptions.runtimeId);
         if (
           overrideBin !== undefined &&
           harness.binaryOverrideEnv &&
-          !(sessionOptions.env && Object.hasOwn(sessionOptions.env, harness.binaryOverrideEnv))
+          !hasExplicitSessionBinOverride
         ) {
           builder.setEnv(harness.binaryOverrideEnv, overrideBin);
+        }
+        for (const mod of modules) {
+          await mod.apply(ctx, builder);
         }
 
         const committed = builder.commit();

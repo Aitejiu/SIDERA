@@ -492,6 +492,28 @@ function rememberToRuntimeAction(
   }
 }
 
+export function resolveOarModelSelector(
+  runtime: Pick<OarRuntime, 'id' | 'providers' | 'credentials'>,
+  model?: string,
+  providerId?: string
+): string | undefined {
+  if (model === undefined || model.trim().length === 0) return model;
+  const trimmedModel = model.trim();
+  const prov = typeof providerId === 'string' ? providerId.trim() : '';
+  if (prov.length === 0) return trimmedModel;
+  const usesProviderQualifiedModel =
+    typeof runtime.providers === 'function' ||
+    runtime.credentials?.scope === 'per_provider' ||
+    runtime.id === 'dsh';
+  if (!usesProviderQualifiedModel) {
+    return trimmedModel;
+  }
+  if (trimmedModel.startsWith(`${prov}/`)) {
+    return trimmedModel;
+  }
+  return `${prov}/${trimmedModel}`;
+}
+
 export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPort {
   const getRuntime = (runtimeId: RuntimeId): OarRuntime | undefined => {
     if (options.runtimes instanceof Map) {
@@ -951,13 +973,18 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       const nativeMemoryRefused =
         installedDeclaration.refusedSessionOptions?.nativeMemoryDefault !== undefined;
 
+      const effectiveModel = resolveOarModelSelector(
+        runtime,
+        mountOpts.model,
+        mountOpts.providerId
+      );
       const baseOarOptions: Omit<OarSessionOptions, 'resume' | 'fork'> = {
         cwd: mountOpts.cwd,
         env: input.env,
         ...(mountOpts.additionalDirectories?.length
           ? { additionalDirectories: mountOpts.additionalDirectories }
           : {}),
-        ...(mountOpts.model !== undefined ? { model: mountOpts.model } : {}),
+        ...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
         ...(mountOpts.effort !== undefined ? { effort: mountOpts.effort } : {}),
         ...(mountOpts.effortFallback !== undefined
           ? { effortFallback: mountOpts.effortFallback }

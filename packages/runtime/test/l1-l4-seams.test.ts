@@ -5,7 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RuntimeMountError, RuntimeNotFoundError } from '../src/contracts/index.js';
-import { createOarDriver } from '../src/drivers/oar/index.js';
+import {
+  createOarDriver,
+  resolveOarModelSelector
+} from '../src/drivers/oar/index.js';
 import { createRuntime } from '../src/index.js';
 
 type OarDriverOptions = NonNullable<Parameters<typeof createOarDriver>[0]>;
@@ -296,6 +299,110 @@ describe('L1 L4 seam contracts', () => {
     runtime.setBinaryOverride('opencode', overridePath);
     runtime.setBinaryOverride('opencode', '   ');
     expect(runtime.getBinaryOverrides()).toEqual({});
+  });
+
+  it('resolves multi-provider OAR model selectors while leaving single-provider runtimes bare', () => {
+    const opencodeRuntime = {
+      id: 'opencode',
+      providers: async () => []
+    } as unknown as Parameters<typeof resolveOarModelSelector>[0];
+    const piRuntime = {
+      id: 'pi',
+      providers: async () => []
+    } as unknown as Parameters<typeof resolveOarModelSelector>[0];
+    const dshRuntime = {
+      id: 'dsh'
+    } as unknown as Parameters<typeof resolveOarModelSelector>[0];
+    const perProviderRuntime = {
+      id: 'custom-multi',
+      credentials: { scope: 'per_provider' as const }
+    } as unknown as Parameters<typeof resolveOarModelSelector>[0];
+    const claudeRuntime = {
+      id: 'claude'
+    } as unknown as Parameters<typeof resolveOarModelSelector>[0];
+    const codexRuntime = {
+      id: 'codex'
+    } as unknown as Parameters<typeof resolveOarModelSelector>[0];
+
+    expect(
+      resolveOarModelSelector(opencodeRuntime, 'deepseek-v4.1-flash', 'opencode-go')
+    ).toBe('opencode-go/deepseek-v4.1-flash');
+    expect(
+      resolveOarModelSelector(opencodeRuntime, 'opencode-go/deepseek-v4.1-flash', 'opencode-go')
+    ).toBe('opencode-go/deepseek-v4.1-flash');
+    expect(resolveOarModelSelector(piRuntime, 'deepseek-v4.1-flash', 'opencode-go')).toBe(
+      'opencode-go/deepseek-v4.1-flash'
+    );
+    expect(resolveOarModelSelector(dshRuntime, 'deepseek-v4.1-flash', 'opencode-go')).toBe(
+      'opencode-go/deepseek-v4.1-flash'
+    );
+    expect(resolveOarModelSelector(perProviderRuntime, 'm1', 'p1')).toBe('p1/m1');
+    expect(resolveOarModelSelector(opencodeRuntime, '  m1  ', '  p1  ')).toBe('p1/m1');
+    expect(resolveOarModelSelector(opencodeRuntime, 'm1', '')).toBe('m1');
+    expect(resolveOarModelSelector(opencodeRuntime, 'm1')).toBe('m1');
+    expect(resolveOarModelSelector(opencodeRuntime, undefined, 'p1')).toBeUndefined();
+    expect(resolveOarModelSelector(claudeRuntime, 'claude-sonnet-4-6', 'anthropic')).toBe(
+      'claude-sonnet-4-6'
+    );
+    expect(resolveOarModelSelector(codexRuntime, 'gpt-5', 'openai')).toBe('gpt-5');
+  });
+
+  it('keeps the read-only os-sandbox wrapper for setBinaryOverride binaries and resolves it before mount modules run', async () => {
+    const customBinDir = makeTempDir('sdr-l1-cr01-bin-');
+    const customBinPath = path.join(customBinDir, 'custom-opencode');
+    fs.writeFileSync(customBinPath, '#!/bin/sh\necho custom-opencode\n', {
+      encoding: 'utf8',
+      mode: 0o755
+    });
+    fs.chmodSync(customBinPath, 0o755);
+
+    const observedSessionEnvs: Array<Record<string, string | null> | undefined> = [];
+    const fakeRuntime = {
+      id: 'opencode',
+      brand: { name: 'Fake OpenCode', icon: 'opencode' },
+      execution: 'process',
+      placement: 'isolated',
+      minVersion: '1.0.0',
+      verifiedPlatforms: ['darwin', 'linux'],
+      refusedSessionOptions: {},
+      sessionCapabilities: () => ({ steer: true }),
+      installation: async () => ({
+        kind: 'available',
+        via: 'executable',
+        command: '/fake/bin/opencode',
+        version: '2.0.0'
+      }),
+      session: async (
+        _installation: unknown,
+        opts?: { readonly env?: Record<string, string | null> }
+      ) => {
+        observedSessionEnvs.push(opts?.env);
+        return createFakeSession();
+      }
+    } as unknown as OarRuntimeHandle;
+
+    const driver = createOarDriver({ runtimes: { opencode: fakeRuntime } });
+    const runtime = createRuntime({
+      driver,
+      hostHome: makeTempDir('sdr-l1-cr01-home-'),
+      hostEnv: { PATH: '/usr/bin:/bin' }
+    });
+    runtime.setBinaryOverride('opencode', customBinPath);
+
+    const profileRoot = makeTempDir('sdr-l1-cr01-prof-');
+    const cwd = makeTempDir('sdr-l1-cr01-cwd-');
+    const session = await runtime.openSession({
+      runtimeId: 'opencode',
+      cwd,
+      profileRoot,
+      permissions: { mode: 'read-only' }
+    });
+    const wrapperPath = path.join(session.profileDir, '.sidera-bin', 'opencode');
+    expect(observedSessionEnvs.at(-1)?.OAR_OPENCODE_BIN).toBe(wrapperPath);
+    expect(observedSessionEnvs.at(-1)?.OAR_OPENCODE_BIN).not.toBe(customBinPath);
+    expect(fs.existsSync(wrapperPath)).toBe(true);
+    expect(fs.readFileSync(wrapperPath, 'utf8')).toContain(customBinPath);
+    await session.dispose();
   });
 
   it('keeps packages/runtime/src/modules/** and harnesses/** at zero diff against main', () => {

@@ -237,6 +237,7 @@ export interface SessionMountOptions {
   readonly cwd: string;
   readonly profileRoot: string;
   readonly additionalDirectories?: readonly string[];
+  readonly providerId?: string;
   readonly model?: string;
   readonly effort?: string;
   readonly effortFallback?: 'lower' | 'any';
