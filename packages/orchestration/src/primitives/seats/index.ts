@@ -267,13 +267,17 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
     const nextBoundSessionId = nullableString(patch.boundSessionId, existing.boundSessionId);
     const nextModel = nullableString(patch.model, existing.model);
     const nextEffort = nullableString(patch.effort, existing.effort);
-    const nextHoldReason = nullableString(patch.holdReason, existing.holdReason);
-    const nextHoldExpiresAt =
-      patch.holdExpiresAt === null
+    const nextOnHold = patch.onHold ?? existing.onHold;
+    const nextHoldReason = nextOnHold
+      ? nullableString(patch.holdReason, existing.holdReason)
+      : undefined;
+    const nextHoldExpiresAt = nextOnHold
+      ? patch.holdExpiresAt === null
         ? undefined
         : patch.holdExpiresAt !== undefined
           ? validateHoldExpiresAt(patch.holdExpiresAt)
-          : existing.holdExpiresAt;
+          : existing.holdExpiresAt
+      : undefined;
     const seatRecord: Record<string, unknown> = { ...existing };
     const setOptional = (key: string, value: unknown): void => {
       if (value === undefined) {
@@ -294,7 +298,7 @@ export function createSeatManager(options: SeatManagerOptions = {}): SeatManager
     setOptional('wakeQuietWindowMs', nextWakeQuietWindowMs);
     setOptional('env', nextEnv);
     seatRecord.maxConcurrent = maxConcurrent;
-    seatRecord.onHold = patch.onHold ?? existing.onHold;
+    seatRecord.onHold = nextOnHold;
     setOptional('holdReason', nextHoldReason);
     setOptional('holdExpiresAt', nextHoldExpiresAt);
     if (patch.permissions !== undefined) seatRecord.permissions = patch.permissions;

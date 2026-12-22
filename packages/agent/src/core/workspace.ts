@@ -12,6 +12,7 @@ import {
   AgentNotFoundError,
   AgentValidationError,
   type AgentOpenSessionOptions,
+  type AgentPlugin,
   type AgentSession,
   type AgentWorkspace,
   type AgentWorkspaceOptions,
@@ -42,6 +43,9 @@ export function createAgentWorkspace(options: AgentWorkspaceOptions): AgentWorks
   const profiles = createProfileRegistry(dataDir);
   const plugins = options.plugins ?? [];
   const handoffEnabled = options.handoff !== false;
+  const registeredPlugins: readonly AgentPlugin[] = handoffEnabled
+    ? [...plugins, createHandoffPlugin()]
+    : [...plugins];
 
   const activeSessions = new Map<string, AgentSession>();
   let disposed = false;
@@ -63,7 +67,7 @@ export function createAgentWorkspace(options: AgentWorkspaceOptions): AgentWorks
       skills,
       mcps,
       profiles,
-      plugins: handoffEnabled ? [...plugins, createHandoffPlugin()] : plugins,
+      plugins: registeredPlugins,
       onDispose: (sessionId) => {
         activeSessions.delete(sessionId);
       }
@@ -145,6 +149,13 @@ export function createAgentWorkspace(options: AgentWorkspaceOptions): AgentWorks
         }
       }
       return createNewSession(sessionOptions);
+    },
+
+    hasPlugin(pluginOrId: AgentPlugin | string): boolean {
+      if (typeof pluginOrId === 'string') {
+        return registeredPlugins.some((plugin) => plugin.id === pluginOrId);
+      }
+      return registeredPlugins.includes(pluginOrId);
     },
 
     async listSessions(): Promise<readonly SessionState[]> {

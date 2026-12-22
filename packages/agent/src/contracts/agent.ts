@@ -268,6 +268,7 @@ export interface AgentWorkspace {
   readonly profiles: AgentProfileRegistry;
   createSession(options: AgentOpenSessionOptions): Promise<AgentSession>;
   openSession(options: AgentOpenSessionOptions): Promise<AgentSession>;
+  hasPlugin(pluginOrId: AgentPlugin | string): boolean;
   listSessions(): Promise<readonly SessionState[]>;
   deleteSession(sessionId: string): Promise<void>;
   dispose(): Promise<void>;

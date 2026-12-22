@@ -166,6 +166,7 @@ function validateWorktreeSlug(worktreesRoot: string, slug: unknown): string {
       }
     } catch (err) {
       if (err instanceof OrchestrationValidationError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
   }
   return target;
@@ -197,8 +198,50 @@ function ensureWorktreeParentSafe(worktreesRoot: string, targetDir: string): voi
       }
     } catch (err) {
       if (err instanceof OrchestrationValidationError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
     fs.mkdirSync(current, { recursive: true, mode: 0o700 });
+  }
+}
+
+function pathEntryExists(targetPath: string): boolean {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function assertWorktreeParentNoSymlink(worktreesRoot: string, targetDir: string): void {
+  const resolvedRoot = path.resolve(worktreesRoot);
+  const resolvedTarget = path.resolve(targetDir);
+  if (
+    resolvedTarget === resolvedRoot ||
+    !resolvedTarget.startsWith(`${resolvedRoot}${path.sep}`)
+  ) {
+    throw new OrchestrationValidationError(
+      `worktree directory escapes worktreesRoot: ${targetDir}`
+    );
+  }
+  const relParent = path.relative(resolvedRoot, path.dirname(resolvedTarget));
+  if (relParent === '' || relParent === '.') return;
+  let current = resolvedRoot;
+  for (const segment of relParent.split(path.sep)) {
+    current = path.join(current, segment);
+    try {
+      const lstat = fs.lstatSync(current);
+      if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+        throw new OrchestrationValidationError(
+          `worktree parent must be a real directory (no symlink escape): ${targetDir}`
+        );
+      }
+    } catch (err) {
+      if (err instanceof OrchestrationValidationError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') break;
+      throw err;
+    }
   }
 }
 
@@ -663,9 +706,8 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
           fs.mkdirSync(worktreesRoot, { recursive: true, mode: 0o700 });
           worktreeDir = slugWorktreeDir ?? path.join(worktreesRoot, leaseId);
 
-          let reusedActiveLease: WorkspaceLease | undefined;
           if (input.reuseExistingBranch === true && input.branchName !== undefined) {
-            reusedActiveLease = Object.values(leases).find(
+            const matchingLeases = Object.values(leases).filter(
               (lease) =>
                 lease.status === 'active' &&
                 lease.isolation === 'worktree' &&
@@ -674,16 +716,18 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
                 isWorktreeHealthy(lease.worktreeDir) &&
                 leaseMatchesRepoRoot(lease, repoRoot)
             );
-            if (reusedActiveLease) {
-              if (
-                reusedActiveLease.access === 'full-access' &&
-                reusedActiveLease.ownerId !== ownerId &&
-                input.access === 'full-access'
-              ) {
-                throw new OrchestrationConflictError(
-                  `Exclusive full-access worktree lease already held for branch ${input.branchName} by ${reusedActiveLease.ownerId} (${reusedActiveLease.leaseId})`
+            if (matchingLeases.length > 0) {
+              if (input.access === 'full-access') {
+                const writerConflict = matchingLeases.find(
+                  (lease) => lease.access === 'full-access' && lease.ownerId !== ownerId
                 );
+                if (writerConflict) {
+                  throw new OrchestrationConflictError(
+                    `Exclusive full-access worktree lease already held for branch ${input.branchName} by ${writerConflict.ownerId} (${writerConflict.leaseId})`
+                  );
+                }
               }
+              const reusedActiveLease = matchingLeases[0]!;
               worktreeDir = reusedActiveLease.worktreeDir!;
               baseCommit = reusedActiveLease.baseCommit ?? baseCommit;
               const lease: WorkspaceLease = {
@@ -714,7 +758,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
           const existingBranch =
             input.branchName !== undefined && branchExists(repoRoot, input.branchName);
           if (input.reuseExistingBranch === true && existingBranch) {
-            if (fs.existsSync(worktreeDir)) {
+            if (pathEntryExists(worktreeDir)) {
               throw new OrchestrationConflictError(
                 `Worktree directory already exists: ${worktreeDir}`
               );
@@ -736,7 +780,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
               );
             }
           } else {
-            if (fs.existsSync(worktreeDir)) {
+            if (pathEntryExists(worktreeDir)) {
               throw new OrchestrationConflictError(
                 `Worktree directory already exists: ${worktreeDir}`
               );
@@ -794,6 +838,13 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
         if (!lease) {
           throw new OrchestrationNotFoundError(`Workspace lease not found: ${leaseId}`);
         }
+        const targetResolved = path.resolve(lease.worktreeDir ?? lease.cwd);
+        const sharedByOtherActiveLease = Object.values(leases).some(
+          (other) =>
+            other.leaseId !== leaseId &&
+            other.status === 'active' &&
+            path.resolve(other.worktreeDir ?? other.cwd) === targetResolved
+        );
         const performWorktreeRemoval = (
           force: boolean
         ): WorkspaceLease['worktreeFate'] => {
@@ -820,7 +871,9 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
             (lease.worktreeFate === 'kept' || lease.worktreeFate === 'kept_dirty') &&
             releaseOptions?.removeWorktree === true
           ) {
-            const worktreeFate = performWorktreeRemoval(releaseOptions.force === true);
+            const worktreeFate = sharedByOtherActiveLease
+              ? 'kept'
+              : performWorktreeRemoval(releaseOptions.force === true);
             const cleaned: WorkspaceLease = { ...lease, worktreeFate };
             leases[leaseId] = cleaned;
             await saveLeases(leases);
@@ -831,7 +884,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
         }
         let worktreeFate: WorkspaceLease['worktreeFate'];
         if (lease.isolation === 'worktree') {
-          if (releaseOptions?.removeWorktree === false) {
+          if (releaseOptions?.removeWorktree === false || sharedByOtherActiveLease) {
             worktreeFate = 'kept';
           } else {
             worktreeFate = performWorktreeRemoval(releaseOptions?.force === true);
@@ -879,6 +932,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
           );
         }
         const targetDir = lease.worktreeDir ?? lease.cwd;
+        assertWorktreeParentNoSymlink(worktreesRoot, targetDir);
         if (isWorktreeHealthy(targetDir)) {
           if (lease.status === 'released' || lease.worktreeFate !== undefined || lease.releasedAt !== undefined) {
             const activeLease = cleanActiveLease(lease);
@@ -889,7 +943,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
           return { lease: cloneLease(lease), recreated: false };
         }
         try {
-          if (fs.existsSync(targetDir)) {
+          if (pathEntryExists(targetDir)) {
             fs.rmSync(targetDir, { recursive: true, force: true });
           }
         } catch (err) {

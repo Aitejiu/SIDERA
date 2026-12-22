@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createAgentWorkspace, createFakeRuntime } from '@sidera/agent';
+import {
+  AgentError,
+  createAgentWorkspace,
+  createFakeRuntime,
+  type AgentPlugin,
+  type AgentSession,
+  type FakeRuntime,
+  type RuntimeId,
+  type RuntimePort
+} from '@sidera/agent';
 import {
   OrchestrationConflictError,
   OrchestrationValidationError,
@@ -12,6 +21,7 @@ import {
   createL2ActorHost,
   createL3ActorMountPlugin,
   createOrchestrationHub,
+  createSeatManager,
   createWorkspaceManager,
   type OrchestrationEvent
 } from '../src/index.js';
@@ -54,6 +64,24 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withProbeGate(fakeRuntime: FakeRuntime, gate: Promise<void>): RuntimePort {
+  return new Proxy(fakeRuntime as unknown as RuntimePort, {
+    get(target, prop, receiver) {
+      if (prop === 'probe') {
+        return async (runtimeId: RuntimeId) => {
+          await gate;
+          return fakeRuntime.probe(runtimeId);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value === 'function') {
+        return (value as (...args: unknown[]) => unknown).bind(fakeRuntime);
+      }
+      return value;
+    }
+  });
 }
 
 function createGitRepoFixture(): { readonly repoDir: string; readonly mainSha: string } {
@@ -796,5 +824,452 @@ describe('step1b L3 quiet wake window, TTL hold, flushSeatWake, and prompt forma
     expect(events.some((event) => event.kind === 'seat_turn_completed')).toBe(true);
 
     await hub.dispose();
+  });
+});
+
+describe('step1b R2 repair regressions (B02 + CR-01..05)', () => {
+  it('rejects an unregistered mountPlugin before openSession or prompt delivery with zero runtime side effects (B02)', async () => {
+    const cwd = makeTempDir('sdr-step1b-r2-b02-cwd-');
+    const cases: Array<{
+      readonly label: string;
+      readonly registeredPlugins: readonly AgentPlugin[];
+      readonly makeHostPlugin: () => ReturnType<typeof createL3ActorMountPlugin>;
+      readonly override: Record<string, unknown>;
+    }> = [
+      {
+        label: 'permissions only, no plugin registered',
+        registeredPlugins: [],
+        makeHostPlugin: () => createL3ActorMountPlugin(),
+        override: { effectivePermissions: { mode: 'read-only' } }
+      },
+      {
+        label: 'mcp only, no plugin registered',
+        registeredPlugins: [],
+        makeHostPlugin: () => createL3ActorMountPlugin(),
+        override: {
+          mcpServers: [
+            {
+              name: 'sidera_orchestration',
+              transport: 'http',
+              url: 'http://127.0.0.1:1/mcp'
+            }
+          ]
+        }
+      },
+      {
+        label: 'different mountPlugin instance registered',
+        registeredPlugins: [createL3ActorMountPlugin()],
+        makeHostPlugin: () => createL3ActorMountPlugin(),
+        override: { effectivePermissions: { mode: 'read-only' } }
+      }
+    ];
+
+    for (const testCase of cases) {
+      const runtime = createFakeRuntime({
+        turns: [{ matchText: 'should not run', replyText: 'unexpected response' }]
+      });
+      const workspace = createAgentWorkspace({
+        dataDir: makeTempDir('sdr-step1b-r2-b02-ws-'),
+        runtime,
+        plugins: testCase.registeredPlugins,
+        handoff: false
+      });
+      const host = createL2ActorHost({
+        workspace,
+        mountPlugin: testCase.makeHostPlugin()
+      });
+      try {
+        await expect(
+          host.runTurn({
+            runId: 'b02-run',
+            seatId: 'seat-b02',
+            sessionKey: `seat-b02-${testCase.label}`,
+            cwd,
+            runtimeId: 'claude',
+            prompt: 'should not run b02',
+            ...testCase.override
+          })
+        ).rejects.toThrow(OrchestrationValidationError);
+        expect(runtime.getOpenedSessions()).toHaveLength(0);
+        expect(runtime.getPrompts()).toHaveLength(0);
+        expect(runtime.getActiveSessionCount()).toBe(0);
+      } finally {
+        await host.dispose();
+        await workspace.dispose();
+      }
+    }
+  });
+
+  it('queues during the pre-first-mount busy window and applies the queued override on first mount (CR-01)', async () => {
+    const cwd = makeTempDir('sdr-step1b-r2-first-busy-cwd-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        { matchText: 'first busy mount prompt', replyText: 'first mount reply' },
+        { matchText: 'queued before first mount', replyText: 'queued first mount reply' }
+      ]
+    });
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const slowRuntime = withProbeGate(fakeRuntime, probeGate);
+    const mountPlugin = createL3ActorMountPlugin();
+    const workspace = createAgentWorkspace({
+      dataDir: makeTempDir('sdr-step1b-r2-first-busy-ws-'),
+      runtime: slowRuntime,
+      plugins: [mountPlugin],
+      handoff: false
+    });
+    try {
+      const session = await workspace.openSession({
+        sessionId: 'chat_first_busy',
+        cwd,
+        runtimeId: 'claude'
+      });
+      const host = createL2ActorHost({ workspace, mountPlugin });
+      const hub = createOrchestrationHub({
+        dataDir: makeTempDir('sdr-step1b-r2-first-busy-hub-'),
+        actorHost: host
+      });
+      const run = await hub.createRun({
+        runId: 'first-busy-run',
+        objective: 'Queue during pre-first-mount busy window'
+      });
+      await run.seats.registerSeat({
+        seatId: 'busy-first',
+        name: 'Busy First',
+        runtimeId: 'claude',
+        boundSessionId: 'chat_first_busy',
+        wakeDeliveryMode: 'enqueue_if_busy',
+        env: { SIDERA_ROLE: 'queued-first' },
+        permissions: { mode: 'read-only' }
+      });
+      await run.start();
+
+      const firstSendPromise = session.send('first busy mount prompt');
+      await waitFor(() => session.isBusy);
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(0);
+
+      const queuedResult = await run.wakeSeat('busy-first', {
+        prompt: 'queued before first mount'
+      });
+      expect(queuedResult).toMatchObject({
+        outcome: 'queued',
+        sessionId: 'chat_first_busy'
+      });
+      expect(typeof queuedResult?.queuedInputId).toBe('string');
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(0);
+
+      releaseProbe();
+      const firstTurn = await firstSendPromise;
+      expect(firstTurn.outcome).toBe('completed');
+      await waitFor(() => session.state.turnCount === 2);
+      expect(session.state.queuedInputs).toHaveLength(0);
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(1);
+      const opened = fakeRuntime.getOpenedSessions()[0]!;
+      expect(opened.options.env?.SIDERA_ROLE).toBe('queued-first');
+      expect(opened.options.permissions?.mode).toBe('read-only');
+      expect(
+        opened.options.mcp?.servers?.some(
+          (server) => server.name === 'sidera_orchestration'
+        )
+      ).toBe(true);
+      expect(opened.options.instructions?.appendSystemPrompt).toContain(
+        'You are seat busy-first'
+      );
+      expect(fakeRuntime.getPrompts(opened.sessionId)).toEqual([
+        'first busy mount prompt',
+        'queued before first mount'
+      ]);
+      await hub.dispose();
+    } finally {
+      await workspace.dispose();
+    }
+  });
+
+  it('falls back to queued when send races with turn_active and mounts the queued override on drain (CR-01)', async () => {
+    const cwd = makeTempDir('sdr-step1b-r2-race-cwd-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [{ matchText: 'queued after race', replyText: 'race drain reply' }]
+    });
+    const mountPlugin = createL3ActorMountPlugin();
+    const workspace = createAgentWorkspace({
+      dataDir: makeTempDir('sdr-step1b-r2-race-ws-'),
+      runtime: fakeRuntime,
+      plugins: [mountPlugin],
+      handoff: false
+    });
+    try {
+      const session = await workspace.openSession({
+        sessionId: 'chat_race_session',
+        cwd,
+        runtimeId: 'claude'
+      });
+      const host = createL2ActorHost({ workspace, mountPlugin });
+      let throwBusyOnce = true;
+      const originalSend = session.send.bind(session);
+      (session as unknown as { send: AgentSession['send'] }).send = async (input, options) => {
+        if (throwBusyOnce) {
+          throwBusyOnce = false;
+          throw new AgentError('turn_active', 'simulated concurrent turn_active race');
+        }
+        return originalSend(input, options);
+      };
+
+      const result = await host.runTurn({
+        runId: 'race-run',
+        seatId: 'race-seat',
+        sessionKey: 'seat:race-run:race-seat',
+        sessionId: 'chat_race_session',
+        cwd,
+        runtimeId: 'claude',
+        prompt: 'queued after race',
+        appendSystemPrompt: 'Race seat briefing',
+        mcpServers: [
+          {
+            name: 'sidera_orchestration',
+            transport: 'http',
+            url: 'http://127.0.0.1:45678/mcp'
+          }
+        ],
+        effectivePermissions: { mode: 'read-only' },
+        env: { SIDERA_ROLE: 'race-reviewer' },
+        deliveryMode: 'enqueue_if_busy'
+      });
+      expect(result).toMatchObject({
+        outcome: 'queued',
+        sessionId: 'chat_race_session'
+      });
+      expect(typeof result.queuedInputId).toBe('string');
+
+      await waitFor(() => session.state.turnCount === 1);
+      expect(session.state.queuedInputs).toHaveLength(0);
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(1);
+      const opened = fakeRuntime.getOpenedSessions()[0]!;
+      expect(opened.options.env?.SIDERA_ROLE).toBe('race-reviewer');
+      expect(opened.options.permissions?.mode).toBe('read-only');
+      expect(opened.options.instructions?.appendSystemPrompt).toContain('Race seat briefing');
+      expect(
+        opened.options.mcp?.servers?.some(
+          (server) => server.name === 'sidera_orchestration'
+        )
+      ).toBe(true);
+      expect(fakeRuntime.getPrompts(opened.sessionId)).toEqual(['queued after race']);
+
+      (session as unknown as { send: AgentSession['send'] }).send = originalSend;
+      await host.dispose();
+    } finally {
+      await workspace.dispose();
+    }
+  });
+
+  it('re-remounts a bound reviewer session after external L4 reconfiguration to restore overrides (CR-02)', async () => {
+    const cwd = makeTempDir('sdr-step1b-r2-cr02-cwd-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        { matchText: 'reviewer l3 first', replyText: 'l3 first reply' },
+        { matchText: 'direct l4 user chat', replyText: 'l4 direct reply' },
+        { matchText: 'reviewer l3 second', replyText: 'l3 second reply' }
+      ]
+    });
+    const mountPlugin = createL3ActorMountPlugin();
+    const workspace = createAgentWorkspace({
+      dataDir: makeTempDir('sdr-step1b-r2-cr02-ws-'),
+      runtime: fakeRuntime,
+      plugins: [mountPlugin],
+      handoff: false
+    });
+    try {
+      const reviewerSession = await workspace.openSession({
+        sessionId: 'chat_rev_1',
+        cwd,
+        runtimeId: 'claude'
+      });
+      const host = createL2ActorHost({ workspace, mountPlugin });
+      const hub = createOrchestrationHub({
+        dataDir: makeTempDir('sdr-step1b-r2-cr02-hub-'),
+        actorHost: host
+      });
+      const run = await hub.createRun({
+        runId: 'cr02-run',
+        objective: 'Restore overrides after external L4 remount'
+      });
+      await run.seats.registerSeat({
+        seatId: 'reviewer',
+        name: 'Reviewer',
+        runtimeId: 'claude',
+        boundSessionId: 'chat_rev_1',
+        permissions: { mode: 'read-only' },
+        env: { SIDERA_ROLE: 'reviewer' }
+      });
+      await run.start();
+
+      const first = await run.wakeSeat('reviewer', { prompt: 'reviewer l3 first' });
+      expect(first).toMatchObject({ outcome: 'completed', sessionId: 'chat_rev_1' });
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(1);
+      expect(fakeRuntime.getLastOpenedSession('claude')?.options.permissions?.mode).toBe(
+        'read-only'
+      );
+
+      await reviewerSession.updateSettings({ effort: 'high' });
+      const direct = await reviewerSession.send('direct l4 user chat');
+      expect(direct.assistantText).toBe('l4 direct reply');
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(2);
+      const directOpened = fakeRuntime.getLastOpenedSession('claude')!;
+      expect(directOpened.options.env?.SIDERA_ROLE).toBeUndefined();
+      expect(directOpened.options.permissions?.mode).not.toBe('read-only');
+      expect(
+        directOpened.options.mcp?.servers?.some(
+          (server) => server.name === 'sidera_orchestration'
+        ) ?? false
+      ).toBe(false);
+
+      const second = await run.wakeSeat('reviewer', { prompt: 'reviewer l3 second' });
+      expect(second).toMatchObject({ outcome: 'completed', sessionId: 'chat_rev_1' });
+      expect(fakeRuntime.getOpenedSessions()).toHaveLength(3);
+      const remounted = fakeRuntime.getLastOpenedSession('claude')!;
+      expect(remounted.options.permissions?.mode).toBe('read-only');
+      expect(remounted.options.env?.SIDERA_ROLE).toBe('reviewer');
+      expect(
+        remounted.options.mcp?.servers?.some(
+          (server) => server.name === 'sidera_orchestration'
+        )
+      ).toBe(true);
+      expect(remounted.options.instructions?.appendSystemPrompt).toContain(
+        'You are seat reviewer'
+      );
+      expect(fakeRuntime.getPrompts(remounted.sessionId)).toEqual(['reviewer l3 second']);
+
+      await hub.dispose();
+      await host.dispose();
+    } finally {
+      await workspace.dispose();
+    }
+  });
+
+  it('enforces full-access exclusion across reused worktree leases and protects shared dirs on release (CR-03)', async () => {
+    const { repoDir } = createGitRepoFixture();
+    const worktreesRoot = makeTempDir('sdr-step1b-r2-cr03-worktrees-');
+    const manager = createWorkspaceManager({ worktreesRoot });
+
+    const reviewerLease = await manager.acquireWorkspace({
+      baseDir: repoDir,
+      ownerId: 'reviewer',
+      isolation: 'worktree',
+      access: 'read-only',
+      branchName: 'feature/shared-lock',
+      baseBranch: 'main'
+    });
+    const coderLease = await manager.acquireWorkspace({
+      baseDir: repoDir,
+      ownerId: 'coder-1',
+      isolation: 'worktree',
+      access: 'full-access',
+      branchName: 'feature/shared-lock',
+      baseBranch: 'main',
+      reuseExistingBranch: true
+    });
+    expect(coderLease.cwd).toBe(reviewerLease.cwd);
+    expect(coderLease.worktreeDir).toBe(reviewerLease.worktreeDir);
+
+    await expect(
+      manager.acquireWorkspace({
+        baseDir: repoDir,
+        ownerId: 'coder-2',
+        isolation: 'worktree',
+        access: 'full-access',
+        branchName: 'feature/shared-lock',
+        baseBranch: 'main',
+        reuseExistingBranch: true
+      })
+    ).rejects.toThrow(OrchestrationConflictError);
+
+    const releasedReviewer = await manager.releaseWorkspace(reviewerLease.leaseId);
+    expect(releasedReviewer.status).toBe('released');
+    expect(releasedReviewer.worktreeFate).toBe('kept');
+    expect(fs.existsSync(reviewerLease.worktreeDir!)).toBe(true);
+    expect(git(reviewerLease.cwd, ['branch', '--show-current']).trim()).toBe(
+      'feature/shared-lock'
+    );
+
+    const releasedCoder = await manager.releaseWorkspace(coderLease.leaseId, {
+      removeWorktree: true,
+      force: true
+    });
+    expect(releasedCoder.worktreeFate).toBe('removed');
+    expect(fs.existsSync(coderLease.cwd)).toBe(false);
+  });
+
+  it('rejects reattach before rmSync when a nested worktree parent becomes a symlink and detects dangling symlinks (CR-04)', async () => {
+    const { repoDir } = createGitRepoFixture();
+    const worktreesRoot = makeTempDir('sdr-step1b-r2-cr04-worktrees-');
+    const outsideDir = makeTempDir('sdr-step1b-r2-cr04-outside-');
+    const manager = createWorkspaceManager({ worktreesRoot });
+
+    const lease = await manager.acquireWorkspace({
+      baseDir: repoDir,
+      ownerId: 'coder',
+      isolation: 'worktree',
+      access: 'full-access',
+      branchName: 'feature/symlink-guard',
+      baseBranch: 'main',
+      worktreeSlug: 'nested/feature-demo'
+    });
+    writeFile(path.join(outsideDir, 'victim.txt'), 'must survive\n');
+    writeFile(path.join(outsideDir, 'feature-demo', 'victim.txt'), 'must survive nested\n');
+
+    const nestedParent = path.join(worktreesRoot, 'nested');
+    fs.rmSync(nestedParent, { recursive: true, force: true });
+    fs.symlinkSync(outsideDir, nestedParent);
+
+    await expect(manager.reattachWorkspace(lease.leaseId)).rejects.toThrow(
+      OrchestrationValidationError
+    );
+    expect(fs.existsSync(path.join(outsideDir, 'victim.txt'))).toBe(true);
+    expect(fs.readFileSync(path.join(outsideDir, 'victim.txt'), 'utf8')).toBe('must survive\n');
+    expect(fs.readFileSync(path.join(outsideDir, 'feature-demo', 'victim.txt'), 'utf8')).toBe(
+      'must survive nested\n'
+    );
+
+    const danglingLink = path.join(worktreesRoot, 'dangling-slot');
+    fs.symlinkSync(path.join(worktreesRoot, 'does-not-exist'), danglingLink);
+    await expect(
+      manager.acquireWorkspace({
+        baseDir: repoDir,
+        ownerId: 'dangling-coder',
+        isolation: 'worktree',
+        access: 'full-access',
+        branchName: 'feature/dangling',
+        baseBranch: 'main',
+        worktreeSlug: 'dangling-slot'
+      })
+    ).rejects.toThrow(OrchestrationConflictError);
+  });
+
+  it('clears holdReason and holdExpiresAt when updateSeat turns onHold off (CR-05)', async () => {
+    const seats = createSeatManager();
+    await seats.registerSeat({ seatId: 'held-seat', name: 'Held Seat', runtimeId: 'claude' });
+    const held = await seats.setHold('held-seat', true, {
+      ttlMs: 5_000,
+      reason: 'user_typing'
+    });
+    expect(held.holdReason).toBe('user_typing');
+    expect(held.holdExpiresAt).toBeTruthy();
+
+    const updated = await seats.updateSeat('held-seat', { onHold: false });
+    expect(updated.onHold).toBe(false);
+    expect(updated.holdReason).toBeUndefined();
+    expect(updated.holdExpiresAt).toBeUndefined();
+    expect('holdReason' in updated).toBe(false);
+    expect('holdExpiresAt' in updated).toBe(false);
+
+    const reheld = await seats.updateSeat('held-seat', {
+      onHold: true,
+      holdReason: 'manual',
+      holdExpiresAt: new Date(Date.now() + 10_000).toISOString()
+    });
+    expect(reheld.onHold).toBe(true);
+    expect(reheld.holdReason).toBe('manual');
+    expect(reheld.holdExpiresAt).toBeTruthy();
   });
 });

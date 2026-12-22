@@ -1306,6 +1306,9 @@ class AgentSessionImpl implements AgentSession {
       return this.snapshotState();
     } finally {
       this.busy = false;
+      if (!this.disposed && !this.queuePaused && this.queue.size() > 0) {
+        this.scheduleQueueDrain();
+      }
     }
   }
 
@@ -1337,6 +1340,9 @@ class AgentSessionImpl implements AgentSession {
       return this.snapshotState();
     } finally {
       this.busy = false;
+      if (!this.disposed && !this.queuePaused && this.queue.size() > 0) {
+        this.scheduleQueueDrain();
+      }
     }
   }
 
