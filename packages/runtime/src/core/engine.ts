@@ -1,4 +1,5 @@
 import os from 'node:os';
+import path from 'node:path';
 import {
   RuntimeError,
   RuntimeMountError,
@@ -121,13 +122,23 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
     ? { ...(options.hostEnv ?? process.env), HOME: hostHome }
     : (options.hostEnv ?? process.env);
 
-  const probeEnv = (): Record<string, string | null> =>
-    buildProbeEnvOverlay(hostEnv, hostHome, hasCustomHostHome, hasCustomHostEnv);
-
   const harnesses = new Map<RuntimeId, HarnessDialect>();
   for (const harness of options.harnesses) {
     harnesses.set(harness.id, harness);
   }
+
+  const binaryOverrides = new Map<RuntimeId, string>();
+
+  const probeEnv = (): Record<string, string | null> => {
+    const overlay = buildProbeEnvOverlay(hostEnv, hostHome, hasCustomHostHome, hasCustomHostEnv);
+    for (const [ovId, ovPath] of binaryOverrides.entries()) {
+      const overrideEnv = harnesses.get(ovId)?.binaryOverrideEnv;
+      if (overrideEnv) {
+        overlay[overrideEnv] = ovPath;
+      }
+    }
+    return overlay;
+  };
 
   let modules = sortModules([...options.modules]);
 
@@ -258,6 +269,15 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
           await mod.apply(ctx, builder);
         }
 
+        const overrideBin = binaryOverrides.get(sessionOptions.runtimeId);
+        if (
+          overrideBin !== undefined &&
+          harness.binaryOverrideEnv &&
+          !(sessionOptions.env && Object.hasOwn(sessionOptions.env, harness.binaryOverrideEnv))
+        ) {
+          builder.setEnv(harness.binaryOverrideEnv, overrideBin);
+        }
+
         const committed = builder.commit();
         const mcpServers =
           committed.mcpServers.length > 0
@@ -313,6 +333,23 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
       const filtered = modules.filter((m) => m.name !== module.name);
       filtered.push(module);
       modules = sortModules(filtered);
+    },
+
+    setBinaryOverride(runtimeId: RuntimeId, binaryPath: string | null): void {
+      requireHarness(runtimeId);
+      if (binaryPath === null || binaryPath.trim().length === 0) {
+        binaryOverrides.delete(runtimeId);
+        return;
+      }
+      if (binaryPath.includes('\0')) {
+        throw new RuntimeMountError('Binary override path must not contain NUL bytes');
+      }
+      const resolved = path.resolve(binaryPath.trim());
+      binaryOverrides.set(runtimeId, resolved);
+    },
+
+    getBinaryOverrides(): Readonly<Record<string, string>> {
+      return { ...Object.fromEntries(binaryOverrides.entries()) };
     }
   };
 }

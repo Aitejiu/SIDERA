@@ -34,6 +34,7 @@ import {
   type RuntimeAccountUsage,
   type RuntimeAuthStatus,
   type RuntimeBrandInfo,
+  type RuntimeConfiguredProvider,
   type RuntimeId,
   type RuntimeMcpServerConfig,
   type RuntimeModelEntry,
@@ -678,6 +679,13 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
             resolve: false,
             ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
           });
+          const configuredProviders: readonly RuntimeConfiguredProvider[] = providers.map((p) => ({
+            providerId: p.providerId,
+            configured: p.configured,
+            ...(p.method !== undefined ? { method: p.method } : {}),
+            ...(p.label !== undefined ? { label: p.label } : {}),
+            ...(p.subscription !== undefined ? { subscription: p.subscription } : {})
+          }));
           const configured = providers.filter((p) => p.configured);
           if (configured.length > 0) {
             return {
@@ -685,13 +693,15 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
               authenticated: true,
               method: configured[0]?.method ?? 'provider',
               accountLabel: configured.map((p) => p.providerId).join(','),
-              detail: 'providers_configured'
+              detail: 'providers_configured',
+              configuredProviders
             };
           }
           return {
             runtimeId,
             authenticated: false,
-            detail: 'no_provider_configured'
+            detail: 'no_provider_configured',
+            configuredProviders
           };
         } catch (err) {
           if (!(err instanceof UnsupportedOptionError)) {
@@ -736,7 +746,17 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         ...(mapModelOptionDetails(m.serviceTierDetails) !== undefined
           ? { serviceTierDetails: mapModelOptionDetails(m.serviceTierDetails)! }
           : {}),
-        ...(m.defaultServiceTier ? { defaultServiceTier: m.defaultServiceTier } : {})
+        ...(m.defaultServiceTier ? { defaultServiceTier: m.defaultServiceTier } : {}),
+        ...(m.provider?.id !== undefined ? { providerId: m.provider.id } : {}),
+        ...(m.provider?.displayName !== undefined
+          ? { providerLabel: m.provider.displayName }
+          : {}),
+        ...(m.resolvedId !== undefined ? { resolvedId: m.resolvedId } : {}),
+        ...(m.default === true ? { isDefault: true } : {}),
+        ...(m.disabled?.reason !== undefined ? { disabledReason: m.disabled.reason } : {}),
+        ...(m.effortUnavailableReason !== undefined
+          ? { effortUnavailableReason: m.effortUnavailableReason }
+          : {})
       }));
     },
 

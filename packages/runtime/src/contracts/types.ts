@@ -65,6 +65,14 @@ export interface RuntimeProbeResult {
   readonly capabilities?: RuntimeStaticCapabilities;
 }
 
+export interface RuntimeConfiguredProvider {
+  readonly providerId: string;
+  readonly configured: boolean;
+  readonly method?: string;
+  readonly label?: string;
+  readonly subscription?: boolean;
+}
+
 export interface RuntimeAuthStatus {
   readonly runtimeId: RuntimeId;
   readonly authenticated: boolean;
@@ -72,6 +80,7 @@ export interface RuntimeAuthStatus {
   readonly accountLabel?: string;
   readonly detail?: string;
   readonly trainingOptIn?: boolean;
+  readonly configuredProviders?: readonly RuntimeConfiguredProvider[];
 }
 
 export interface RuntimeModelOptionDetail {
@@ -91,6 +100,12 @@ export interface RuntimeModelEntry {
   readonly defaultServiceTier?: string;
   readonly supportsImages?: boolean;
   readonly contextWindow?: number;
+  readonly providerId?: string;
+  readonly providerLabel?: string;
+  readonly resolvedId?: string;
+  readonly isDefault?: boolean;
+  readonly disabledReason?: string;
+  readonly effortUnavailableReason?: string;
 }
 
 export interface RuntimeQuotaWindow {
@@ -301,6 +316,7 @@ export interface RuntimeTokenTotals {
   readonly cacheReadTokens?: number;
   readonly cacheWriteTokens?: number;
   readonly reasoningTokens?: number;
+  readonly costUsd?: number;
 }
 
 export interface RuntimeUsageSummary {
@@ -643,4 +659,6 @@ export interface RuntimeEngine {
   openSession(options: SessionMountOptions): Promise<RuntimeSession>;
   registerHarness(harness: HarnessDialect): void;
   registerModule(module: MountModule): void;
+  setBinaryOverride(runtimeId: RuntimeId, binaryPath: string | null): void;
+  getBinaryOverrides(): Readonly<Record<string, string>>;
 }
