@@ -1503,13 +1503,11 @@ describe('Step 3 runtimes trails, runtimeSwitch and invalid runtime ids', () => 
     };
   }
 
-  it('shows the single-machine trail, returns to the overview, and reports missing runtime ids safely', async () => {
-    const calls: string[] = [];
+  function installSingleMachineRuntimeFetch(withIssue = false) {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
-        calls.push(url);
         const path = url.split('?')[0] ?? url;
         if (path === '/api/remote/status') {
           return jsonResponse({
@@ -1528,7 +1526,10 @@ describe('Step 3 runtimes trails, runtimeSwitch and invalid runtime ids', () => 
         if (path === '/api/runtimes') {
           return jsonResponse({
             ok: true,
-            data: [runtimeRow('rt_codex', 'codex', 'Codex'), runtimeRow('rt_claude', 'claude', 'Claude Code')],
+            data: [
+              { ...runtimeRow('rt_codex', 'codex', 'Codex'), ...(withIssue ? { installed: false, issueReason: '未检测到可用安装' } : {}) },
+              runtimeRow('rt_claude', 'claude', 'Claude Code')
+            ],
             preferences: {}
           });
         }
@@ -1542,6 +1543,10 @@ describe('Step 3 runtimes trails, runtimeSwitch and invalid runtime ids', () => 
         return jsonResponse({ ok: true, data: [] });
       })
     );
+  }
+
+  it('shows the single-machine trail, returns to the overview, and reports missing runtime ids safely', async () => {
+    installSingleMachineRuntimeFetch();
     history.replaceState(null, '', '/runtimes');
     act(() => {
       flushSync(() => root.render(<App />));
@@ -1582,7 +1587,7 @@ describe('Step 3 runtimes trails, runtimeSwitch and invalid runtime ids', () => 
     expect(history.state.sideraNav).toMatchObject({ path: 'runtimes', layer: 'overview' });
   });
 
-  it('shows federated machine overview trail + runtimeSwitch and replaces brands on the same slot', async () => {
+  function installFederatedRuntimeFetch() {
     const selfMachine: any = {
       machineId: 'mch_self',
       label: '主机甲',
@@ -1686,6 +1691,10 @@ describe('Step 3 runtimes trails, runtimeSwitch and invalid runtime ids', () => 
         return jsonResponse({ ok: true, data: {} });
       })
     );
+  }
+
+  it('shows federated machine overview trail + runtimeSwitch and replaces brands on the same slot', async () => {
+    installFederatedRuntimeFetch();
     history.replaceState(null, '', '/runtimes');
     act(() => {
       flushSync(() => root.render(<App />));
@@ -1740,6 +1749,147 @@ describe('Step 3 runtimes trails, runtimeSwitch and invalid runtime ids', () => 
     await waitFor(() => location.pathname === '/runtimes');
     await waitFor(() => Boolean(container.querySelector('.runtimePage .runtimeTrail')));
     expect(history.state.sideraNav).toMatchObject({ path: 'runtimes', layer: 'overview' });
+  });
+
+  describe('Step 3 R3 runtime overview Shelf restoration', () => {
+    const codexShelfButton = '.side.shelf .runtimeItem button[data-nav-key="runtime:rt_codex"]';
+    const shelfOverviewButton = '.side.shelf .runtimeAll button';
+    const trailBack = '.runtimePage .runtimeTrail .levelBack';
+
+    function mountAt(path: string, width = 390) {
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: width });
+      history.replaceState(null, '', path);
+      act(() => {
+        flushSync(() => root.render(<App />));
+      });
+    }
+
+    function expectMobileShelf(open: boolean) {
+      const workspace = container.querySelector('.app.workspace')!;
+      expect(workspace.classList.contains('mobile')).toBe(open);
+      expect(Boolean(container.querySelector('.scrim'))).toBe(open);
+      if (open) {
+        expect(localStorage.getItem('astra:side')).toBe('true');
+        expect(container.querySelector(codexShelfButton)?.textContent).toContain('Codex');
+      }
+    }
+
+    async function waitForOverview() {
+      await waitFor(() => location.pathname === '/runtimes' && Boolean(container.querySelector('.workspace.frame-overview .runtimePage')));
+      expect(history.state.sideraNav).toMatchObject({ path: 'runtimes', layer: 'overview' });
+    }
+
+    async function enterCodex(selector = codexShelfButton) {
+      click(container.querySelector(selector));
+      await waitFor(() => location.pathname === '/runtimes/rt_codex' && Boolean(container.querySelector('.workspace.frame-object .runtimeTrail .levelCurrent')));
+      expect(container.querySelector('.runtimeTrail .levelCurrent')?.textContent).toContain('Codex');
+      expectMobileShelf(false);
+    }
+
+    it('restores the narrow single-machine Shelf after trail back, Escape and native history back, and allows explicit overview selection', async () => {
+      installSingleMachineRuntimeFetch();
+      localStorage.setItem('astra:side', 'false');
+      mountAt('/runtimes');
+      await waitForOverview();
+      await waitFor(() => Boolean(container.querySelector(codexShelfButton)));
+      expectMobileShelf(false);
+
+      click(container.querySelector('.hamb'));
+      expectMobileShelf(true);
+      await enterCodex();
+
+      click(container.querySelector(trailBack));
+      await waitForOverview();
+      expectMobileShelf(true);
+      await enterCodex();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      await waitForOverview();
+      expectMobileShelf(true);
+      await enterCodex();
+
+      await act(async () => {
+        history.back();
+      });
+      await waitForOverview();
+      expectMobileShelf(true);
+      await enterCodex();
+
+      // Explicit Shelf navigation clears the recorded parent's open state.
+      click(container.querySelector('.hamb'));
+      expectMobileShelf(true);
+      click(container.querySelector(shelfOverviewButton));
+      await waitForOverview();
+      expectMobileShelf(false);
+      expect(container.querySelector('.runtimePage h1')?.textContent).toBe('全部运行时汇总');
+
+      // Selecting the active overview row also closes the Shelf without a navigation.
+      click(container.querySelector('.hamb'));
+      expectMobileShelf(true);
+      const entryId = history.state.sideraNav.entryId;
+      click(container.querySelector(shelfOverviewButton));
+      expectMobileShelf(false);
+      expect(history.state.sideraNav.entryId).toBe(entryId);
+    });
+
+    it('restores the narrow runtime Shelf after switching from roles and returning from a brand', async () => {
+      installSingleMachineRuntimeFetch();
+      mountAt('/roles');
+      await waitFor(() => Boolean(container.querySelector('.workspace.frame-list .switcher button[title="运行时"]')));
+      click(container.querySelector('.switcher button[title="运行时"]'));
+      await waitForOverview();
+      expectMobileShelf(false);
+      click(container.querySelector('.hamb'));
+      expectMobileShelf(true);
+      await enterCodex();
+      click(container.querySelector(trailBack));
+      await waitForOverview();
+      expectMobileShelf(true);
+    });
+
+    it('keeps the narrow Shelf closed when returning from single-machine diagnostics and federated overview brand rows', async () => {
+      installSingleMachineRuntimeFetch(true);
+      mountAt('/runtimes');
+      await waitForOverview();
+      await waitFor(() => Boolean(container.querySelector('.runtimeIssues .runtimeIssueRow button')));
+      expectMobileShelf(false);
+      await enterCodex('.runtimeIssues .runtimeIssueRow button');
+      expect(container.querySelector('.runtimeIssueCurrent')?.textContent).toBe('当前诊断页');
+      click(container.querySelector(trailBack));
+      await waitForOverview();
+      expectMobileShelf(false);
+      expect(container.querySelector('.runtimePage h1')?.textContent).toBe('全部运行时汇总');
+
+      act(() => {
+        flushSync(() => root.render(null));
+      });
+      installFederatedRuntimeFetch();
+      mountAt('/runtimes');
+      await waitForOverview();
+      await waitFor(() => Boolean(container.querySelector('.fedRuntimeBrandRow')));
+      expectMobileShelf(false);
+      await enterCodex('.fedRuntimeBrandRow[data-nav-key="runtime-brand:rt_codex"]');
+      click(container.querySelector(trailBack));
+      await waitForOverview();
+      expectMobileShelf(false);
+      expect(container.querySelector('.fedSystemsDetailHead')?.textContent).toContain('运行时总览');
+      expect(container.querySelector('.fedRuntimeBrandRow[data-nav-key="runtime-brand:rt_codex"]')?.textContent).toContain('Codex');
+    });
+
+    it('keeps the desktop single-machine two-column overview free of a mobile overlay when returning from a Shelf brand', async () => {
+      installSingleMachineRuntimeFetch();
+      mountAt('/runtimes', 1440);
+      await waitForOverview();
+      expectMobileShelf(false);
+      await enterCodex();
+      click(container.querySelector(trailBack));
+      await waitForOverview();
+      expectMobileShelf(false);
+      expect(localStorage.getItem('astra:side')).toBe('true');
+      expect(container.querySelector(codexShelfButton)?.textContent).toContain('Codex');
+    });
   });
 });
 

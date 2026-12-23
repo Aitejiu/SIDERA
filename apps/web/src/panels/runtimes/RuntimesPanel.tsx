@@ -65,11 +65,22 @@ export function Runtime() {
     kind = cur?.kind||'all'
   const currentMachineId = federation?.activeMachineId ?? null
   const overviewLayer = 'overview'
-  const goRuntimeOverview=()=>{
-    const target={path:'runtimes',section:'runtimes',layer:overviewLayer,machineId:currentMachineId}
-    if(nav)nav.up(target)
-    else go('runtimes')
-  }
+  const goRuntimeOverview = (fromShelf = false) => {
+    if (fromShelf && app.navFrame?.path === 'runtimes' && app.navFrame?.layer === overviewLayer) {
+      nav?.patchSnapshot?.({ mobileShelfOpen: false });
+      app.mob?.(false);
+      return;
+    }
+    const target: any = {
+      path: 'runtimes',
+      section: 'runtimes',
+      layer: overviewLayer,
+      machineId: currentMachineId,
+      ...(fromShelf ? { snapshot: { mobileShelfOpen: false } } : {})
+    };
+    if (nav) nav.up(target);
+    else go('runtimes');
+  };
   const goRuntimeDetail=(runtimeId:string)=>{
     const target={path:'runtimes/'+runtimeId,section:'runtimes',layer:'object',machineId:currentMachineId}
     if(nav)nav.enter(target)
@@ -154,7 +165,7 @@ export function Runtime() {
   const issuesNode=<RuntimeIssues issues={rawIssues} summaryCount={panoIssueCount} offline={offlineSnapshot} activeRuntimeId={cur?cur.runtimeId:null} activeTab={cur?tab:-1} onDiagnose={openDiagnostics} onRecheck={recheck}/>
   return <><Shelf title="运行时" action={<><Icon i={RefreshCw} label="同步本机运行时" doIt={sync}/><Icon i={Plus} label="登记运行时" doIt={register}/></>}>
   {federated?<SystemsMachineList section="runtimes"/>:<>
-  <div className="line shelfItem runtimeAll"><button className="grow" aria-pressed={!cur} onClick={()=>goRuntimeOverview()}><ChartNoAxesCombined/><b>全部运行时汇总</b></button></div>
+  <div className="line shelfItem runtimeAll"><button className="grow" aria-pressed={!cur} onClick={()=>goRuntimeOverview(true)}><ChartNoAxesCombined/><b>全部运行时汇总</b></button></div>
   {cur&&updates.count>0&&<div className="shelfBatch">{updates.batch}</div>}
   <SearchBox q={q} set={Q} hint="搜索运行时"/>
   <div className="line shelfFilter"><Pick options={['全部版本','多版本','单版本']} value={filter} on={F}/><small>{updates.count?updates.count+' 个可更新':visible.length+' 个安装'}</small></div>
@@ -171,7 +182,7 @@ export function Runtime() {
   })}</div></>}</Shelf>
   <main className="studio scroll runtimePage">
   {invalidKey?<>
-   <LevelTrail className="runtimeTrail" ariaLabel="运行时路径" back={{label:federated?<><span className="levelBackWide">{shortMachine} · 运行时总览</span><span className="levelBackNarrow">{shortMachine} · 总览</span></>:'全部运行时',ariaLabel:federated?`返回 ${shortMachine} 的运行时总览`:'返回全部运行时',onClick:goRuntimeOverview}} current={String(key)}/>
+   <LevelTrail className="runtimeTrail" ariaLabel="运行时路径" back={{label:federated?<><span className="levelBackWide">{shortMachine} · 运行时总览</span><span className="levelBackNarrow">{shortMachine} · 总览</span></>:'全部运行时',ariaLabel:federated?`返回 ${shortMachine} 的运行时总览`:'返回全部运行时',onClick:()=>goRuntimeOverview(false)}} current={String(key)}/>
    <Empty>此机器未找到该运行时</Empty>
   </>:!cur?(federated?<>
    <LevelTrail as="div" className="runtimeTrail fedSystemsDetailHead line wrap" ariaLabel="运行时路径" back={{label:'返回机器列表',ariaLabel:'返回机器列表',className:'fedMobileBackBtn',onClick:()=>app.mob?.(true)}} current={<>{activeMachineInfo.fullLabel} · 运行时总览</>} endSlot={<span className="fedRuntimeReach">{machineReachabilityLabel(activePanoMachine)}</span>}/>
@@ -208,7 +219,7 @@ export function Runtime() {
   {updates.errors.batch&&<p role="alert">{updates.errors.batch}</p>}
   <Receipts jobs={updates.jobs}/>
   <UsageTrend kind="all"/></>):<>
-  <LevelTrail className="runtimeTrail" ariaLabel="运行时路径" back={{label:federated?<><span className="levelBackWide">{shortMachine} · 运行时总览</span><span className="levelBackNarrow">{shortMachine} · 总览</span></>:'全部运行时',ariaLabel:federated?`返回 ${shortMachine} 的运行时总览`:'返回全部运行时',onClick:goRuntimeOverview}} current={cur.brand.name} endSlot={federated?<RuntimeSwitch kinds={kinds} preferred={preferred} versions={versions} curKind={kind} updates={updates} src={src} onSwitch={(k:string)=>{const target=preferred(k);if(target)replaceRuntimeDetail(target.runtimeId)}}/>:undefined}/>
+  <LevelTrail className="runtimeTrail" ariaLabel="运行时路径" back={{label:federated?<><span className="levelBackWide">{shortMachine} · 运行时总览</span><span className="levelBackNarrow">{shortMachine} · 总览</span></>:'全部运行时',ariaLabel:federated?`返回 ${shortMachine} 的运行时总览`:'返回全部运行时',onClick:()=>goRuntimeOverview(false)}} current={cur.brand.name} endSlot={federated?<RuntimeSwitch kinds={kinds} preferred={preferred} versions={versions} curKind={kind} updates={updates} src={src} onSwitch={(k:string)=>{const target=preferred(k);if(target)replaceRuntimeDetail(target.runtimeId)}}/>:undefined}/>
   <header className="runtimeTitle line wrap">
    <img src={src(cur)} alt=""/>
    <div className="grow">

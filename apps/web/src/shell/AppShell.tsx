@@ -67,10 +67,6 @@ export function App() {
     [view, setView] = saved('chatGrouping', 0),
     [sidebar, side] = saved('side', true),
     [mobile, mob] = useState(false),
-    openMobile = (next: boolean) => {
-      if (next) side(true);
-      mob(next);
-    },
     [seed, seedSet] = useState<any>({}),
     [tabs, setTabs] = saved<string[]>('tabs', []),
     [system, sys] = useState(matchMedia('(prefers-color-scheme:dark)').matches);
@@ -97,6 +93,7 @@ export function App() {
   const restoringScopeRef = useRef(false);
   const lastApplyMetaRef = useRef<NavApplyMeta | null>(null);
   const forceMobileOpenRef = useRef(false);
+  const mobileRef = useRef(false);
   const [nav] = useState(
     () =>
       new NavigationHistory({
@@ -105,6 +102,17 @@ export function App() {
         confirmLeave: () => confirmLeaveRef.current()
       })
   );
+  const setMobileState = (next: boolean, syncOverviewSnapshot = false) => {
+    mobileRef.current = next;
+    if (next) side(true);
+    mob(next);
+    if (syncOverviewSnapshot && nav.currentFrame?.layer === 'overview') {
+      nav.patchSnapshot({ mobileShelfOpen: next }, nav.currentFrame.entryId);
+    }
+  };
+  const openMobile = (next: boolean) => {
+    setMobileState(next, true);
+  };
   const dbRef = useRef<any>(undefined);
   dbRef.current = db;
   const loadId = useRef(0);
@@ -135,12 +143,14 @@ export function App() {
     const narrow = typeof window !== 'undefined' && (window.innerWidth || 0) <= 800;
     const forceOpenMobile = forceMobileOpenRef.current;
     forceMobileOpenRef.current = false;
-    if (narrow && (frame.layer === 'list' || forceOpenMobile)) {
+    const restoreOverviewShelf = frame.layer === 'overview' && Boolean(snapshot.mobileShelfOpen);
+    if (narrow && (frame.layer === 'list' || forceOpenMobile || restoreOverviewShelf)) {
       side(true);
-      mob(true);
+      setMobileState(true, false);
     } else {
-      mob(false);
+      setMobileState(false, false);
     }
+    if (narrow && forceOpenMobile && frame.layer === 'overview') nav.patchSnapshot({ mobileShelfOpen: true }, frame.entryId);
     if (frame.section) visit.current[frame.section] = frame.path;
     if (meta.notice) {
       window.dispatchEvent(new CustomEvent('notice', { detail: meta.notice }));
@@ -210,7 +220,7 @@ export function App() {
     });
   }
   function go(s: string, data: any = {}) {
-    if (mobile) mob(false);
+    const wasMobileOpen = mobileRef.current;
     const clean = normalizeNavPath(s);
     const target: NavTarget = {
       path: clean,
@@ -219,6 +229,10 @@ export function App() {
       seed: data && Object.keys(data).length > 0 ? data : undefined
     };
     const current = nav.currentFrame;
+    if (current && current.layer === 'overview' && target.layer === 'object') {
+      nav.patchSnapshot({ mobileShelfOpen: wasMobileOpen }, current.entryId);
+    }
+    if (wasMobileOpen) setMobileState(false, false);
     if (current && current.path === clean && current.layer === target.layer && data && Object.keys(data).length > 0) {
       nav.enter({ ...target, mode: 'replace' });
       return;
@@ -374,7 +388,7 @@ export function App() {
       }
       invalidateScopes();
       pop(null);
-      mob(false);
+      setMobileState(false, true);
     },
     renderModal: (initialTab) => <PeerMachineModal initialTab={initialTab} />
   });
@@ -570,7 +584,7 @@ export function App() {
       if (mobile) {
         e.preventDefault();
         e.stopPropagation();
-        mob(false);
+        setMobileState(false, true);
         return;
       }
       const frame = nav.currentFrame;
@@ -727,7 +741,13 @@ export function App() {
       ...extra
     });
   const navApi = {
-    enter: (target: NavTarget) => nav.enter(target),
+    enter: (target: NavTarget) => {
+      const cur = nav.currentFrame;
+      if (cur && cur.layer === 'overview' && target.layer === 'object') {
+        nav.patchSnapshot({ mobileShelfOpen: mobileRef.current }, cur.entryId);
+      }
+      nav.enter(target);
+    },
     replace: (target: NavTarget) => nav.enter({ ...target, mode: 'replace' }),
     up: (target: NavTarget) => nav.up(target),
     jump: (target: NavTarget) => nav.jump(target),
@@ -768,7 +788,7 @@ export function App() {
     );
     if (forceMobileOpenRef.current && atRoot) {
       forceMobileOpenRef.current = false;
-      if (narrow) mob(true);
+      if (narrow) setMobileState(true, true);
     }
   };
   return (
@@ -844,17 +864,14 @@ export function App() {
           } as any
         }
       >
-        {mobile && <div className="scrim" onClick={() => mob(false)} />}
+        {mobile && <div className="scrim" onClick={() => setMobileState(false, true)} />}
 
         <Switcher />
         <Icon
           i={mobile ? X : Bars}
           label="导航"
           className="hamb"
-          doIt={() => {
-            mob(!mobile);
-            side(true);
-          }}
+          doIt={() => setMobileState(!mobileRef.current, true)}
         />
         <div className="fedStage">
           <OfflineSnapshotBanner />

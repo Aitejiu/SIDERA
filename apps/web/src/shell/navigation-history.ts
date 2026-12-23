@@ -24,6 +24,7 @@ export interface ViewSnapshot {
   filters?: Record<string, any>;
   drawer?: any;
   taskTab?: number;
+  mobileShelfOpen?: boolean;
   [key: string]: any;
 }
 
@@ -563,6 +564,7 @@ export class NavigationHistory {
     this.writeState('replace', frame);
     this.current = frame;
     this.record(frame);
+    if (target.snapshot) this.patchSnapshot(target.snapshot, frame.entryId);
     this.apply(frame, {
       restored: true,
       fromPop: false,
@@ -580,7 +582,10 @@ export class NavigationHistory {
     if (this.current && frameKey(this.current) === frameKey(candidate)) return;
     this.guard(() => {
       const ancestor = this.findAncestor(candidate, 'ancestor');
-      if (ancestor && this.goToRecorded(ancestor)) return;
+      if (ancestor) {
+        if (target.snapshot) this.patchSnapshot(target.snapshot, ancestor.entryId);
+        if (this.goToRecorded(ancestor)) return;
+      }
       this.applyReplaceWithoutGuard(target, candidate);
     });
   }
