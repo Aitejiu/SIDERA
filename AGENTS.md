@@ -49,8 +49,8 @@
 | :--- | :--- | :--- |
 | **`Main`**（`Manager`，`t3d`） | `Antigravity CLI`（会话 `4cfdcf58-35a3-4abb-925f-1925aee066e3`） | 架构决策、规范与文档编写、老仓去留筛选、精确接口/施工图纸制定、下层扩充审批、审查研判与终验合入；不写业务代码，派发后保持空闲由 `hc send t3d` 事件唤醒 |
 | **`UiArchitect`**（`UiArchitect`） | `Codex CLI` `gpt-6.3-astra`（`high`） | 跨页或新 UI/UX 交互骨架先行实景走查、几何计算与精确组件/状态机图纸定稿（只读仓库源码 `0 diff`） |
-| **`Executor`**（`Executor`） | `OpenCode CLI` `opencode-go/deepseek-v4.1-flash#max` | 按 `Main`/`UiArchitect` 写死的施工图纸与 `Write Allowlist` 机械落地实现代码与同步白盒单测；同分支多轮修复复用同一原生会话，遇缺口即刻上报 `Main` |
-| **`Verifier`**（`Verifier`） | `OpenCode CLI` `opencode-go/deepseek-v4.1-flash#max` | 承接 `QaReviewer` 黑盒验证计划，仅在 `/tmp` 隔离目录 + 随机端口 + `ego-browser` 独立 TaskSpace 运行实测脚本采证，**严禁修改业务源码** |
+| **`Executor`**（`Executor`） | `Codex CLI` `gpt-6.2-sol`（`xhigh`） | 按 `Main`/`UiArchitect` 写死的施工图纸与 `Write Allowlist` 机械落地实现代码与同步白盒单测；同分支多轮修复复用同一原生会话，遇缺口即刻上报 `Main` |
+| **`Verifier`**（`Verifier`） | `Codex CLI` `gpt-6.2-sol`（`xhigh`） | 承接 `QaReviewer` 黑盒验证计划，仅在 `/tmp` 隔离目录 + 随机端口 + `ego-browser` 独立 TaskSpace 运行实测脚本采证，**严禁修改业务源码** |
 | **`CodeReviewer`**（`CodeReviewer`） | `Antigravity CLI` `gemini-4-carbon-medium` | 每轮全新独立会话，先读 [REVIEW.md](REVIEW.md)，纯只读执行白盒合同、Rule 7 耦合扩散度、静态/定向 Guard 消融与 HERO 反过度防御审查 |
 | **`QaReviewer`**（`QaReviewer`） | `Codex CLI` `gpt-6.3-astra`（`medium`） | 每轮全新独立会话，只读制定本分支增量功能黑盒计划直发 `Verifier` 实测并独立审定证据/截图，通过项锁存入 `docs/private/testing/capability-verification-matrix.md` |
 | **`UxReviewer`**（`UxReviewer`） | `Codex CLI` `gpt-6.3-astra`（`medium`） | 按需局部触发（`apps/web` `0 diff` 免除）；每轮全新独立会话，仅对本分支改动页面在 `ego-browser`（`1440×900` & `390×844` × Light/Dark）按 `DESIGN-V2.md` 与双大厂规范实景审查 |
